@@ -195,6 +195,8 @@ def render_app_sidebar(current_page: str, *, language_key: str = 'global_languag
                 _render_page_link(st, item, language, current_page)
             _render_page_link(st, REPARODYNAMICS_PAGE, language, current_page)
         st.caption(_bdl_status(language, _bdl_ready()))
+        from .build_info import build_id
+        st.caption(("Versión · " if normalize_language(language) == "es" else "Build · ") + build_id())
     return normalize_language(language)
 
 

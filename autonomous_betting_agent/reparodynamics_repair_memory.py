@@ -122,7 +122,8 @@ def _secret_value(*names: str) -> str:
 
 
 def _github_token() -> str:
-    return _secret_value("GITHUB_PROOF_TOKEN", "PROOF_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
+    from .storage_access import proof_token
+    return proof_token()
 
 
 def _github_repo() -> str:

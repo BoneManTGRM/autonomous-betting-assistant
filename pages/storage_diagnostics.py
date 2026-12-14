@@ -133,7 +133,8 @@ def _secret_value(*names: str) -> str:
 
 
 def _github_settings() -> tuple[str, str, str]:
-    token = _secret_value('GITHUB_PROOF_TOKEN', 'PROOF_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN')
+    from autonomous_betting_agent.storage_access import proof_token
+    token = proof_token()
     repo = _secret_value('GITHUB_PROOF_REPO', 'PROOF_GITHUB_REPO', 'GITHUB_REPOSITORY') or 'BoneManTGRM/autonomous-betting-agent'
     branch = _secret_value('GITHUB_PROOF_BRANCH', 'PROOF_GITHUB_BRANCH') or 'main'
     return token, repo, branch

@@ -5,6 +5,7 @@ import json
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
+from autonomous_betting_agent.performance_ledger_service import with_ledger_snapshot
 from autonomous_betting_agent.proof_package_integrity_service import build_proof_package_qa_report
 from autonomous_betting_agent.proof_package_service import (
     PRIVATE_PACKAGE_TYPES,
@@ -120,6 +121,7 @@ def _public_archive_fields(package: Mapping[str, Any], qa_report: Mapping[str, A
     }
 
 
+@with_ledger_snapshot
 def build_proof_archive_snapshot(workspace_id: str | None = None, package_type: str = "public", *, package: Mapping[str, Any] | None = None, qa_report: Mapping[str, Any] | None = None) -> dict[str, Any]:
     selected_type = _package_type(package_type)
     if selected_type not in PACKAGE_BUILDERS:
@@ -224,6 +226,7 @@ def validate_proof_archive_snapshot(snapshot: Mapping[str, Any]) -> dict[str, An
     }
 
 
+@with_ledger_snapshot
 def build_proof_archive_index(workspace_id: str | None = None) -> dict[str, Any]:
     snapshots = [build_proof_archive_snapshot(workspace_id, package_type) for package_type in PROOF_ARCHIVE_PACKAGE_TYPES]
     index = {
