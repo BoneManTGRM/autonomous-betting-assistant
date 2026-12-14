@@ -18,7 +18,7 @@ python -m pip install -r requirements.txt
 python -m streamlit run streamlit_app.py --server.address=127.0.0.1
 ```
 
-Open **Compare odds** to enter prices or import a CSV. **Manage subscribers** opens the profile editor. Follow the [local subscriber guide](docs/LOCAL_SUBSCRIBERS.md) to compare books, create an individual English or Spanish report, and review outcomes. Save profile and ledger CSVs privately before closing the session.
+Open **Compare odds** to enter prices or import a CSV. **Manage subscribers** opens the profile editor. Follow the [local subscriber guide](docs/LOCAL_SUBSCRIBERS.md) to compare books, create an individual English or Spanish report, and review outcomes. Use **Backup and restore** to save profiles and recorded results in one private JSON file before closing the session. Download an individual report as mobile-friendly HTML, TXT or CSV.
 
 The default app has no login. Keep it local. See [owner-only deployment](docs/OWNER_DEPLOYMENT.md) for the separate gated entrypoint. A price-only scan produces research rows. Independent analysis and a current verified quote are required for subscriber eligibility.
 
@@ -41,7 +41,9 @@ No cloud server is required for the local-first layer. The app keeps no-login mo
 | **Report Studio Local Export** | Local Markdown, print-to-PDF-ready HTML, and messenger report output. |
 | **Proof ID Verification** | Local proof ID lookup for proof hash, lock time, event start time, grade, ledger type, and client-safe explanation. |
 | **Local First Admin** | Local storage/admin overview, ledger counts, row-level/event-level summaries, audit log, and CSV exports. |
-| **Local Calibration Dashboard** | Brier score, expected vs actual win rate, confidence buckets, and odds-band performance from local graded rows. |
+| **Local Calibration Dashboard** | Compares original forecasts and recorded prices on the same eligible results. Shows Brier scores, sample sizes, missing result times and reasons for excluding rows. |
+| **Subscriber Ledger** | Record a receipt, settle an open entry and review outcomes. Active entries count toward the recipient’s event-day and bankroll limits. |
+| **Subscriber Export Center** | Download a report for one recipient in English or Mexican Spanish. Print the offline HTML from a browser. |
 | **Local Bankroll Risk** | Conservative risk-management review, stake suggestions, and correlation warnings. |
 | **Learning Memory Safety** | Learning-safe row export, import preview, reset/version placeholders, and blocked-row review. |
 | **Adaptive Repair Simulation** | Dashboard/control page for the internal Adaptive Repair Runner. Simulation-only. |
@@ -93,7 +95,7 @@ Purpose:
 - count watchlist-only pattern and repair candidates
 - explain why every candidate remains blocked
 
-Expected future benefit after validation: **5–20% improvement in calibration, drift resistance, and learning quality**. That future range requires simulation evidence and Shadow Mode comparison against historical graded data.
+Calibration is measured locally. The comparison uses the original locked forecast and the reciprocal of the recorded decimal price, including the bookmaker margin. The dashboard excludes repeated selections for the same event and market, inconsistent locks, research rows and missing or conflicting outcomes. A local checksum cannot authenticate results. These measurements do not establish a gain in future accuracy.
 
 Live mutation remains **forbidden** until simulation and Shadow Mode prove measurable improvement without adding hidden risk.
 

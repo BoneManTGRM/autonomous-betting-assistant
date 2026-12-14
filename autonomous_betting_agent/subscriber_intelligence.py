@@ -10,9 +10,10 @@ from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
 from autonomous_betting_agent import market_optimizer_preview as optimizer
-from autonomous_betting_agent.market_optimizer_preview import PLAYABLE_VALUE, WAIT_FOR_BETTER_ODDS, WATCH_ONLY
+from autonomous_betting_agent.market_optimizer_preview import PLAYABLE_VALUE, WAIT_FOR_BETTER_ODDS, WATCH_ONLY, parse_csv_text
 from autonomous_betting_agent.market_quote import QUOTE_FIELDS, market_name, number
 from autonomous_betting_agent.row_normalizer import clean_key, safe_text
+from autonomous_betting_agent.subscriber_exposure import Exposure, index_ledger
 
 MARKET_HEADER = (
     "event_id,event,sport,sportsbook,market_type,selection,line,decimal_odds,model_probability,"
@@ -70,28 +71,6 @@ def _canonical(value: Any) -> str:
 
 def stable_hash(prefix: str, value: Any, length: int = 24) -> str:
     return f"{prefix}_{hashlib.sha256(_canonical(value).encode('utf-8')).hexdigest()[:length]}"
-
-
-def parse_csv_text(csv_text: str | None) -> list[dict[str, str]]:
-    """Reject ambiguous headers and ragged rows instead of dropping restrictions."""
-    text = (csv_text or "").lstrip("\ufeff").strip()
-    if not text:
-        return []
-    try:
-        reader = csv.reader(io.StringIO(text), strict=True)
-        fields = [key.strip().lower() for key in next(reader)]
-        if not all(fields) or len(fields) != len(set(fields)):
-            raise ValueError("CSV header")
-        rows = []
-        for values in reader:
-            if not values:
-                continue
-            if len(values) != len(fields):
-                raise ValueError(f"CSV row {reader.line_num}")
-            rows.append(dict(zip(fields, (value.strip() for value in values))))
-        return rows
-    except (csv.Error, StopIteration) as error:
-        raise ValueError("CSV") from error
 
 
 def parse_json_object(json_text: str | None) -> dict[str, Any]:
@@ -312,7 +291,8 @@ def validate_subscriber_pick(profile: Mapping[str, Any], row: Mapping[str, Any])
     return ""
 
 
-def _personalize_scored(profile: Mapping[str, Any], markets: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def _personalize_scored(profile: Mapping[str, Any], markets: Sequence[Mapping[str, Any]],
+                        history: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
     rows = [_personalize_row(profile, market) for market in markets]
     # Rank only accessible offers. A higher price at a different book cannot
     # displace the best matching offer the subscriber can actually use.
@@ -320,8 +300,7 @@ def _personalize_scored(profile: Mapping[str, Any], markets: Sequence[Mapping[st
     eligible = [row for row in rows if row["personal_action"] == BET]
     ranked = sorted(eligible, key=lambda r: (r["ev"], r["decimal_odds"], r["edge"]), reverse=True)
     selected_events = set()
-    remaining = number(profile.get("bankroll")) or 0
-    limit = int(profile.get("max_daily_bets") or 0)
+    exposure = Exposure(profile, history)
     for row in ranked:
         contract = optimizer.contract_key(row)
         event = row["event_id"].casefold()
@@ -329,12 +308,7 @@ def _personalize_scored(profile: Mapping[str, Any], markets: Sequence[Mapping[st
             reason = "better or equivalent subscriber quote"
         elif event in selected_events:
             reason = "another selection for this event ranked higher"
-        elif len(selected_events) >= limit:
-            reason = "max daily bet limit"
-        elif row["recommended_stake"] > remaining:
-            reason = "subscriber bankroll exhausted"
-        else:
-            remaining -= row["recommended_stake"]
+        elif not (reason := exposure.reserve(row)):
             selected_events.add(event)
             best_quotes[contract] = row
             continue
@@ -360,6 +334,7 @@ def _personalize_scored(profile: Mapping[str, Any], markets: Sequence[Mapping[st
         "no_bet_count": counts[NO_BET],
         "message": "NO BET — no qualifying offers for this subscriber." if not counts[BET] else "",
         "recommendations": rows,
+        "exposure": exposure.summary(rows),
         "report_hash": stable_hash("subreport", {"profile": profile, "rows": rows}, 20),
     }
 
@@ -383,7 +358,7 @@ def validate_profiles(profiles: Sequence[Mapping[str, Any]]) -> list[dict[str, A
         # CSV exports must round-trip identities and access lists without reinterpretation.
         invalid = [key for key, value in profile.items()
                    if _csv_value(value) != _cell(value)]
-        if not profile["subscriber_id"]:
+        if profile["subscriber_id"].casefold() in {"", "global", "unknown_subscriber"}:
             invalid.append("subscriber_id")
         if profile["enabled"] is None:
             invalid.append("enabled")
@@ -467,6 +442,8 @@ def build_subscriber_intelligence(
     subscriber_profiles: Sequence[Mapping[str, Any]] | None = None,
     optimizer_report: Mapping[str, Any] | None = None,
     market_rows: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    ledger_report: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     profiles = [normalize_profile(profile, index) for index, profile in enumerate(subscriber_profiles or [])]
     checks = validate_profiles(profiles)
@@ -495,10 +472,16 @@ def build_subscriber_intelligence(
     if valid and len(enabled) * len(raw) > 50000:
         valid = False
         checks.append(check_row("preview_size", "Maximum 50,000 personalized rows per preview", FAIL))
+    try:
+        history = index_ledger(workspace, ledger_report)
+    except (TypeError, ValueError, KeyError, RecursionError, AttributeError):
+        valid = False
+        checks.append(check_row("ledger_source", "Check ledger workspace, status and checksum", FAIL))
     markets = market_rows_from_report(optimizer_report, market_rows) if valid and enabled else []
     reports = []
     if markets and not any(check["status"] == FAIL for check in checks):
-        reports = [_personalize_scored(profile, markets) for profile in enabled]
+        reports = [_personalize_scored(profile, markets, history[profile["subscriber_id"].casefold()])
+                   for profile in enabled]
 
     checks.append(check_row("market_rows_present", "Global market rows supplied", PASS if markets else FAIL, details=f"rows={len(markets)}"))
     checks.append(check_row("subscriber_specific_reports", "Subscriber-specific reports generated", PASS if reports else FAIL, details=f"reports={len(reports)}"))
@@ -513,6 +496,7 @@ def build_subscriber_intelligence(
         "subscriber_count": len(profiles),
         "enabled_subscriber_count": sum(1 for profile in profiles if profile.get("enabled")),
         "market_row_count": len(markets),
+        "exposure_ledger_hash": ledger_report["ledger_hash"] if valid and ledger_report is not None else None,
         "profiles": profiles,
         "subscriber_reports": reports,
         "personalized_rows": flat,
@@ -535,7 +519,9 @@ def build_subscriber_intelligence(
         "warnings": [row for row in checks if row.get("status") == WARN],
         "errors": [row for row in checks if row.get("status") == FAIL],
     }
-    report["subscriber_run_id"] = stable_hash("subscriber_run", {"workspace_id": report["workspace_id"], "profiles": profiles, "rows": flat}, 24)
+    report["subscriber_run_id"] = stable_hash("subscriber_run", {
+        "workspace_id": workspace, "profiles": profiles, "rows": flat, "ledger": report["exposure_ledger_hash"],
+    }, 24)
     report["subscriber_hash"] = stable_hash("subscriber_hash", {key: value for key, value in report.items() if key != "generated_at_utc"}, 32)
     return report
 
@@ -545,13 +531,16 @@ def build_subscriber_intelligence_from_text(
     profiles_csv_text: str | None = None,
     optimizer_json_text: str | None = None,
     market_csv_text: str | None = None,
+    *,
+    ledger_report: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     try:
         profiles = parse_csv_text(profiles_csv_text)
         markets = parse_csv_text(market_csv_text)
     except ValueError:
         return build_subscriber_intelligence(workspace_id, optimizer_report={"parse_error": "invalid_csv"})
-    return build_subscriber_intelligence(workspace_id, profiles, parse_json_object(optimizer_json_text), markets)
+    return build_subscriber_intelligence(workspace_id, profiles, parse_json_object(optimizer_json_text), markets,
+                                         ledger_report=ledger_report)
 
 
 def export_subscriber_intelligence_json(report: Mapping[str, Any]) -> str:
@@ -582,5 +571,5 @@ def export_subscriber_checks_csv(report: Mapping[str, Any]) -> str:
 
 
 def export_subscriber_manifest_json(report: Mapping[str, Any]) -> str:
-    manifest = {key: report.get(key) for key in ("schema_version", "workspace_id", "subscriber_run_id", "subscriber_hash", "generated_at_utc", "subscriber_status", "subscriber_count", "enabled_subscriber_count", "market_row_count", "preview_only", "files_written", "live_changes")}
+    manifest = {key: report.get(key) for key in ("schema_version", "workspace_id", "subscriber_run_id", "subscriber_hash", "generated_at_utc", "subscriber_status", "subscriber_count", "enabled_subscriber_count", "market_row_count", "exposure_ledger_hash", "preview_only", "files_written", "live_changes")}
     return json.dumps(_safe(manifest), sort_keys=True, indent=2)

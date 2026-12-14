@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from math import isfinite
 from typing import Any, Mapping
 
+from .report_accounting import GRADE_FIELDS, SETTLED, _grade
 from .report_display_contract import LINE_FIELDS, _selection_tokens, canonical_market_row
 from .report_public_quality import first_value, has_exact_market_line, is_manual_verified_input, normalize_side
 from .report_verification_gate import verify_current_provider_match
@@ -16,6 +17,11 @@ MAX_AGE = timedelta(minutes=15)
 START_FIELDS = ("event_start_utc", "commence_time", "start_time", "scheduled_start")
 PRICE_TIMES = ("price_timestamp", "provider_timestamp", "odds_timestamp", "verified_timestamp")
 HANDICAP = re.compile(r"(?<![\w.])[+-]\d+(?:\.\d+)?(?![\w.])")
+PARTICIPANT_PREFIX = {
+    "moneyline": re.compile(r"^(?:money ?line|ml)\b[ :]*"),
+    "spread": re.compile(r"^(?:point spread|spread|handicap)\b[ :]*"),
+    "run_line": re.compile(r"^(?:run ?line|puck line)\b[ :]*"),
+}
 SUPPORTED_MARKETS = {"moneyline", "spread", "run_line", "total", "team_total", "player_prop"}
 MARKET_ALIASES = {
     "h2h": "moneyline", "ml": "moneyline", "ganador": "moneyline", "money_line": "moneyline",
@@ -36,6 +42,11 @@ def number(value: Any) -> float | None:
     except (ValueError, OverflowError):
         return None
     return parsed if isfinite(parsed) else None
+
+
+def numeric_input_present(value: Any) -> bool:
+    """Keep explicitly invalid numeric cells such as NaN distinct from blanks."""
+    return value is not None and bool(str(value).strip())
 
 
 def probability(value: Any) -> float | None:
@@ -77,8 +88,9 @@ def selection_key(row: Mapping[str, Any]) -> str:
     selection = _selection_tokens(row.get("selection"))
     if row["market_type"] in {"total", "team_total", "player_prop"}:
         return normalize_side(selection)
-    if row["market_type"] in {"spread", "run_line"}:
-        return HANDICAP.sub("", selection).strip()
+    if row["market_type"] in PARTICIPANT_PREFIX:
+        participant = PARTICIPANT_PREFIX[row["market_type"]].sub("", selection)
+        return HANDICAP.sub("", participant).strip()
     return selection
 
 
@@ -98,22 +110,33 @@ def _market_issues(row: Mapping[str, Any], scored: Mapping[str, Any],
         reasons.append("conflicting market type")
     selection = _selection_tokens(scored["selection"])
     direction = normalize_side(selection)
-    if any(number(row[k]) is None for k in LINE_FIELDS if safe_text(row.get(k))):
+    if (any(number(row[k]) is None for k in LINE_FIELDS if numeric_input_present(row.get(k)))
+            or re.search(r"(?<!\w)[+-]\s+\d|\d\s*[,/]\s*[+-]?\d", selection)):
         reasons.append("line must be numeric, with a decimal point if needed")
     if kind == "moneyline" and (fields["line"] is not None or HANDICAP.search(selection) or direction in {"Over", "Under"}):
         reasons.append("moneyline cannot include a handicap or total")
-    if kind in {"spread", "run_line"} and (direction in {"Over", "Under"} or not selection_key(scored)):
-        reasons.append("spread participant required")
+    if kind in PARTICIPANT_PREFIX:
+        participant = selection_key(scored)
+        if (direction in {"Over", "Under"} or not participant or len(HANDICAP.findall(selection)) > 1
+                or _contradicts(row, participant, "team", "selection_team")):
+            reasons.append("one matching participant and at most one handicap required")
+    if kind in {"total", "team_total", "player_prop"}:
+        if len(re.findall(r"\b(?:over|under)\b", selection)) != 1 or re.search(r"\bo\s*/\s*u", selection):
+            reasons.append("exactly one over or under side required")
+    if kind == "total" and not re.fullmatch(r"(?:(?:game )?total[ :]+)?(?:over|under)(?: \+?\d+(?:\.\d+)?)?", selection):
+        reasons.append("game total requires an unqualified side and line")
     if kind in SUPPORTED_MARKETS and kind != "moneyline":
         if fields["line"] is None or not has_exact_market_line({**canonical, "market_type": kind}):
             reasons.append("exact line and side required")
         elif kind in {"team_total", "total"} and fields["line"] < 0:
             reasons.append("negative total line")
-        if kind == "player_prop" and not (fields["player"] and fields["prop_name"]):
-            reasons.append("player and stat required")
+        if kind == "player_prop" and (not fields["player"] or not fields["prop_name"]
+                                      or _contradicts(row, fields["prop_name"], "stat_type")):
+            reasons.append("one matching player and stat required")
         if kind == "team_total":
             participant = re.sub(r"\b(?:team total|over|under)\b(?:\s*[+-]?\d+(?:\.\d+)?)?", "", selection).strip(" :")
-            if not fields["team"] or participant and participant != _selection_tokens(fields["team"]):
+            if (not fields["team"] or participant and participant != _selection_tokens(fields["team"])
+                    or _contradicts(row, fields["team"], "selection_team")):
                 reasons.append("matching team required for team total")
     return reasons
 
@@ -171,28 +194,35 @@ def review_quote(row: Mapping[str, Any], scored: Mapping[str, Any], now: datetim
     reasons = []
     reasons.extend(_market_issues(row, scored, canonical, fields))
     reasons.extend(_timing_issues(row, fields, observed, start, now))
-    if not manual and not (source == "provider" and provider and provider_id and verified
-                           and not _denied(row, "provider_verified", "current_provider_verified")):
+    manual_ok = manual and not _denied(row, "manual_attestation", "operator_attestation", "price_attested")
+    provider_ok = (source == "provider" and provider and provider_id and verified
+                   and not _denied(row, "provider_verified", "current_provider_verified"))
+    if not manual_ok and not provider_ok:
         reasons.append("operator attestation or verified provider receipt required")
     if _denied(row, "odds_verified", "price_verified", "market_verified", "odds_value_supported", "quote_matched"):
         reasons.append("unverified price or market")
     if _flag(row, "is_demo", "demo", "demo_data", "is_demo_data", "synthetic", "synthetic_fixture",
              "is_synthetic", "is_fixture", "fallback_used", "report_accounting_quarantined"):
         reasons.append("demo, fallback or quarantined source")
-    statuses = " ".join(safe_text(row.get(k)).lower() for k in (
+    # 'outcome' doubles as the pre-event selection (for example, Draw).
+    if any(_grade(row[k]) in SETTLED for k in GRADE_FIELDS if k != "outcome" and k in row):
+        reasons.append("settled result cannot be a pre-event quote")
+    statuses = " ".join(re.sub(r"[-_\s]+", " ", safe_text(row.get(k)).lower()) for k in (
         "event_status", "status", "game_status", "market_status", "line_status", "odds_status", "provider_match_status",
+        "price_status", "api_match_status", "result_status", "market_freshness_status",
     ))
-    if any(token in statuses for token in ("closed", "suspended", "cancel", "in progress", "in-play", "live",
-                                            "expired", "stale", "mismatch", "unmatched", "not matched", "postponed",
-                                            "final", "graded", "settled", "in_play", "started", "blocked", "unverified")):
+    if re.search(r"\b(?:closed|suspended|cancel\w*|in progress|in ?play|live|expired|stale|mismatch\w*|unmatched|"
+                 r"not matched|no match|postponed|final|graded|settled|started|blocked|unverified|unavailable)\b", statuses):
         reasons.append("market unavailable or no exact match")
 
-    sources = " ".join(safe_text(row.get(key)).lower() for key in (
-        "model_probability_source", "probability_source", "raw_model_probability_source"
-    )).replace(" ", "_")
+    sources = [re.sub(r"[-_\s]+", "_", safe_text(row.get(key)).lower()) for key in (
+        "model_probability_source", "probability_source", "raw_model_probability_source", "calibrated_probability_source"
+    )]
     if (scored["model_probability"] is None or scored["calibrated_probability"] is None
-            or any(token in sources for token in ("fallback", "implied", "market_baseline", "price_only", "base_market",
-                                                  "market_probability", "confidence", "market_only", "no_vig"))
+            or any(source in {"market", "price", "odds"} or any(token in source for token in (
+                "fallback", "implied", "market_baseline", "price_only", "base_market", "odds_only", "consensus",
+                "market_probability", "confidence", "market_only", "no_vig", "novig",
+            )) for source in sources)
             or not fields["sports_analysis_supported"] or _flag(row, "ara_requires_independent_probability")
             or _denied(row, "sports_analysis_supported", "model_supported", "sports_analysis_passed")):
         reasons.append("independent sports model probability required")

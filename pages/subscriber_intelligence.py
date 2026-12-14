@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
-from functools import partial
 
 import pandas as pd
 import streamlit as st
 
+from autonomous_betting_agent.security import MAX_UPLOAD_BYTES
+from autonomous_betting_agent.subscriber_backup import create_backup, read_backup
+from autonomous_betting_agent.subscriber_exposure import LEDGERS, active_ledger
 from autonomous_betting_agent.commercial_platform_tools import normalize_workspace_id
 from autonomous_betting_agent.sidebar_nav import render_app_sidebar
 from autonomous_betting_agent.local_access import require_streamlit_access
@@ -104,7 +106,7 @@ def profile_editor():
                                format_func=lambda v: tr(v.title(), {"conservative": "Conservador", "balanced": "Equilibrado", "aggressive": "Agresivo"}[v]),
                                key=prefix + "risk")
         left, right = st.columns(2)
-        limit = left.number_input(tr("Daily pick limit per preview", "Límite diario por vista previa"),
+        limit = left.number_input(tr("Daily pick limit", "Límite diario de selecciones"),
                                   min_value=0, value=current.get("max_daily_bets", 3), key=prefix + "limit")
         cap = right.number_input(tr("Maximum stake per pick", "Monto máximo por selección"),
                                  min_value=0.0, value=current.get("max_stake_per_bet", 0.0), key=prefix + "cap")
@@ -138,7 +140,7 @@ def profile_editor():
 
 def profile_import():
     st.download_button(tr("CSV template", "Plantilla CSV"), PROFILE_TEMPLATE, "aba_profiles.csv", "text/csv")
-    file = st.file_uploader(tr("Choose profiles CSV", "Elegir CSV de perfiles"), type=["csv"], key=f"sub_upload_{workspace}")
+    file = st.file_uploader(tr("Choose profiles CSV", "Elegir CSV de perfiles"), type=["csv"], key=f"sub_upload_{workspace}", max_upload_size=10)
     pasted = st.text_area(t("profiles_csv"), key=f"subscriber_intelligence_profiles_csv_{workspace}")
     update = st.checkbox(tr("Update matching IDs", "Actualizar los ID coincidentes"), key=f"sub_update_{workspace}")
     if st.button(tr("Import profiles", "Importar perfiles"), key="sub_import"):
@@ -157,6 +159,53 @@ def profile_import():
                 return
             by_id[value["subscriber_id"]] = value
         save_profiles(list(by_id.values()))
+
+
+def workspace_backup():
+    st.caption(tr(
+        "Private, unencrypted JSON. Includes all profiles and the active subscriber ledger for this workspace. Restore only your own copies. No prices from previews, logins or proof records are saved.",
+        "JSON privado sin cifrar. Incluye todos los perfiles y el historial activo de este espacio. Usa solo tus propios respaldos. No guarda vistas previas, credenciales ni registros de prueba."))
+    if profiles or ledger:
+        try:
+            data = create_backup(workspace, profiles, ledger)
+        except ValueError:
+            st.warning(tr("Backup unavailable. Check for sensitive fields, invalid rows or more than 10 MB of data.",
+                          "No se pudo crear el respaldo. Revisa los campos sensibles, los registros y el límite de 10 MB."))
+        else:
+            st.download_button(tr("Download private backup", "Descargar respaldo privado"), data,
+                               f"aba_private_{workspace}.json", "application/json", key="sub_download_backup")
+    file = st.file_uploader(tr("Restore from JSON", "Restaurar desde JSON"), type=["json"],
+                            key=f"sub_restore_{workspace}", max_upload_size=10)
+    if file is None:
+        return
+    try:
+        if file.size > MAX_UPLOAD_BYTES:
+            raise ValueError
+        restored, history = read_backup(workspace, file.getvalue())
+    except ValueError:
+        st.error(tr("Invalid backup. Check the workspace ID, file contents and size. Nothing changed.",
+                    "Respaldo no válido. Revisa el ID del espacio, el contenido y el tamaño. No hubo cambios."))
+        return
+    st.caption(f"{t('profiles')} · {len(restored)}   /   " + tr("Ledger rows", "Registros") +
+               f" · {(history or {}).get('ledger_row_count', 0)}")
+    replace = bool(profiles or ledger)
+    if replace:
+        st.warning(tr("Restoring replaces all profiles and the entire subscriber ledger in this workspace. Save the current backup first.",
+                      "La restauración sustituye todos los perfiles y el historial del espacio. Guarda primero el respaldo actual."))
+    label = (tr("Replace profiles and ledger", "Sustituir perfiles e historial") if replace else
+             tr("Restore workspace", "Restaurar espacio"))
+    if st.button(label, key=f"sub_restore_apply_{workspace}_{file.file_id}"):
+        invalidate()
+        profile_map[workspace] = restored
+        if history is None:
+            ledger_map.pop(workspace, None)
+        else:
+            ledger_map[workspace] = history
+        for key in ("subscriber_ledger_report", "subscriber_ledger_scope", "subscriber_ledger_input_hash",
+                    "subscriber_ledger_active_workspace", "subscriber_export_sources"):
+            st.session_state.pop(key, None)
+        st.session_state["subscriber_restored"] = True
+        st.rerun()
 
 
 def market_input():
@@ -183,6 +232,27 @@ def market_input():
     return "", st.text_area(t("market_csv"), key=f"subscriber_intelligence_market_csv_{workspace}")
 
 
+def reason_label(value):
+    return ({"check subscriber ID capitalization": "Verifica mayúsculas y minúsculas del ID de suscriptor",
+             "check ledger event ID and date": "Revisa el ID y la fecha del evento en el historial",
+             "pending stake missing": "Falta el monto de un registro pendiente",
+             "check unresolved ledger result": "Verifica el resultado pendiente en el historial",
+             "check pending stakes": "Verifica los montos pendientes",
+             "event already in ledger": "El evento ya está en el historial",
+             "max daily bet limit": "Límite diario alcanzado",
+             "subscriber bankroll exhausted": "Capital disponible insuficiente",
+             "stake limit reached": "Límite de monto alcanzado",
+             "eligible": "Cumple los criterios",
+             "subscriber avoid-list match": "Término excluido por el suscriptor",
+             "risk level not allowed": "Nivel de riesgo no permitido",
+             "sport not preferred": "Deporte fuera de las preferencias",
+             "sportsbook unavailable to subscriber": "Casa no disponible para el suscriptor",
+             "bet type not preferred": "Mercado fuera de las preferencias",
+             "better or equivalent subscriber quote": "Ya hay una cuota igual o mejor",
+             "another selection for this event ranked higher": "Hay una selección mejor clasificada para este evento",
+             }.get(value, value) if LANG == "es" else value)
+
+
 def display_table(data, fields):
     labels = {
         "subscriber_id": "ID", "name": "Nombre", "enabled": "Activo", "risk_level": "Riesgo",
@@ -190,10 +260,13 @@ def display_table(data, fields):
         "personal_action": "Decisión", "event": "Evento", "market_type": "Mercado", "selection": "Selección",
         "sportsbook": "Casa", "decimal_odds": "Cuota", "model_probability": "Prob. del modelo",
         "implied_probability": "Prob. implícita", "ev": "VE", "risk_label": "Riesgo", "recommended_stake": "Monto",
+        "event_day": "Día del evento", "recorded": "Registradas", "in_preview": "En esta vista", "remaining": "Restantes",
         "filter_reason": "Motivo", "expires_at_utc": "Vence (UTC)", "minimum_playable_odds": "Cuota mínima",
     }
     table = pd.DataFrame(data).filter(items=fields)
     if LANG == "es":
+        if "filter_reason" in table:
+            table["filter_reason"] = table["filter_reason"].map(reason_label)
         if "personal_action" in table:
             table["personal_action"] = table["personal_action"].replace({
                 "NO BET": "No apostar", "BET": "Apta", "WATCH": "Observar", "WAIT FOR BETTER ODDS": "Esperar mejor cuota",
@@ -225,6 +298,19 @@ def show_report(report, rebuild):
                             format_func=lambda sid: f"{reports[sid]['subscriber_name']} · {sid}",
                             key=f"sub_result_{workspace}")
     person = reports[selected]
+    limits = person["exposure"]
+    if limits["review_reason"]:
+        st.warning(tr("Review only", "Solo revisión") + " · " + reason_label(limits["review_reason"]))
+    elif ledger:
+        with st.container(border=True):
+            amounts = st.columns(3)
+            for column, label, field in zip(amounts, (
+                tr("Pending stake", "Monto pendiente"), tr("Available", "Disponible"),
+                tr("After preview", "Después de la vista")),
+                ("pending_stake", "available_before_preview", "available_after_preview")):
+                column.metric(label, f"{limits[field]:,.2f}")
+            if limits["event_days"]:
+                display_table(limits["event_days"], ["event_day", "recorded", "in_preview", "remaining"])
     if not person["bet_count"]:
         st.info(tr("NO BET · No eligible price and selection for this profile.",
                    "SIN APUESTA · Ninguna selección y cuota cumple los requisitos del perfil."))
@@ -251,7 +337,7 @@ def show_report(report, rebuild):
             # Capture immutable inputs. Recheck prices on click where deferred downloads are available.
             data = (lambda fn=exporter: fn(rebuild())) if hasattr(st, "App") else exporter(report)
             st.download_button(t(label), data, f"aba_{label}_{suffix}.{ext}",
-                               "text/csv" if ext == "csv" else "application/json")
+                               "text/csv" if ext == "csv" else "application/json", on_click="ignore")
         st.json({field: report.get(field) for field in PAGE_CONTRACT_FIELDS if field not in
                  {"profiles", "personalized_rows", "subscriber_reports"}})
 
@@ -268,10 +354,16 @@ if workspace != normalize_workspace_id(workspace):
 if workspace != default:
     invalidate()
 st.session_state["aba_subscriber_workspace"] = workspace
-profiles = st.session_state.setdefault(PROFILES_KEY, {}).get(workspace, [])
+profile_map = st.session_state.setdefault(PROFILES_KEY, {})
+ledger_map = st.session_state.setdefault(LEDGERS, {})
+profiles = profile_map.get(workspace, [])
+ledger = active_ledger(st.session_state, workspace)
+if st.session_state.pop("subscriber_restored", False):
+    st.success(tr("Workspace restored. Rebuild the preview with current prices.",
+                  "Espacio restaurado. Vuelve a generar la vista previa con cuotas actuales."))
 st.subheader(t("profiles"))
-st.caption(tr("Profiles stay in this session. Save a private CSV before closing, then import it to resume.",
-              "Los perfiles duran esta sesión. Guarda un CSV privado antes de cerrar e impórtalo para continuar."))
+st.caption(tr("Save a private backup before closing. A refresh can clear this session.",
+              "Guarda un respaldo privado antes de cerrar. Actualizar la página puede borrar la sesión."))
 if st.session_state.pop("subscriber_saved", False):
     st.success(tr("Profile list updated.", "Lista de perfiles actualizada."))
 profile_csv = export_profiles_csv({"profiles": profiles, "workspace_id": workspace})
@@ -284,9 +376,19 @@ with st.expander(tr("Add or edit a profile", "Agregar o editar un perfil"), expa
     profile_editor()
 with st.expander(tr("Import profiles", "Importar perfiles")):
     profile_import()
+with st.expander(tr("Backup and restore", "Respaldar y restaurar")):
+    workspace_backup()
 st.subheader(t("rows"))
+if ledger:
+    st.caption(tr("Recorded activity", "Actividad registrada") + f" · {ledger['ledger_row_count']} " +
+               tr("rows. Limits count entries by event date in Mexico City. Pending stakes reduce available funds across dates.",
+                  "registros. Los límites usan la fecha del evento en la Ciudad de México. Los montos pendientes reducen el capital disponible en todas las fechas."))
+else:
+    st.caption(tr("No ledger loaded. Limits apply to this preview only. Add recorded activity to check across previews.",
+                  "Sin historial cargado. Los límites se aplican solo a esta vista. Agrega tus registros para incluir la actividad anterior."))
+st.page_link("pages/subscriber_ledger.py", label=tr("Manage recorded activity", "Administrar actividad registrada"))
 optimizer_json, market_csv = market_input()
-fingerprint = stable_hash("source", [workspace, profile_csv, optimizer_json, market_csv])
+fingerprint = stable_hash("source", [workspace, profile_csv, optimizer_json, market_csv, (ledger or {}).get("ledger_hash")])
 if fingerprint != st.session_state.get("subscriber_source_fingerprint"):
     invalidate()
 ready = any(p["enabled"] for p in profiles) and bool(optimizer_json.strip() or market_csv.strip())
@@ -298,7 +400,13 @@ if ready and (run or REPORT_KEY in st.session_state):
     previous = st.session_state.pop(REPORT_KEY, {})
     st.session_state.pop("subscriber_source_fingerprint", None)
     try:
-        rebuild = partial(build_subscriber_intelligence_from_text, workspace, profile_csv, optimizer_json, market_csv)
+        def rebuild():
+            # Check live references even for a deferred admin download from a previous render.
+            if profile_map.get(workspace) != profiles or ledger_map.get(workspace) is not ledger:
+                raise ValueError("Subscriber data changed")
+            return build_subscriber_intelligence_from_text(workspace, profile_csv, optimizer_json, market_csv,
+                                                           ledger_report=ledger)
+
         result = rebuild()
     except (TypeError, ValueError, OverflowError, RecursionError):
         invalidate()
