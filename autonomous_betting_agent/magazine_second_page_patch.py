@@ -715,6 +715,9 @@ def generate_parlay_candidates(pick: Any, *, validated_joints: Iterable[Mapping[
     data = _row(pick)
     observations: list[tuple[MarketCandidate, dict]] = []
     markets, diag = discover_markets(data, observations=observations)
+    # Runtime display hooks may localize the anchor or add a default
+    # presentation status. Only the original receipt may drive valuation.
+    observations[0] = (observations[0][0], data)
     eligible = [m for m in markets if _leg_is_eligible(m)[0]]
     demo = _demonstration_mode(data)
     quotes = _parse_markets(data.get("parlay_price_quotes")) + _parse_markets(data.get("combined_price_quotes"))

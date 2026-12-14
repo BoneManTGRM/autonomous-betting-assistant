@@ -226,7 +226,9 @@ def _ticket_notes(rows, es):
                    + f' {row["decimal_odds"]:.4f} · P {row["confidence"]:.2%} · '
                    + ("VE" if es else "EV") + f' {row["ev"]:+.2%}')
         if row.get("weakest_leg") is not None:
-            yield ("Selección más débil por VE individual" if es else "Weakest leg by single EV") + f' · #{row["weakest_leg"]+1}'
+            basis = ("por VE al retirarla" if es else "by removal EV") if row.get("weakest_basis") == "removal" else (
+                "por VE individual" if es else "by single EV")
+            yield ("Selección más débil" if es else "Weakest leg") + f' {basis} · #{row["weakest_leg"]+1}'
             if row.get("without_ev") is not None:
                 yield ("VE estimado sin esa selección" if es else "Estimated EV without that leg") + f' {row["without_ev"]:+.2%}'
 

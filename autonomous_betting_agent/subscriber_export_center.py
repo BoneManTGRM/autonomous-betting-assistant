@@ -151,7 +151,7 @@ def build_export_package(
         if row.get("market_type") == "parlay":
             from .subscriber_parlays import validate_ticket
             if not validate_ticket(profile, row):
-                client.update(_public_fields(row, ("selection_es", "weakest_leg", "without_ev",
+                client.update(_public_fields(row, ("selection_es", "weakest_leg", "weakest_basis", "without_ev",
                                                    "estimated_price", "conservative_ev")))
                 client["reviewed_ticket"] = True
         action = client.get("personal_action")

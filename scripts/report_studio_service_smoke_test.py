@@ -12,7 +12,7 @@ def sample_rows() -> pd.DataFrame:
     now = datetime.now(timezone.utc)
     return pd.DataFrame([
         {"event": "Upcoming Edge", "sport": "MLB", "market_type": "moneyline", "selection": "A",
-         "learned_model_probability": 0.62, "decimal_price": 2.10, "odds_source": "The Odds API",
+         "model_probability": 0.62, "sports_analysis_supported": True, "learned_model_probability": 0.62, "decimal_price": 2.10, "odds_source": "The Odds API",
          "provider_event_id": "fixture-2", "provider_verified": True, "sportsbook": "Book A",
          "price_timestamp": now.isoformat(), "event_start_utc": (now + timedelta(hours=1)).isoformat(),
          "proof_id": "P2", "grade": "PENDING"},
@@ -31,6 +31,11 @@ def run_smoke_test() -> None:
     assert summary["raw_rows"] == 6
     assert summary["cards"] == 6
     assert summary["official_publish_ready"] == 1
+    # A learned display value alone cannot substitute for a frozen original.
+    missing = sample_rows().drop(columns=["model_probability"])
+    abstain = build_report_studio_state(missing, brand, filters=ReportStudioFilters(max_rows=75))
+    assert report_studio_summary(abstain)["official_publish_ready"] == 0
+    assert abstain.groups["best_plays"].empty
     assert summary["client_report_ready"] == 4
     assert summary["learning_ready"] == 3
     assert summary["data_issues"] == 2

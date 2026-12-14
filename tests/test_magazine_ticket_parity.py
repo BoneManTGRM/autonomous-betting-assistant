@@ -68,3 +68,23 @@ def test_five_leg_export_has_same_comparisons_in_both_languages_and_csv():
     assert "5-leg parlay" in en.markdown and "Parlay de 5 selecciones" in es.markdown
     assert "Weakest" in en.markdown and "Más débil" in es.markdown
     assert "Provider Capability Audit" not in es.markdown
+
+
+def test_display_hook_cannot_alter_original_receipt_or_engine_decision(monkeypatch):
+    original = page.discover_markets
+
+    def localized(pick, **kwargs):
+        return original(dict(pick, final_decision="watchlist"), **kwargs)
+
+    monkeypatch.setattr(page, "discover_markets", localized)
+    inputs = [leg(1), leg(2)]
+    for row in inputs:
+        row.update(timestamp="now", source_mode="current-run", provider_verified=True,
+                   provider="Odds API", provider_event_id=row.pop("manual_event_id"))
+        del row["captured_at_utc"]
+    anchor = dict(inputs[0], advanced_market_rows=inputs[1:])
+    result, _ = page.generate_parlay_candidates(anchor)
+    assert result[0].status == page.PARLAY_WATCHLIST
+    assert result[0].combined_probability == pytest.approx(.36)
+    declined, _ = page.generate_parlay_candidates(dict(anchor, final_decision="no bet"))
+    assert declined[0].status == page.PARLAY_BLOCKED

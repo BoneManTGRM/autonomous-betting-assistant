@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime, timezone
 import hmac
+import math
 import secrets
 
 from .market_quote import utc_time
@@ -97,7 +98,7 @@ def reviews(profile, markets, *, tickets=(), joints=()):
                 line=None, team="", player="", prop_name="", event_start_utc=min(starts).isoformat(),
                 price_timestamp=observed.isoformat(), expires_at_utc=expiry.isoformat(),
                 decimal_odds=price, model_probability=p, calibrated_probability=p, confidence=p,
-                minimum_playable_odds=result["robust_break_even_price"] or 1 / p, implied_probability=1 / price, ev=result["estimated_ev"],
+                minimum_playable_odds=math.nextafter(result["robust_break_even_price"] or 1 / p, math.inf), implied_probability=1 / price, ev=result["estimated_ev"],
                 edge=p - 1 / price, risk_label=optimizer.HIGH, risk_score=3,
                 source_action="BET" if playable else "WATCH", personal_action="BET" if approved else "WATCH",
                 recommended_stake=min(_personalize_row({**profile, "parlay_preference": "single"}, leg)
@@ -105,7 +106,7 @@ def reviews(profile, markets, *, tickets=(), joints=()):
                 filter_reason=reason, why="verified ticket" if approved else "", why_not="" if approved else reason,
                 ticket_profile=stable_hash("recipient", profile), estimated_price=result["estimated_price"],
                 verification_method="ticket" if playable else "research",
-                weakest_leg=result.get("weakest_leg"), conservative_ev=result["uncertainty_adjusted_ev"],
+                weakest_leg=result.get("weakest_leg"), weakest_basis=result["weakest_basis"], conservative_ev=result["uncertainty_adjusted_ev"],
             )
             weakest = quote["weakest_leg"]
             if isinstance(weakest, int) and 0 <= weakest < len(result["contributions"]):
