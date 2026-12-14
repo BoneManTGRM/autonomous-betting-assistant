@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
 from autonomous_betting_agent.market_optimizer_preview import NO_PLAY, PLAYABLE_VALUE, WAIT_FOR_BETTER_ODDS, WATCH_ONLY, safe_float
+from autonomous_betting_agent.market_optimizer_preview import recheck_preview
 from autonomous_betting_agent.row_normalizer import safe_text
 
 SCHEMA_VERSION = "pro_recommendation_cards_v1"
@@ -175,7 +176,7 @@ def single_rating(row: Mapping[str, Any]) -> str:
 def profit_score(row: Mapping[str, Any]) -> float:
     ev = safe_float(row.get("ev")) or 0.0
     edge = safe_float(row.get("calibrated_edge") or row.get("edge")) or 0.0
-    prob = safe_float(row.get("calibrated_probability") or row.get("model_probability") or row.get("confidence")) or 0.0
+    prob = safe_float(row.get("calibrated_probability") or row.get("model_probability")) or 0.0
     if prob > 1:
         prob /= 100.0
     risk = _text(row.get("risk_level"))
@@ -188,10 +189,14 @@ def best_chain_pairing(row: Mapping[str, Any], chain_rows: Sequence[Mapping[str,
     event_id = _text(row.get("event_id"))
     selection = _text(row.get("selection"))
     for chain in chain_rows or []:
-        text = json.dumps(_safe(chain), sort_keys=True)
-        if event_id and event_id in text or selection and selection in text:
-            if _text(chain.get("final_action")) == "CHAIN PREVIEW":
-                return _text(chain.get("chain_id")) or ", ".join(_safe(chain.get("selections") or []))
+        if _text(chain.get("final_action")) != "CHAIN PREVIEW" or chain.get("analysis_type") == "parlay":
+            continue
+        events, selections = chain.get("events"), chain.get("selections")
+        if not isinstance(events, (list, tuple)) or not isinstance(selections, (list, tuple)):
+            continue
+        if (event_id and selection and len(events) == len(selections)
+                and any(_text(event) == event_id and _text(pick) == selection for event, pick in zip(events, selections))):
+            return _text(chain.get("chain_id")) or ", ".join(map(_text, selections))
     return "None"
 
 
@@ -300,7 +305,7 @@ def build_pro_recommendation_cards(
     context_rows: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     optimizer = dict(optimizer_report or {})
-    markets = market_rows_from_report(optimizer, market_rows)
+    markets = recheck_preview(market_rows_from_report(optimizer, market_rows))
     chains = chain_rows_from_report(optimizer, chain_rows)
     contexts = context_map(context_rows or [])
     cards = []

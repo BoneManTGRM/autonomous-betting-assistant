@@ -48,7 +48,7 @@ def probability(value: Any) -> float | None:
     parsed = to_float(value)
     if parsed is None:
         return None
-    if 1.0 < parsed <= 100.0:
+    if public_text(value).endswith("%") or 1.0 < parsed <= 100.0:
         parsed /= 100.0
     return parsed if 0.0 <= parsed <= 1.0 else None
 

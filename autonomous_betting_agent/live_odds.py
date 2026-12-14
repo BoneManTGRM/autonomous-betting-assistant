@@ -4,6 +4,7 @@ import json
 import math
 import os
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from statistics import mean
 from typing import Any, Dict, Iterator, List, Optional
@@ -11,6 +12,7 @@ from typing import Any, Dict, Iterator, List, Optional
 import requests
 
 from .learning import ProbabilityCalibrator
+from .market_quote import MAX_AGE, utc_time
 
 API_HOST = "https://api.the-odds-api.com"
 PLACEHOLDER_KEY_PARTS = ("your_", "placeholder", "example", "test_key", "demo_key", "real_odds_api_key", "api_key_here")
@@ -40,6 +42,9 @@ class OutcomePrice:
     market: str = "h2h"
     point: Optional[float] = None
     market_overround: Optional[float] = None
+    price_timestamp: str = ""
+    baseline_timestamp: str = ""
+    shadow_probability: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -118,16 +123,22 @@ def get_api_key(explicit_key: Optional[str] = None) -> str:
 def _get_json(path: str, params: Dict[str, Any]) -> Any:
     params = dict(params)
     params["apiKey"] = validate_api_key(str(params.get("apiKey", "")))
-    response = requests.get(f"{API_HOST}{path}", params=params, timeout=20)
     try:
+        response = requests.get(f"{API_HOST}{path}", params=params, timeout=20)
         response.raise_for_status()
-    except requests.HTTPError as exc:
-        if response.status_code == 401:
-            raise RuntimeError("Odds API rejected the key with 401 Unauthorized. Replace the placeholder/invalid key with a real active key.") from exc
-        if response.status_code == 429:
-            raise RuntimeError("Odds API quota/rate limit reached. Wait for quota reset or reduce scan size.") from exc
-        raise
-    return response.json()
+        payload = response.json()
+    except requests.RequestException as exc:
+        # The original exception includes a URL with the API key. Never chain it
+        # into an error shown by Streamlit or recorded in a public diagnosis.
+        status = getattr(exc.response, "status_code", None)
+        if status == 401:
+            raise RuntimeError("Odds API rejected the key with 401 Unauthorized.") from None
+        if status == 429:
+            raise RuntimeError("Odds API quota/rate limit reached. Wait for quota reset or reduce scan size.") from None
+        raise RuntimeError("Odds API request failed. Check the provider and retry.") from None
+    if not isinstance(payload, list) or any(not isinstance(item, dict) for item in payload):
+        raise RuntimeError("Unexpected Odds API response format.")
+    return payload
 
 
 def list_sports(api_key: str, include_all: bool = False) -> List[SportInfo]:
@@ -242,11 +253,13 @@ def _display_line_name(line: MarketLine) -> str:
 
 
 def _consensus(kind: str, point: float | None, sides: tuple[str, ...],
-               quotes: dict[str, tuple[float, ...]], titles: dict[str, str]) -> Iterator[tuple[MarketLine, OutcomePrice]]:
+               quotes: dict[str, tuple[float, ...]], titles: dict[str, str],
+               timestamps: dict[str, datetime | None]) -> Iterator[tuple[MarketLine, OutcomePrice]]:
     """Remove each book's own margin before averaging, with one vote per book."""
     implied = {key: tuple(1 / price for price in prices) for key, prices in quotes.items()}
     totals = {key: math.fsum(probs) for key, probs in implied.items()}
     margin = mean(total - 1 for total in totals.values())
+    baseline_time = max(timestamps.values()).isoformat() if all(timestamps.values()) else ""
     for i, side in enumerate(sides):
         prices = {key: quote[i] for key, quote in quotes.items()}
         best = max(prices, key=prices.get)
@@ -265,20 +278,28 @@ def _consensus(kind: str, point: float | None, sides: tuple[str, ...],
             source_count=line.source_count, best_price=line.best_price, worst_price=line.worst_price,
             price_range=line.price_range, best_bookmaker=line.best_bookmaker,
             market=kind, point=signed_point, market_overround=margin,
+            price_timestamp=timestamps[best].isoformat() if timestamps[best] else "",
+            baseline_timestamp=baseline_time,
         )
 
 
-def summarize_event(event: Dict[str, Any]) -> Optional[LiveEventSummary]:
+def summarize_event(event: Dict[str, Any], *, now: datetime | None = None) -> Optional[LiveEventSummary]:
+    """Parse recorded snapshots. Live scans supply a clock for pre-event filtering."""
     if not isinstance(event, dict):
         return None
     if not is_three_api_supported_sport(event.get("sport_key", ""), event.get("sport_title", "")):
         return None
+    if now is not None:
+        start = utc_time(event.get("commence_time"))
+        if not start or start <= now or not _name(event.get("id")) or event.get("completed"):
+            return None
     home, away = _name(event.get("home_team")), _name(event.get("away_team"))
     if not home or not away or home.casefold() == away.casefold():
         return None
     sides = {"h2h": (home, away, "Draw"), "spreads": (home, away), "totals": ("Over", "Under")}
     titles: dict[str, str] = {}
     grouped: dict[tuple[str, float | None], dict[str, tuple[float, ...] | None]] = {}
+    observed: dict[tuple[str, float | None], dict[str, datetime | None]] = {}
     for book in _items(event.get("bookmakers")):
         if not isinstance(book, dict):
             continue
@@ -293,8 +314,21 @@ def summarize_event(event: Dict[str, Any]) -> Optional[LiveEventSummary]:
             kind = _name(market.get("key"))
             if kind not in sides:
                 continue
+            timestamp = market.get("last_update", book.get("last_update"))
+            stamp = utc_time(timestamp)
+            # A present but invalid time is never a usable observation. Missing
+            # timestamps are supported only for undated research snapshots.
+            if now is not None and (timestamp is not None and not stamp
+                                    or stamp and not timedelta(0) <= now - stamp < MAX_AGE):
+                continue
             for point, prices in _book_lines(market, sides[kind]).items():
                 by_book = grouped.setdefault((kind, point), {})
+                times = observed.setdefault((kind, point), {})
+                if key in times and stamp != times[key] and stamp and times[key]:
+                    if stamp > times[key]:
+                        times[key], by_book[key] = stamp, prices
+                    continue
+                times[key] = stamp if key not in times or times[key] else None
                 # Conflicting snapshots have no reliable ordering. Discard both.
                 if key in by_book and by_book[key] != prices:
                     by_book[key] = None
@@ -305,13 +339,16 @@ def summarize_event(event: Dict[str, Any]) -> Optional[LiveEventSummary]:
     lines: list[tuple[MarketLine, OutcomePrice]] = []
     sources: set[str] = set()
     for (kind, point), by_book in grouped.items():
+        times = observed[kind, point]
+        if now is not None and any(times.values()):
+            by_book = {k: prices for k, prices in by_book.items() if times[k]}
         # Where a complete draw market exists, two-way quotes are not comparable.
         size = max((len(prices) for prices in by_book.values() if prices), default=0)
         quotes = {key: prices for key, prices in sorted(by_book.items()) if prices and len(prices) == size}
         if not quotes:
             continue
         sources.update(quotes)
-        for line, outcome in _consensus(kind, point, sides[kind][:size], quotes, titles):
+        for line, outcome in _consensus(kind, point, sides[kind][:size], quotes, titles, {key: times[key] for key in quotes}):
             if kind == "h2h":
                 h2h.append(outcome)
             else:
@@ -355,36 +392,19 @@ def _load_calibrator(path: str | Path | None) -> ProbabilityCalibrator | None:
 
 def _apply_calibration(summary: LiveEventSummary, calibrator: ProbabilityCalibrator) -> LiveEventSummary:
     h2h = [outcome for outcome in summary.outcomes if getattr(outcome, "market", "h2h") == "h2h"]
-    others = [outcome for outcome in summary.outcomes if getattr(outcome, "market", "h2h") != "h2h"]
     if not h2h:
         return summary
     adjusted = [calibrator.apply(outcome.normalized_probability) for outcome in h2h]
     total = sum(adjusted)
-    if total <= 0.0:
+    if not total > 0 or not all(0 <= value <= 1 for value in adjusted):
         return summary
-
-    calibrated_outcomes = [
-        replace(outcome, normalized_probability=adjusted_probability / total)
-        for outcome, adjusted_probability in zip(h2h, adjusted)
-    ]
-    calibrated_outcomes.sort(key=lambda item: item.normalized_probability, reverse=True)
-    favorite = calibrated_outcomes[0]
-    return LiveEventSummary(
-        event_id=summary.event_id,
-        sport_key=summary.sport_key,
-        sport_title=summary.sport_title,
-        commence_time=summary.commence_time,
-        home_team=summary.home_team,
-        away_team=summary.away_team,
-        favorite=favorite.name,
-        favorite_probability=favorite.normalized_probability,
-        outcomes=[*calibrated_outcomes, *others],
-        bookmaker_count=summary.bookmaker_count,
-        cycle_notes=summary.cycle_notes + [f"VERIFY: applied learned probability calibration from {calibrator.events_trained} graded events."],
-        market_overround=summary.market_overround,
-        spreads=summary.spreads,
-        totals=summary.totals,
-    )
+    # Historical learned_state is not a release authorization and can never
+    # change the observed de-vigged baseline, ranking, or displayed favorite.
+    shadow = iter(value / total for value in adjusted)
+    return replace(summary, outcomes=[
+        replace(outcome, shadow_probability=next(shadow)) if outcome.market == "h2h" else outcome
+        for outcome in summary.outcomes
+    ], cycle_notes=[*summary.cycle_notes, "Shadow calibration only. Original market probabilities retained."])
 
 
 def scan_market(
@@ -393,15 +413,29 @@ def scan_market(
     regions: str = "us,eu,uk",
     max_events: int = 25,
     markets: str = "h2h,spreads,totals",
-    learned_state_path: str | Path | None = "learned_state.json",
+    learned_state_path: str | Path | None = None,
+    *, now: datetime | None = None,
 ) -> List[LiveEventSummary]:
     if not is_three_api_supported_sport(sport_key):
         return []
     events = fetch_odds(api_key, sport_key=sport_key, regions=regions, markets=markets)
     calibrator = _load_calibrator(learned_state_path)
     summaries: List[LiveEventSummary] = []
-    for event in events[:max_events]:
-        summary = summarize_event(event)
+    as_of = now or datetime.now(timezone.utc)
+    fixtures: dict[str, dict | None] = {}
+    for event in events:
+        if not isinstance(event, dict) or event.get("sport_key") != sport_key:
+            continue
+        key = _name(event.get("id")).casefold()
+        # Conflicting versions of a fixture must not count as independent
+        # observations, nor can their books be safely spliced together.
+        fixtures[key] = event if key not in fixtures or fixtures[key] == event else None
+    for event in fixtures.values():
+        if len(summaries) >= max_events:
+            break
+        if event is None:
+            continue
+        summary = summarize_event(event, now=as_of)
         if summary is not None:
             if calibrator is not None and calibrator.events_trained > 0:
                 summary = _apply_calibration(summary, calibrator)

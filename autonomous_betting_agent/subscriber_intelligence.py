@@ -194,7 +194,7 @@ def row_action(row: Mapping[str, Any]) -> str:
     return {PLAYABLE_VALUE: BET, WATCH_ONLY: WATCH, WAIT_FOR_BETTER_ODDS: WAIT}.get(row.get("final_action"), NO_BET)
 
 
-def _filter_reason(profile: Mapping[str, Any], row: Mapping[str, Any]) -> str:
+def _filter_reason(profile: Mapping[str, Any], row: Mapping[str, Any], *, leg=False) -> str:
     if profile.get("enabled") is not True:
         return "subscriber disabled"
     sports = profile.get("preferred_sports")
@@ -205,8 +205,8 @@ def _filter_reason(profile: Mapping[str, Any], row: Mapping[str, Any]) -> str:
     bet_types = profile.get("preferred_bet_types")
     if bet_types and row["market_type"] not in {market_name(kind) for kind in bet_types}:
         return "bet type not preferred"
-    if profile.get("parlay_preference") == "parlay":
-        return "parlay only; exact combined price and joint model required"
+    if not leg and profile.get("parlay_preference") == "parlay":
+        return "parlay only; single excluded"
     if profile.get("avoid_list"):
         subjects = " ".join(_text(row.get(k)).lower() for k in (
             "event", "sport", "league", "selection", "market_type", "sportsbook", "player", "prop_name", "team",
@@ -277,6 +277,12 @@ def validate_subscriber_pick(profile: Mapping[str, Any], row: Mapping[str, Any])
         return "subscriber or action mismatch"
     if row.get("source_action") != BET:
         return "source did not approve this selection"
+    if row.get("market_type") == "parlay":
+        from .subscriber_parlays import validate_ticket
+        reason = validate_ticket(profile, row)
+        payload = {key: value for key, value in row.items() if key != "recommendation_id"}
+        return reason or ("" if row.get("recommendation_id") == stable_hash("subrec", payload, 18)
+                          else "recommendation changed")
     comparison = optimizer.score_market_row({**row, "risk_level": row.get("risk_label")})
     expected = _personalize_row(profile, comparison)
     if expected["personal_action"] != BET:
@@ -292,8 +298,11 @@ def validate_subscriber_pick(profile: Mapping[str, Any], row: Mapping[str, Any])
 
 
 def _personalize_scored(profile: Mapping[str, Any], markets: Sequence[Mapping[str, Any]],
-                        history: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
+                        history: Sequence[Mapping[str, Any]] = (), *, tickets=(), joints=()) -> dict[str, Any]:
     rows = [_personalize_row(profile, market) for market in markets]
+    if profile.get("parlay_preference") in {"both", "parlay"}:
+        from .subscriber_parlays import reviews
+        rows.extend(reviews(profile, markets, tickets=tickets, joints=joints))
     # Rank only accessible offers. A higher price at a different book cannot
     # displace the best matching offer the subscriber can actually use.
     best_quotes = {}
@@ -303,13 +312,13 @@ def _personalize_scored(profile: Mapping[str, Any], markets: Sequence[Mapping[st
     exposure = Exposure(profile, history)
     for row in ranked:
         contract = optimizer.contract_key(row)
-        event = row["event_id"].casefold()
+        events = {e.casefold() for e in row.get("leg_event_ids", [row["event_id"]])}
         if contract in best_quotes:
             reason = "better or equivalent subscriber quote"
-        elif event in selected_events:
+        elif events & selected_events:
             reason = "another selection for this event ranked higher"
         elif not (reason := exposure.reserve(row)):
-            selected_events.add(event)
+            selected_events.update(events)
             best_quotes[contract] = row
             continue
         row.update(personal_action=WATCH, recommended_stake=0.0, filter_reason=reason, why="", why_not=reason)
@@ -444,6 +453,7 @@ def build_subscriber_intelligence(
     market_rows: Sequence[Mapping[str, Any]] | None = None,
     *,
     ledger_report: Mapping[str, Any] | None = None,
+    tickets=(), joints=(),
 ) -> dict[str, Any]:
     profiles = [normalize_profile(profile, index) for index, profile in enumerate(subscriber_profiles or [])]
     checks = validate_profiles(profiles)
@@ -480,7 +490,8 @@ def build_subscriber_intelligence(
     markets = market_rows_from_report(optimizer_report, market_rows) if valid and enabled else []
     reports = []
     if markets and not any(check["status"] == FAIL for check in checks):
-        reports = [_personalize_scored(profile, markets, history[profile["subscriber_id"].casefold()])
+        reports = [_personalize_scored(profile, markets, history[profile["subscriber_id"].casefold()],
+                                       tickets=tickets, joints=joints)
                    for profile in enabled]
 
     checks.append(check_row("market_rows_present", "Global market rows supplied", PASS if markets else FAIL, details=f"rows={len(markets)}"))

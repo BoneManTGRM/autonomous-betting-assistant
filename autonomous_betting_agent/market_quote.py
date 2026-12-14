@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from fractions import Fraction
 from math import isfinite
 from typing import Any, Mapping
 
@@ -13,6 +15,10 @@ from .report_display_contract import LINE_FIELDS, _selection_tokens, canonical_m
 from .report_public_quality import first_value, has_exact_market_line, is_manual_verified_input, normalize_side
 from .row_normalizer import safe_text
 
+QUOTE_POLICY_VERSION = "verification_gate_v5_current_quote"
+MIN_EDGE = 0.02
+MIN_EV = 0.05
+MIN_PROBABILITY = 0.52
 MAX_AGE = timedelta(minutes=15)
 START_FIELDS = ("event_start_utc", "commence_time", "start_time", "scheduled_start")
 PRICE_TIMES = ("price_timestamp", "provider_timestamp", "odds_timestamp", "verified_timestamp", "captured_at_utc")
@@ -24,6 +30,7 @@ PARTICIPANT_PREFIX = {
 }
 SUPPORTED_MARKETS = {"moneyline", "spread", "run_line", "total", "team_total", "player_prop"}
 MARKET_ALIASES = {
+    "winner": "moneyline", "game_total": "total", "spreads": "spread",
     "h2h": "moneyline", "ml": "moneyline", "ganador": "moneyline", "money_line": "moneyline",
     "handicap": "spread", "point_spread": "spread", "totals": "total", "over_under": "total",
     "prop": "player_prop", "props": "player_prop", "puck_line": "run_line",
@@ -91,6 +98,59 @@ def probability(value: Any) -> float | None:
     return parsed if parsed is not None and 0 < parsed < 1 else None
 
 
+def calibrated_probability(row: Mapping[str, Any]) -> float | None:
+    if numeric_input_present(row.get("calibrated_probability")) or numeric_input_present(row.get("calibrated_prob")):
+        return _probability_aliases(row, "calibrated_probability", "calibrated_prob")
+    return raw_model_probability(row)
+
+
+def raw_model_probability(row: Mapping[str, Any]) -> float | None:
+    return _probability_aliases(row, "model_probability", "model_prob")
+
+
+def _probability_aliases(row: Mapping[str, Any], *keys: str) -> float | None:
+    values = [probability(row[k]) for k in keys if numeric_input_present(row.get(k))]
+    if not values or any(v is None or not math.isclose(v, values[0], rel_tol=1e-12) for v in values):
+        return None
+    return values[0]
+
+
+def _price_target(prob: float | None, margin: float, raw: float | None, quote: float | None) -> float | None:
+    if prob is None or not math.isfinite(prob) or not math.isfinite(margin) or prob <= max(margin, 0):
+        return None
+    # Work from decimal fractions. Binary division can otherwise turn a
+    # qualifying 1.75 at 60% into a requirement of 1.750001.
+    estimate = Fraction(str(prob))
+    inclusive = max(1 / (estimate - Fraction(str(margin))), (1 + Fraction(str(MIN_EV))) / estimate)
+    # A raw model that differs from the calibrated one also needs positive edge.
+    strict = 1 / Fraction(str(raw)) if raw and raw < prob else 0
+    increments = max(math.ceil(inclusive * 1_000_000), math.floor(strict * 1_000_000) + 1)
+    try:
+        target = increments / 1_000_000
+    except OverflowError:
+        return None
+    # Finer prices such as American -150 can meet both gates before rounding up.
+    if quote is not None and quote < target:
+        price = Fraction(str(quote))
+        if price >= inclusive and price > strict:
+            return quote
+    return target
+
+
+def minimum_price(row: Mapping[str, Any], selected: float | None, raw: float | None,
+                  price: float | None, blockers: list[str]) -> float | None:
+    """Apply the same full-precision value policy at ranking and publication."""
+    target = _price_target(selected, MIN_EDGE, raw, price)
+    supplied = row.get("minimum_playable_odds")
+    if numeric_input_present(supplied):
+        minimum = number(supplied)
+        if minimum is None or minimum <= 1:
+            blockers.append("invalid minimum price")
+        elif target is not None:
+            target = max(target, minimum)
+    return target
+
+
 def utc_time(value: Any) -> datetime | None:
     try:
         stamp = datetime.fromisoformat(safe_text(value).replace("Z", "+00:00"))
@@ -128,24 +188,30 @@ def selection_key(row: Mapping[str, Any]) -> str:
 
 
 def _market_issues(row: Mapping[str, Any], scored: Mapping[str, Any],
-                   canonical: Mapping[str, Any], fields: Mapping[str, Any]) -> list[str]:
+                   canonical: Mapping[str, Any], fields: Mapping[str, Any], *, require_sport: bool = True) -> list[str]:
     reasons = []
     kind, book, event_id = scored["market_type"], scored["sportsbook"], scored["event_id"]
-    if any(safe_text(scored[k]).lower() in {"", "unknown", "-", "no pick", "unavailable"}
-           for k in ("sport", "event", "event_id", "selection", "sportsbook")):
+    required = ("event", "event_id", "selection", "sportsbook") + (("sport",) if require_sport else ())
+    if any(safe_text(scored[k]).lower() in {"", "unknown", "-", "no pick", "unavailable"} for k in required):
         reasons.append("event, explicit event ID, sport, selection and sportsbook required")
-    if (_contradicts(row, event_id, "manual_event_id", "verified_event_id", "matched_event_id",
+    if (_contradicts(row, event_id, "event_id", "manual_event_id", "verified_event_id", "matched_event_id",
                      "quote_event_id", "provider_event_id", "game_id", "match_id")
             or _contradicts(row, book, "bookmaker", "book", "verified_book", "provider_book", "quote_book", "site")
             or _contradicts(row, scored["selection"], "verified_selection", "provider_selection", "quote_selection")
             or canonical.get("report_market_issue")):
         reasons.append("conflicting event, sportsbook, selection or line")
+    # Period-specific prices have different settlement rules. The public
+    # report contract currently supports only the full event.
+    if any(safe_text(row.get(k)) for k in ("period", "market_period", "provider_period", "quote_period")):
+        reasons.append("period-specific market requires separate verification")
     market_keys = ("market", "bet_type", "selected_market", "type", "verified_market", "provider_market", "quote_market")
     if any(market_name(row[k]) != kind for k in market_keys if safe_text(row.get(k))):
         reasons.append("conflicting market type")
     selection = _selection_tokens(scored["selection"])
     direction = normalize_side(selection)
-    if (any(number(row[k]) is None for k in LINE_FIELDS if numeric_input_present(row.get(k)))
+    if (any(number(row[k]) is None or number(row[k]) != fields["line"]
+            for k in LINE_FIELDS if numeric_input_present(row.get(k))
+            and not (kind == "moneyline" and safe_text(row[k]).lower() == "moneyline"))
             or re.search(r"(?<!\w)[+-]\s+\d|\d\s*[,/]\s*[+-]?\d", selection)):
         reasons.append("line must be numeric, with a decimal point if needed")
     if kind == "moneyline" and (fields["line"] is not None or HANDICAP.search(selection) or direction in {"Over", "Under"}):
@@ -205,7 +271,7 @@ def _timing_issues(row: Mapping[str, Any], fields: dict[str, Any], observed: dat
 
 def review_quote(row: Mapping[str, Any], scored: Mapping[str, Any], now: datetime) -> tuple[dict[str, Any], list[str]]:
     """Validate the original receipt before retaining a narrow, re-checkable set of fields."""
-    from .report_verification_gate import verify_current_provider_match
+    from .report_verification_gate import _restriction, source_denies_value, verify_current_provider_match
 
     canonical = canonical_market_row(row)
     observed = utc_time(first_value(row, *PRICE_TIMES))
@@ -233,6 +299,15 @@ def review_quote(row: Mapping[str, Any], scored: Mapping[str, Any], now: datetim
         "team": first_value(row, "team", "selection_team"),
     }
     reasons = []
+    # Row state and publish restrictions survive replay through raw CSV.
+    # Optimizer-specific WATCH and WAIT instructions are preserved by its own
+    # action selector, but other publication vetoes must not disappear.
+    if _restriction({k: v for k, v in row.items() if k not in {
+        "final_action", "source_action", "personal_action", "agent_decision", "final_decision", "final_recommendation"
+    }}):
+        reasons.append("source publication restricted")
+    if scored.get("ev") and scored["ev"] > 0 and source_denies_value(row):
+        reasons.append("source value was not positive")
     reasons.extend(_market_issues(row, scored, canonical, fields))
     reasons.extend(_timing_issues(row, fields, observed, start, now))
     modes = {safe_text(row[k]).lower().replace("-", "_").replace(" ", "_")

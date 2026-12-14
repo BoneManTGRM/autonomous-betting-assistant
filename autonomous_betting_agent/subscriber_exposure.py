@@ -1,6 +1,7 @@
 """Recorded subscriber activity and preview-only limits for a single workspace."""
 from __future__ import annotations
 
+import hashlib
 from collections import Counter, defaultdict
 from datetime import date
 from decimal import Decimal
@@ -56,6 +57,10 @@ def index_ledger(workspace: str, snapshot: Mapping | None) -> dict[str, list]:
     return grouped
 
 
+def event_token(event: str) -> str:
+    return hashlib.sha256(event.strip().casefold().encode()).hexdigest()[:24]
+
+
 class Exposure:
     """Reserve amounts within a single preview. No reservations are saved as transactions."""
 
@@ -65,6 +70,7 @@ class Exposure:
         self.proposed = Counter()
         self.selected = 0
         self.events = set()
+        self.ticket_events = set()
         self.pending = Decimal(0)
         self.block = ""
         for row in rows:
@@ -78,6 +84,8 @@ class Exposure:
             if not event or not day:
                 self.block = "check ledger event ID and date"
             self.events.add(event)
+            if event.startswith("ticket:"):
+                self.ticket_events.update(event.split(":")[1:])
             self.recorded[day] += 1
             if row["result"] == ledger.RESULT_PENDING:
                 amount = number(row.get("stake"))
@@ -101,12 +109,14 @@ class Exposure:
         amount = number(row["recommended_stake"])
         if not event or not day or amount is None or amount <= 0:
             return "invalid selection or stake"
-        if event in self.events:
+        legs = {e.strip().casefold() for e in row.get("leg_event_ids", [event])}
+        if event in self.events or legs & self.events or self.ticket_events.intersection(map(event_token, legs)):
             return "event already in ledger"
         if self.selected >= self.limit or self.recorded[day] + self.proposed[day] >= self.limit:
             return "max daily bet limit"
         if Decimal(str(amount)) > self.remaining:
             return "subscriber bankroll exhausted"
+        self.events.update(legs)
         self.remaining -= Decimal(str(amount))
         self.proposed[day] += 1
         self.selected += 1

@@ -109,7 +109,7 @@ def _public_fields(row: Mapping[str, Any], fields: Sequence[str]) -> dict[str, A
 def safe_client_row(row: Mapping[str, Any]) -> dict[str, Any]:
     return _public_fields(row, (
         "subscriber_id", "subscriber_name", "event", "event_id", "event_start_utc",
-        "sport", "sportsbook", "market_type", "selection", "player", "prop_name", "team",
+        "sport", "league", "sportsbook", "market_type", "selection", "player", "prop_name", "team",
         "line", "decimal_odds", "verification_method",
         "minimum_playable_odds", "price_timestamp", "expires_at_utc", "model_probability",
         "calibrated_probability", "implied_probability", "confidence", "ev", "edge",
@@ -148,6 +148,12 @@ def build_export_package(
     for row in recs:
         client = safe_client_row(row)
         client.update(subscriber_id=sid, subscriber_name=name)
+        if row.get("market_type") == "parlay":
+            from .subscriber_parlays import validate_ticket
+            if not validate_ticket(profile, row):
+                client.update(_public_fields(row, ("selection_es", "weakest_leg", "without_ev",
+                                                   "estimated_price", "conservative_ev")))
+                client["reviewed_ticket"] = True
         action = client.get("personal_action")
         if action == signals.BET:
             reason = signals.validate_subscriber_pick(profile, row)

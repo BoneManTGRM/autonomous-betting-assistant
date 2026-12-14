@@ -17,6 +17,7 @@ from autonomous_betting_agent.market_optimizer_preview import (
     odds_band,
     safe_float,
 )
+from autonomous_betting_agent.market_optimizer_preview import recheck_preview
 from autonomous_betting_agent.row_normalizer import safe_text
 
 SCHEMA_VERSION = "market_dashboard_bridge_v1"
@@ -236,7 +237,8 @@ def build_tracking_row(row: Mapping[str, Any], workspace_id: str, source_type: s
 
 def build_tracking_rows(workspace_id: str, market_rows: Sequence[Mapping[str, Any]], chain_rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     rows = [build_tracking_row(row, workspace_id, "single") for row in market_rows or []]
-    rows.extend(build_tracking_row(row, workspace_id, "chain") for row in chain_rows or [])
+    rows.extend(build_tracking_row(row, workspace_id, "parlay" if row.get("analysis_type") == "parlay" else "chain")
+                for row in chain_rows or [])
     return rows
 
 
@@ -360,7 +362,7 @@ def build_market_dashboard_bridge(
     avoid_rows: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     workspace = _text(workspace_id) or _text((optimizer_report or {}).get("workspace_id")) or "default"
-    markets = market_rows_from_report(optimizer_report, market_rows)
+    markets = recheck_preview(market_rows_from_report(optimizer_report, market_rows))
     chains = chain_rows_from_report(optimizer_report, chain_rows)
     avoid = avoid_rows_from_report(optimizer_report, avoid_rows)
     tracking = build_tracking_rows(workspace, markets, chains)

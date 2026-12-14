@@ -97,6 +97,8 @@ def _amount(value: float) -> str:
 def selection_label(row: Mapping[str, Any], es: bool) -> str:
     """Use the contract's exact line once, whether supplied in text or as a column."""
     kind = row["market_type"]
+    if kind == "parlay":
+        return "Parlay · " + row["selection_es" if es else "selection"]
     parts = [_MARKETS[kind][es]]
     if kind in _PREFIX:
         name = row["selection"].translate(str.maketrans("−–—", "---"))
@@ -135,7 +137,7 @@ def _source(row: Mapping[str, Any], es: bool) -> str:
     else:
         source = "Cuota registrada" if es else "Recorded quote"
     sport = sport_text(row.get("sport"), "es" if es else "en")
-    return " · ".join(part for part in (sport, row["sportsbook"], source) if part)
+    return " · ".join(part for part in (sport, row.get("league"), row["sportsbook"], source) if part)
 
 
 def _probability(value: float) -> str:
@@ -166,6 +168,12 @@ def _metrics(row: Mapping[str, Any], es: bool) -> list[tuple[str, str]]:
         ("Prob. implícita" if es else "Implied probability", _probability(implied)),
         ("Diferencia" if es else "Model gap", f"{gap * 100:+.1f} pp"),
     ])
+    fields.extend([
+        ("Cuota justa" if es else "Fair odds", f"{1 / used:.4f}"),
+        ("Cambio de VE por +0.10" if es else "EV change per +0.10", f"{used * .1:+.2%}"),
+    ])
+    if row.get("conservative_ev") is not None:
+        fields.append(("VE conservador" if es else "Conservative EV", f'{row["conservative_ev"]:+.2%}'))
     return fields
 
 
@@ -196,7 +204,31 @@ def _notes(es: bool, picks: bool) -> list[str]:
         ])
     notes.append("Análisis informativo. No hay apuestas automáticas ni ganancias garantizadas."
                  if es else "Research preview. No automatic wagering or guaranteed returns.")
+    notes.append("Validación histórica · Este informe no acredita resultados futuros. No se verificaron cambios de cuota, lesiones ni alineaciones."
+                 if es else "Historical validation · This report does not establish future performance. Price movement, injuries and lineups were not verified.")
     return notes
+
+
+def _ticket_notes(rows, es):
+    now = datetime.now(timezone.utc)
+    for row in rows:
+        if not row.get("reviewed_ticket") or row.get("market_type") != "parlay":
+            continue
+        if _excluded({**row, "personal_action": BET}, now):
+            continue
+        if row.get("personal_action") != BET:
+            if row.get("filter_reason") != "unverified combination":
+                continue
+            yield ("Parlay · Solo análisis. Falta una cuota exacta vigente o un modelo conjunto validado."
+                   if es else "Parlay · Research only. A current exact price or validated joint model is missing.")
+            yield selection_label(row, es)
+            yield (("Escenario de independencia · Cuota" if es else "Independence scenario · Odds")
+                   + f' {row["decimal_odds"]:.4f} · P {row["confidence"]:.2%} · '
+                   + ("VE" if es else "EV") + f' {row["ev"]:+.2%}')
+        if row.get("weakest_leg") is not None:
+            yield ("Selección más débil por VE individual" if es else "Weakest leg by single EV") + f' · #{row["weakest_leg"]+1}'
+            if row.get("without_ev") is not None:
+                yield ("VE estimado sin esa selección" if es else "Estimated EV without that leg") + f' {row["without_ev"]:+.2%}'
 
 
 def render_text(name: str, subscriber_id: str, generated: str, rows: Sequence[Mapping[str, Any]], es: bool) -> str:
@@ -216,6 +248,7 @@ def render_text(name: str, subscriber_id: str, generated: str, rows: Sequence[Ma
             lines.append("  ·  ".join(f"{label} {value}" for label, value in fields[i:i+2]))
         lines.extend(f"{label} {stamp}" for label, stamp in _times(row, es))
         lines.append("")
+    lines.extend(_ticket_notes(rows, es))
     if excluded:
         lines.extend(["Ofertas excluidas" if es else "Excluded offers", *excluded, ""])
     lines.append("Las cuotas no se actualizan en este archivo." if es else "Prices do not update in this file.")
@@ -289,6 +322,7 @@ def render_html(name: str, subscriber_id: str, generated: str, rows: Sequence[Ma
     if not picks:
         cards = ("<article><h2>SIN APUESTA</h2><p>Ninguna selección cumple todos los criterios actuales.</p></article>"
                  if es else "<article><h2>NO BET</h2><p>No selection meets all current criteria.</p></article>")
+    cards += "".join(f"<p>{escape(line)}</p>" for line in _ticket_notes(rows, es))
     if excluded:
         items = "".join(f"<li>{escape(item)}</li>" for item in excluded)
         cards += f'<aside><strong>{"Ofertas excluidas" if es else "Excluded offers"}</strong><ul>{items}</ul></aside>'
