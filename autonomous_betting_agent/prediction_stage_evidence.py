@@ -57,6 +57,10 @@ def capture_stage_evidence(rows: Any, *, origin_route: str, now: datetime | None
         captured.append({'built_row_index': index, 'fields': fields,
                          'missing_stage_fields': sorted(set(FIELDS.values()) - set(fields)),
                          'omitted_field_count': len(set(row) - set(FIELDS))})
+    return _encode_stage(captured, origin_route, clock)
+
+
+def _encode_stage(captured, origin_route, clock):
     body = {
         'schema': 'aba-pre-ranking-stage-evidence-v1',
         'origin_route': origin_route,
@@ -80,3 +84,38 @@ def capture_stage_evidence(rows: Any, *, origin_route: str, now: datetime | None
     if len(result.encode('utf-8')) > MAX_BYTES:
         raise ValueError('Stage snapshot exceeds size limit; no partial export')
     return result
+
+
+def read_stage_evidence(snapshot_json: str) -> dict[str, Any]:
+    """Check the original session envelope and digest, without freshly stamping it."""
+    if type(snapshot_json) is not str or len(snapshot_json.encode('utf-8')) > MAX_BYTES:
+        raise ValueError('Invalid snapshot size')
+    stage = json.loads(snapshot_json)
+    if not isinstance(stage, dict) or stage.get('origin_route') not in ('pro_predictor', 'pro_predictor_volume'):
+        raise ValueError('Unknown prediction route')
+    clock = datetime.fromisoformat(stage.get('stage_captured_at', ''))
+    if clock.tzinfo is None:
+        raise ValueError('Missing capture timezone')
+    rows = stage.get('rows')
+    if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_ROWS:
+        raise ValueError('Invalid stage rows')
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict) or set(row) != {'built_row_index', 'fields', 'missing_stage_fields', 'omitted_field_count'}:
+            raise ValueError('Invalid stage row shape')
+        fields = row['fields']
+        if (type(row['built_row_index']) is not int or row['built_row_index'] != index
+                or type(row['omitted_field_count']) is not int or row['omitted_field_count'] < 0
+                or not isinstance(fields, dict) or set(fields) - set(FIELDS.values())
+                or row['missing_stage_fields'] != sorted(set(FIELDS.values()) - set(fields))):
+            raise ValueError('Invalid stage fields')
+        for value in fields.values():
+            if isinstance(value, dict):
+                if set(value) != {'nonfinite_number'} or value['nonfinite_number'] not in ('NaN', '+Infinity', '-Infinity'):
+                    raise ValueError('Invalid numeric tag')
+            else:
+                _scalar(value)
+    # Only original, canonical session bytes are eligible for redisplay. This
+    # catches duplicate keys, unexpected flags and row edits, not forged sources.
+    if _encode_stage(rows, stage['origin_route'], clock) != snapshot_json:
+        raise ValueError('Stage snapshot integrity check failed')
+    return stage

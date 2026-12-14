@@ -27,7 +27,8 @@ LEDGER_TYPES = {
 }
 
 _BAD_STATUS = {"fail", "failed", "quarantine", "review", "blocked", "bad"}
-_RESEARCH_FLAGS = {"research", "test", "testing", "learning", "learning_only", "backfill"}
+_INTERNAL_RESEARCH = {"research_test_future_only", "legacy_uploaded_research_test", "all_high_confidence_internal_test"}
+_RESEARCH_FLAGS = _INTERNAL_RESEARCH | {"research", "test", "testing", "learning", "learning_only", "backfill"}
 _OFFICIAL_FLAGS = {"official", "official_ev", "+ev", "proof", "client"}
 _HIGH_CONFIDENCE_FLAGS = {"all_high_confidence", "high_confidence", "high_confidence_test", "b_high_confidence_test"}
 
@@ -57,11 +58,11 @@ def _first_text(row: Mapping[str, Any], names: tuple[str, ...]) -> str:
 
 
 def proof_id_value(row: Mapping[str, Any]) -> str:
-    return _first_text(row, ("proof_id", "lock_id", "id"))
+    return _first_text(row, ("proof_id", "lock_id"))
 
 
 def locked_at_value(row: Mapping[str, Any]) -> str:
-    return _first_text(row, ("locked_at_utc", "lock_time", "prediction_timestamp", "odds_timestamp", "created_at"))
+    return _first_text(row, ("locked_at_utc", "lock_time"))
 
 
 def event_start_value(row: Mapping[str, Any]) -> str:
@@ -103,8 +104,7 @@ def is_future_locked(row: Mapping[str, Any]) -> bool:
     locked_at = parse_dt(locked_at_value(row))
     event_start = parse_dt(event_start_value(row))
     if not locked_at or not event_start:
-        # Some imported verified ledgers already carry proof_status from the lock stage.
-        return _lower(row.get("proof_status")) == "locked_before_start"
+        return False
     return locked_at < event_start
 
 
@@ -118,8 +118,16 @@ def has_clean_audit(row: Mapping[str, Any]) -> bool:
     return True
 
 
+def is_reconstructed_proof(row: Mapping[str, Any]) -> bool:
+    """Historical tracker imports generated identifiers from non-lock fields."""
+    return (proof_id_value(row).upper().startswith(("OLP-SYN-", "LEG-"))
+            or _lower(row.get("ledger_type")) == "legacy_uploaded_research_test"
+            or _lower(row.get("proof_source_type")) == "legacy_uploaded_research_test"
+            or _lower(row.get("proof_source_type")) == "lock_ready_verified_tracker")
+
+
 def is_research_or_learning(row: Mapping[str, Any]) -> bool:
-    if is_demonstration_row(row):
+    if is_demonstration_row(row) or is_reconstructed_proof(row):
         return True
     values = {
         _lower(row.get("ledger_type")),
@@ -186,7 +194,7 @@ def classify_ledger_type(row: Mapping[str, Any]) -> str:
 
     if explicit in {QUARANTINE_LEDGER, "review", "review_only"} or audit_status in _BAD_STATUS:
         return QUARANTINE_LEDGER
-    if is_demonstration_row(row):
+    if is_demonstration_row(row) or is_reconstructed_proof(row) or explicit in _INTERNAL_RESEARCH:
         return RESEARCH_LEDGER
     if explicit in {LEARNING_ONLY_LEDGER, "learning", "backfill"} or _truthy(row.get("learning_only")):
         return LEARNING_ONLY_LEDGER

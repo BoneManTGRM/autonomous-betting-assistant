@@ -171,3 +171,8 @@ cython_debug/
 
 # Visual Studio Code
 # .vscode/
+
+# Local runtime records and operator configuration. Keep existing tracked fixtures.
+/.streamlit/secrets.toml
+/data/
+/.aba_state/

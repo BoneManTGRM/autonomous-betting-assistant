@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import hashlib
+
 import pandas as pd
 import streamlit as st
 
 from autonomous_betting_agent.commercial_platform_tools import load_persistent_ledger, normalize_workspace_id
-from autonomous_betting_agent.row_normalizer import safe_text
+from autonomous_betting_agent.security import MAX_UPLOAD_BYTES
 from autonomous_betting_agent.sidebar_nav import render_app_sidebar
+from autonomous_betting_agent.local_access import require_streamlit_access
 from autonomous_betting_agent.subscriber_ledger import (
-    build_subscriber_ledger_reports_from_text,
+    BLOCKED, REVIEW, build_subscriber_ledger_reports_from_text, matches_workspace,
+    results_worksheet, select_subscriber_ledger, subscriber_id,
     export_ledger_checks_csv,
     export_ledger_manifest_json,
     export_ledger_rows_csv,
@@ -21,66 +25,218 @@ from autonomous_betting_agent.subscriber_ledger import (
 
 st.set_page_config(page_title="Subscriber Ledger", layout="wide")
 LANG = render_app_sidebar("subscriber_ledger", language_key="subscriber_ledger_language")
+require_streamlit_access(st, allow_roles={"admin"})
 REPORT_KEY = "subscriber_ledger_report"
 PAGE_CONTRACT_FIELDS = ("schema_version", "workspace_id", "ledger_run_id", "ledger_hash", "mode", "ledger_status", "ledger_row_count", "subscriber_count", "unique_event_count", "global_summary", "subscriber_summaries", "ledger_rows", "sport_performance", "market_type_performance", "sportsbook_performance", "mistake_patterns", "ledger_checks", "safety_gates", "preview_only", "files_written", "live_changes")
 
 TEXT = {
     "en": {
-        "title": "Subscriber Ledger", "caption": "Builds subscriber-level result reports from the current proof ledger.", "help": "Usually no CSV paste is needed. This page will use the current saved proof ledger for the selected workspace. Manual CSV input is under Advanced.",
-        "workspace_id": "Workspace ID", "source": "Automatic source check", "run": "Build ledger reports", "advanced": "Advanced manual input", "ledger_csv": "Manual subscriber ledger CSV", "summary": "Summary", "global": "Global results", "subs": "Subscriber summaries", "rows": "Ledger rows", "sports": "Sport performance", "markets": "Market performance", "books": "Sportsbook performance", "patterns": "Mistake patterns", "checks": "Checks", "safety": "Safety details", "download_json": "Download ledger JSON", "download_rows": "Download rows CSV", "download_subs": "Download summaries CSV", "download_sports": "Download sport CSV", "download_markets": "Download market CSV", "download_books": "Download sportsbook CSV", "download_patterns": "Download patterns CSV", "download_checks": "Download checks CSV", "download_manifest": "Download manifest JSON", "preview_only": "Preview only", "no_files": "No files written.", "no_live": "No live changes.", "no_report": "Build ledger reports to view outputs.", "no_source": "No saved ledger rows found for this workspace. Lock picks in Odds Lock Pro first.",
+        "title": "Subscriber Ledger", "caption": "Review settled results for all subscribers or one person.",
+        "help": "Use a saved ledger with subscriber IDs, or import one CSV. Use the same stake units throughout. Each subscriber needs a unique ledger ID for each entry.",
+        "workspace_id": "Workspace ID", "source": "Saved rows with subscriber IDs", "run": "Build ledger reports",
+        "advanced": "Import CSV", "ledger_csv": "Paste ledger CSV", "upload": "Upload ledger CSV",
+        "template": "Download blank CSV template", "invalid": "Choose one source. Upload a nonempty UTF-8 CSV up to 10 MB or paste the CSV below.",
+        "manual": "Imported rows replace the saved rows in this preview only.",
+        "scope": "View and download", "all": "All subscribers", "summary": "Summary", "global": "All results",
+        "subs": "Subscribers", "rows": "Ledger rows", "sports": "Sports", "markets": "Markets",
+        "books": "Sportsbooks", "patterns": "Mistake patterns", "checks": "Checks", "safety": "Technical details",
+        "events": "Unique events", "net": "Profit / loss", "win_rate": "Win rate",
+        "basis": "Win rate counts wins and losses. ROI uses all settled stakes, including pushes and cancellations. Missing receipts leave totals blank. Estimates exclude unspecified fees.",
+        "blocked": "Resolve the input errors below before exporting. Check workspace, subscriber IDs, duplicate entries and settlement fields.",
+        "review": "Some rows need review. See Checks for details.",
+        "downloads": "Downloads for this selection",
+        "privacy": "All subscribers are included. Keep these files private or select one subscriber above.",
+        "download_json": "Ledger JSON", "download_rows": "Rows CSV", "download_subs": "Summaries CSV",
+        "download_sports": "Sports CSV", "download_markets": "Markets CSV", "download_books": "Sportsbooks CSV",
+        "download_patterns": "Patterns CSV", "download_checks": "Checks CSV", "download_manifest": "Manifest JSON",
+        "preview_only": "Preview only", "no_files": "No files written.", "no_live": "No live changes.",
+        "no_report": "Build the report to review results and download a copy.",
+        "no_source": "No saved entries match this workspace and a subscriber ID. Import a CSV to begin.",
+        "worksheet": "Results worksheet for", "prepare": "Download results worksheet",
+        "worksheet_help": "The worksheet lists selections from this session. Enter only recorded prices, amounts, books and outcomes. Remove unused rows before importing.",
+        "workspace_format": "Use a lowercase workspace ID of up to 48 letters, digits, hyphens or underscores.",
+        "next": "Open Subscriber Export Center",
+        "unavailable": "Saved ledger unavailable. You can still import a CSV.",
     },
     "es": {
-        "title": "Ledger de Subscribers", "caption": "Construye reportes por subscriber desde el ledger de prueba actual.", "help": "Normalmente no necesitas pegar CSV. Esta página usa el proof ledger guardado del workspace. Entrada manual está en Avanzado.",
-        "workspace_id": "ID de workspace", "source": "Revisión de fuente automática", "run": "Construir reportes ledger", "advanced": "Entrada manual avanzada", "ledger_csv": "CSV manual de subscriber ledger", "summary": "Resumen", "global": "Resultados globales", "subs": "Resumen por subscriber", "rows": "Filas ledger", "sports": "Performance por deporte", "markets": "Performance por mercado", "books": "Performance por sportsbook", "patterns": "Patrones de errores", "checks": "Checks", "safety": "Detalles de seguridad", "download_json": "Descargar JSON ledger", "download_rows": "Descargar CSV filas", "download_subs": "Descargar CSV summaries", "download_sports": "Descargar CSV deportes", "download_markets": "Descargar CSV mercados", "download_books": "Descargar CSV books", "download_patterns": "Descargar CSV patrones", "download_checks": "Descargar CSV checks", "download_manifest": "Descargar JSON manifest", "preview_only": "Solo preview", "no_files": "No escribe archivos.", "no_live": "No hace cambios live.", "no_report": "Construye reportes ledger para ver outputs.", "no_source": "No hay filas guardadas para este workspace. Bloquea picks en Odds Lock Pro primero.",
+        "title": "Historial de suscriptores", "caption": "Revisa los resultados de todos los suscriptores o de una sola persona.",
+        "help": "Usa un historial guardado con ID de suscriptor o importa un CSV. Usa la misma unidad para todos los importes. Cada registro de un suscriptor debe tener un ID único.",
+        "workspace_id": "ID del espacio de trabajo", "source": "Filas guardadas con ID de suscriptor", "run": "Generar informes",
+        "advanced": "Importar CSV", "ledger_csv": "Pega el historial en formato CSV", "upload": "Subir archivo CSV",
+        "template": "Descargar plantilla CSV en blanco", "invalid": "Elige una sola fuente. Sube un CSV UTF-8 con datos de hasta 10 MB o pega el texto.",
+        "manual": "Las filas importadas sustituyen a las guardadas solo en esta vista previa.",
+        "scope": "Ver y descargar", "all": "Todos los suscriptores", "summary": "Resumen", "global": "Resultados generales",
+        "subs": "Suscriptores", "rows": "Registros", "sports": "Deportes", "markets": "Mercados",
+        "books": "Casas de apuestas", "patterns": "Patrones de errores", "checks": "Revisión", "safety": "Detalles técnicos",
+        "events": "Eventos únicos", "net": "Ganancia / pérdida", "win_rate": "Aciertos",
+        "basis": "La tasa de aciertos solo incluye victorias y derrotas. El ROI incluye todos los importes liquidados, incluso empates y cancelaciones. Si faltan datos, los totales quedan en blanco. Las estimaciones excluyen comisiones sin especificar.",
+        "blocked": "Corrige los errores antes de exportar. Verifica el espacio de trabajo, los ID de suscriptor, los registros duplicados y los datos de liquidación.",
+        "review": "Algunas filas requieren atención. Consulta la pestaña Revisión.",
+        "downloads": "Descargas de esta selección",
+        "privacy": "Se incluyen todos los suscriptores. Mantén estos archivos privados o elige un solo suscriptor arriba.",
+        "download_json": "Historial JSON", "download_rows": "Registros CSV", "download_subs": "Resúmenes CSV",
+        "download_sports": "Deportes CSV", "download_markets": "Mercados CSV", "download_books": "Casas de apuestas CSV",
+        "download_patterns": "Patrones CSV", "download_checks": "Revisión CSV", "download_manifest": "Manifiesto JSON",
+        "preview_only": "Vista previa", "no_files": "No se escribieron archivos.", "no_live": "Sin cambios en vivo.",
+        "no_report": "Genera el informe para ver los resultados y descargar una copia.",
+        "no_source": "No hay registros guardados con este espacio e ID de suscriptor. Importa un CSV para comenzar.",
+        "worksheet": "Plantilla de resultados para", "prepare": "Descargar plantilla de resultados",
+        "worksheet_help": "La plantilla incluye selecciones de esta sesión. Registra solo cuotas, importes, casas de apuestas y resultados observados. Elimina las filas sin usar antes de importar.",
+        "workspace_format": "Usa un ID de hasta 48 letras minúsculas, dígitos, guiones bajos o guiones.",
+        "next": "Abrir el centro de exportación de informes",
+        "unavailable": "No se pudo leer el historial guardado. Puedes importar un CSV.",
     },
 }
+TEMPLATE = ("workspace_id,subscriber_id,ledger_id,date,event_id,event,sport,market_type,"
+            "selection,line,team,player,prop_name,sportsbook,odds_taken,stake,result,profit_loss,fees_units\n")
+
 
 def t(key: str) -> str:
-    return TEXT.get(LANG, TEXT["en"]).get(key, key)
+    return TEXT.get(LANG, TEXT["en"])[key]
 
-def _fragment(value: str | None) -> str:
-    return safe_text(value).split("_")[-1][:12] or "ledger"
 
 def _auto_ledger_csv(workspace_id: str) -> tuple[str, int]:
+    # The shared proof loader merges several sources, including unscoped session data.
     try:
         frame = load_persistent_ledger(workspace_id=workspace_id, active_only=False)
     except Exception:
-        frame = pd.DataFrame()
-    if frame.empty:
+        st.warning(t("unavailable"))
         return "", 0
-    return frame.to_csv(index=False), int(len(frame))
+    rows = [row for row in frame.to_dict("records")
+            if matches_workspace(row, workspace_id, require_id=True) and subscriber_id(row)]
+    return (pd.DataFrame(rows).to_csv(index=False), len(rows)) if rows else ("", 0)
 
-st.title(t("title")); st.caption(t("caption")); st.info(t("help"))
-workspace_id = normalize_workspace_id(st.text_input(t("workspace_id"), value=st.session_state.get("aba_test_window_id", "test_01"), key="subscriber_ledger_workspace_id"))
+
+def _clear_report() -> None:
+    st.session_state.pop(REPORT_KEY, None)
+    st.session_state.pop("subscriber_export_center_report", None)
+    st.session_state.pop("subscriber_ledger_scope", None)
+
+
+def _display(amount: float | None, fmt: str) -> str:
+    return format(amount, fmt) if amount is not None else "—"
+
+
+st.title(t("title"))
+st.caption(t("caption"))
+default = st.session_state.get("aba_subscriber_workspace", st.session_state.get("aba_test_window_id", "test_01"))
+workspace_id = st.text_input(t("workspace_id"), value=default, key="subscriber_ledger_workspace_id").strip()
+if workspace_id != normalize_workspace_id(workspace_id):
+    _clear_report()
+    st.error(t("workspace_format"))
+    st.stop()
+if st.session_state.get("subscriber_ledger_active_workspace") != workspace_id:
+    st.session_state["subscriber_ledger_active_workspace"] = workspace_id
+    st.session_state.pop("subscriber_ledger_csv", None)
+    _clear_report()
+
 auto_csv, auto_rows = _auto_ledger_csv(workspace_id)
-st.subheader(t("source")); cols = st.columns(2); cols[0].metric("saved ledger rows", auto_rows); cols[1].metric("workspace", workspace_id)
-if auto_rows <= 0: st.warning(t("no_source"))
-with st.expander(t("advanced"), expanded=False):
-    ledger_csv = st.text_area(t("ledger_csv"), value=auto_csv, key="subscriber_ledger_csv", height=220)
-if st.button(t("run"), key="subscriber_ledger_run", type="primary"):
-    st.session_state[REPORT_KEY] = build_subscriber_ledger_reports_from_text(workspace_id, ledger_csv or auto_csv)
-report = st.session_state.get(REPORT_KEY, {})
+st.caption(f"{t('source')} · {auto_rows}")
+with st.expander(t("advanced"), expanded=not auto_rows):
+    st.caption(t("help"))
+    st.download_button(t("template"), TEMPLATE, file_name="aba_subscriber_ledger.csv", mime="text/csv",
+                       key="subscriber_ledger_template")
+    preview = st.session_state.get("subscriber_intelligence_report") or {}
+    if preview.get("workspace_id") == workspace_id:
+        profiles = st.session_state.get("aba_subscriber_profiles", {}).get(workspace_id, [])
+        saved = {p["subscriber_id"]: p for p in profiles}
+        recipients = [p["subscriber_id"] for p in preview.get("profiles", [])
+                      if p["enabled"] and p == saved.get(p["subscriber_id"])]
+        if recipients:
+            person = st.selectbox(t("worksheet"), recipients, key=f"subscriber_worksheet_{workspace_id}")
+            worksheet = results_worksheet(preview, workspace_id, person)
+            if worksheet:
+                st.caption(t("worksheet_help"))
+                st.download_button(t("prepare"), worksheet, f"aba_results_{workspace_id}.csv",
+                                   mime="text/csv", key=f"subscriber_ledger_worksheet_{person}")
+    upload = st.file_uploader(t("upload"), type=["csv"], key=f"subscriber_ledger_upload_{workspace_id}")
+    pasted = st.text_area(t("ledger_csv"), key="subscriber_ledger_csv", height=130).strip()
+
+try:
+    if upload is not None:
+        if pasted or not 0 < upload.size <= MAX_UPLOAD_BYTES:
+            raise ValueError
+        pasted = upload.getvalue().decode("utf-8-sig").strip()
+        if not pasted:
+            raise ValueError
+    if len(pasted.encode("utf-8")) > MAX_UPLOAD_BYTES:
+        raise ValueError
+except ValueError:
+    _clear_report()
+    st.error(t("invalid"))
+    st.stop()
+
+if pasted:
+    st.caption(t("manual"))
+elif not auto_rows:
+    st.info(t("no_source"))
+source = pasted or auto_csv
+signature = hashlib.sha256(source.encode("utf-8")).hexdigest()
+if signature != st.session_state.get("subscriber_ledger_input_hash"):
+    st.session_state["subscriber_ledger_input_hash"] = signature
+    _clear_report()
+
+if st.button(t("run"), key="subscriber_ledger_run", type="primary", disabled=not source):
+    st.session_state[REPORT_KEY] = build_subscriber_ledger_reports_from_text(workspace_id, source)
+    if st.session_state[REPORT_KEY]["ledger_status"] != BLOCKED:
+        st.session_state["aba_subscriber_workspace"] = workspace_id
+report = st.session_state.get(REPORT_KEY)
 if not report:
-    st.info(t("no_report")); st.stop()
-metrics = st.columns(7); metrics[0].metric("status", report.get("ledger_status", "")); metrics[1].metric("rows", report.get("ledger_row_count", 0)); metrics[2].metric("subscribers", report.get("subscriber_count", 0)); metrics[3].metric("unique events", report.get("unique_event_count", 0)); metrics[4].metric("ROI", report.get("global_summary", {}).get("roi")); metrics[5].metric("win rate", report.get("global_summary", {}).get("win_rate_ex_push_cancel")); metrics[6].metric("fail", report.get("fail_count", 0))
-tabs = st.tabs([t("summary"), t("global"), t("subs"), t("rows"), t("sports"), t("markets"), t("books"), t("patterns"), t("checks")])
-with tabs[0]: st.json({field: report.get(field) for field in PAGE_CONTRACT_FIELDS})
-with tabs[1]: st.json(report.get("global_summary") or {})
-with tabs[2]: st.dataframe(pd.DataFrame(report.get("subscriber_summaries") or []), use_container_width=True, hide_index=True)
-with tabs[3]: st.dataframe(pd.DataFrame(report.get("ledger_rows") or []), use_container_width=True, hide_index=True)
-with tabs[4]: st.dataframe(pd.DataFrame(report.get("sport_performance") or []), use_container_width=True, hide_index=True)
-with tabs[5]: st.dataframe(pd.DataFrame(report.get("market_type_performance") or []), use_container_width=True, hide_index=True)
-with tabs[6]: st.dataframe(pd.DataFrame(report.get("sportsbook_performance") or []), use_container_width=True, hide_index=True)
-with tabs[7]: st.dataframe(pd.DataFrame(report.get("mistake_patterns") or []), use_container_width=True, hide_index=True)
-with tabs[8]: st.dataframe(pd.DataFrame(report.get("ledger_checks") or []), use_container_width=True, hide_index=True)
-with st.expander(t("safety"), expanded=False): st.json(report.get("safety_gates") or {})
-suffix = f"{safe_text(report.get('workspace_id'))}_{_fragment(report.get('ledger_hash'))}"
-st.download_button(t("download_json"), export_subscriber_ledger_json(report).encode("utf-8"), file_name=f"aba_subscriber_ledger_{suffix}.json", mime="application/json", key=f"subscriber_ledger_json_{safe_text(report.get('ledger_hash'))}")
-st.download_button(t("download_rows"), export_ledger_rows_csv(report).encode("utf-8"), file_name=f"aba_subscriber_ledger_rows_{suffix}.csv", mime="text/csv", key=f"subscriber_ledger_rows_{safe_text(report.get('ledger_hash'))}")
-st.download_button(t("download_subs"), export_subscriber_summaries_csv(report).encode("utf-8"), file_name=f"aba_subscriber_ledger_summaries_{suffix}.csv", mime="text/csv", key=f"subscriber_ledger_subs_{safe_text(report.get('ledger_hash'))}")
-st.download_button(t("download_sports"), export_sport_performance_csv(report).encode("utf-8"), file_name=f"aba_subscriber_ledger_sports_{suffix}.csv", mime="text/csv", key=f"subscriber_ledger_sports_{safe_text(report.get('ledger_hash'))}")
-st.download_button(t("download_markets"), export_market_type_performance_csv(report).encode("utf-8"), file_name=f"aba_subscriber_ledger_markets_{suffix}.csv", mime="text/csv", key=f"subscriber_ledger_markets_{safe_text(report.get('ledger_hash'))}")
-st.download_button(t("download_books"), export_sportsbook_performance_csv(report).encode("utf-8"), file_name=f"aba_subscriber_ledger_books_{suffix}.csv", mime="text/csv", key=f"subscriber_ledger_books_{safe_text(report.get('ledger_hash'))}")
-st.download_button(t("download_patterns"), export_mistake_patterns_csv(report).encode("utf-8"), file_name=f"aba_subscriber_ledger_patterns_{suffix}.csv", mime="text/csv", key=f"subscriber_ledger_patterns_{safe_text(report.get('ledger_hash'))}")
-st.download_button(t("download_checks"), export_ledger_checks_csv(report).encode("utf-8"), file_name=f"aba_subscriber_ledger_checks_{suffix}.csv", mime="text/csv", key=f"subscriber_ledger_checks_{safe_text(report.get('ledger_hash'))}")
-st.download_button(t("download_manifest"), export_ledger_manifest_json(report).encode("utf-8"), file_name=f"aba_subscriber_ledger_manifest_{suffix}.json", mime="application/json", key=f"subscriber_ledger_manifest_{safe_text(report.get('ledger_hash'))}")
+    st.caption(t("no_report"))
+    st.stop()
+if report["ledger_status"] == BLOCKED:
+    st.error(t("blocked"))
+    st.dataframe(pd.DataFrame(report["errors"]).astype(str), hide_index=True)
+    invalid = [{"ledger_id": row["ledger_id"], "accounting_issues": row["accounting_issues"]}
+               for row in report["ledger_rows"] if row["accounting_quarantined"]]
+    if invalid:
+        st.dataframe(pd.DataFrame(invalid), hide_index=True)
+    st.stop()
+
+options = [""] + [row["subscriber_id"] for row in report["subscriber_summaries"]]
+selected = st.selectbox(t("scope"), options, format_func=lambda sid: sid or t("all"), key="subscriber_ledger_scope")
+if selected:
+    report = select_subscriber_ledger(report, selected)
+if report["ledger_status"] == REVIEW:
+    st.warning(t("review"))
+
+totals = report["global_summary"]
+counts = st.columns(3)
+counts[0].metric(t("rows"), report["ledger_row_count"])
+counts[1].metric(t("events"), report["unique_event_count"])
+counts[2].metric(t("subs"), report["subscriber_count"])
+outcomes = st.columns(3)
+outcomes[0].metric(t("net"), _display(totals["profit_loss"], ",.2f"))
+outcomes[1].metric("ROI", _display(totals["roi"], ".1%"))
+outcomes[2].metric(t("win_rate"), _display(totals["win_rate_ex_push_cancel"], ".1%"))
+st.caption(t("basis"))
+
+tables = {"summary": "subscriber_summaries", "rows": "ledger_rows", "sports": "sport_performance",
+          "markets": "market_type_performance", "books": "sportsbook_performance", "patterns": "mistake_patterns",
+          "checks": "ledger_checks"}
+for tab, field in zip(st.tabs([t(key) for key in tables]), tables.values()):
+    frame = pd.DataFrame(report[field])
+    tab.dataframe(frame.astype(str) if field == "ledger_checks" else frame, hide_index=True)
+with st.expander(t("safety")):
+    st.json({field: report.get(field) for field in PAGE_CONTRACT_FIELDS if field not in tables.values()})
+
+st.page_link("pages/subscriber_export_center.py", label=t("next"))
+st.subheader(t("downloads"))
+if not selected and report["subscriber_count"] > 1:
+    st.warning(t("privacy"))
+st.caption(" ".join(t(key) for key in ("preview_only", "no_files", "no_live")))
+suffix = f"{workspace_id}_{report['ledger_hash'][-12:]}"
+downloads = {
+    "json": export_subscriber_ledger_json, "rows": export_ledger_rows_csv,
+    "subs": export_subscriber_summaries_csv, "sports": export_sport_performance_csv,
+    "markets": export_market_type_performance_csv, "books": export_sportsbook_performance_csv,
+    "patterns": export_mistake_patterns_csv, "checks": export_ledger_checks_csv,
+    "manifest": export_ledger_manifest_json,
+}
+columns = st.columns(3)
+for index, (name, export) in enumerate(downloads.items()):
+    ext, mime = ("json", "application/json") if name in ("json", "manifest") else ("csv", "text/csv")
+    with columns[index % 3]:
+        st.download_button(t(f"download_{name}"), export(report).encode("utf-8"),
+                           file_name=f"aba_subscriber_ledger_{name}_{suffix}.{ext}", mime=mime,
+                           key=f"subscriber_ledger_{name}_{report['ledger_hash']}")

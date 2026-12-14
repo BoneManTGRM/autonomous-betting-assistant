@@ -2,6 +2,7 @@ from typing import Any, Mapping, Sequence
 
 import pandas as pd
 
+from autonomous_betting_agent.commercial_platform_tools import session_rows as scoped_session_rows, workspace_rows
 from autonomous_betting_agent.dashboard_data_service import build_dashboard_data
 from autonomous_betting_agent.performance_ledger_service import rows_for_dashboard
 
@@ -111,14 +112,14 @@ def load_ledger_dashboard_rows(workspace_id: str) -> pd.DataFrame:
     return _compatibility_frame(rows_for_dashboard(_workspace(workspace_id)))
 
 
-def load_session_dashboard_rows(session_state: Mapping[str, Any] | None, keys: Sequence[str] | None = None) -> pd.DataFrame:
+def load_session_dashboard_rows(session_state: Mapping[str, Any] | None, keys: Sequence[str] | None = None, *, workspace_id: str | None = None) -> pd.DataFrame:
     if not session_state:
         return _compatibility_frame(pd.DataFrame())
     frames: list[pd.DataFrame] = []
     for key in keys or SESSION_DASHBOARD_KEYS:
         if key not in session_state:
             continue
-        frame = _as_frame(session_state.get(key))
+        frame = scoped_session_rows(session_state, key, workspace_id) if workspace_id else _as_frame(session_state.get(key))
         if frame.empty:
             continue
         frame = frame.copy(deep=True)
@@ -148,8 +149,8 @@ def choose_dashboard_rows(
 ) -> dict[str, Any]:
     warnings: list[str] = []
     ledger_rows = load_ledger_dashboard_rows(workspace_id)
-    session_rows = load_session_dashboard_rows(session_state)
-    uploaded_rows = load_uploaded_dashboard_rows(uploaded_frames)
+    session_rows = load_session_dashboard_rows(session_state, workspace_id=workspace_id)
+    uploaded_rows = workspace_rows(load_uploaded_dashboard_rows(uploaded_frames), workspace_id)
     if not ledger_rows.empty:
         selected_source = "ledger"
         selected = ledger_rows

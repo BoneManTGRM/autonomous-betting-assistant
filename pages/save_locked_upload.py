@@ -6,9 +6,11 @@ from typing import Any, Mapping
 import pandas as pd
 import streamlit as st
 
-from autonomous_betting_agent.commercial_platform_tools import filter_locked_proof_rows, load_persistent_ledger, merge_ledgers, normalize_workspace_id, save_persistent_ledger
-from autonomous_betting_agent.odds_lock_tools import lock_status, now_utc, parse_datetime_utc, profit_units, proof_hash
-from autonomous_betting_agent.pick_hold_store import save_held_rows
+from autonomous_betting_agent.commercial_platform_tools import (
+    filter_locked_proof_rows, load_persistent_ledger, merge_ledgers, normalize_workspace_id,
+    save_persistent_ledger, select_workspace, workspace_rows,
+)
+from autonomous_betting_agent.odds_lock_tools import now_utc
 from autonomous_betting_agent.row_normalizer import normalize_frame, safe_text
 from autonomous_betting_agent.sidebar_nav import render_app_sidebar
 
@@ -38,44 +40,55 @@ def repair_legacy_rows(frame: pd.DataFrame, *, workspace_id: str) -> pd.DataFram
     normalized = normalize_frame(frame)
     if normalized.empty:
         return pd.DataFrame()
-    locked_time = now_utc()
-    locked_dt = parse_datetime_utc(locked_time)
+    imported_at = now_utc()
     rows = []
     for row in normalized.to_dict('records'):
         item = dict(row)
-        item['locked_at_utc'] = safe_text(item.get('locked_at_utc') or item.get('locked_at') or item.get('prediction_timestamp') or item.get('created_at')) or locked_time
-        item['test_window_id'] = workspace_id
-        item['ledger_type'] = safe_text(item.get('ledger_type')) or 'legacy_uploaded_research_test'
-        item['official_ev_pick'] = False
-        item['research_lock_ready'] = True
-        item['official_lock_ready'] = False
-        item['public_confidence'] = safe_text(item.get('public_confidence')) or 'Legacy Uploaded Research/Test'
-        item['public_reason'] = safe_text(item.get('public_reason')) or 'Recovered uploaded research/test row after storage reset.'
-        item['stake_units'] = item.get('stake_units') or 1.0
-        item['proof_status'] = lock_status(item, locked_at=locked_dt)
-        item['profit_units'] = profit_units(item)
-        item['proof_hash'] = safe_text(item.get('proof_hash')) or proof_hash(item)
-        item['proof_id'] = safe_text(item.get('proof_id')) or _stable_id(item)
+        if not safe_text(item.get('event')) or not safe_text(item.get('prediction')):
+            continue
+        # The import is a new research record. Never backdate a lock from a
+        # prediction timestamp or present a reconstructed hash as original.
+        for field in ('proof_id', 'proof_hash', 'locked_at_utc'):
+            item['legacy_' + field] = item.pop(field, '')
+        item.update(
+            proof_id=_stable_id(item), imported_at_utc=imported_at, locked_at_utc=imported_at,
+            test_window_id=workspace_id, ledger_type='legacy_uploaded_research_test',
+            proof_source_type='legacy_uploaded_research_test', proof_status='reconstructed',
+            research_only=True, official_ev_pick=False, research_lock_ready=False, official_lock_ready=False,
+            public_confidence='Legacy research only', public_reason='Original lock unverified.',
+        )
         rows.append(item)
     return filter_locked_proof_rows(pd.DataFrame(rows))
 
 
 st.title('Save Locked Upload')
-st.caption('Saves an already locked CSV, or repairs a legacy 38-row proof file after storage was cleared.')
+st.caption('Import locked records. Incomplete legacy data is retained for research only.')
 
 workspace_input = st.text_input('Workspace ID', value=st.session_state.get('aba_test_window_id', 'test_01'))
 workspace_id = normalize_workspace_id(workspace_input)
-st.session_state['aba_test_window_id'] = workspace_id
+select_workspace(st.session_state, workspace_id)
 
-upload = st.file_uploader('Upload proof CSV', type=['csv'])
+upload = st.file_uploader('Upload proof CSV', type=['csv'], key=f'legacy_proof_{workspace_id}')
 if upload is None:
-    st.info('Upload the 38-row CSV here.')
+    st.info('Choose a CSV to review before saving.')
     st.stop()
 
-raw = pd.read_csv(upload)
+try:
+    raw = pd.read_csv(upload, dtype=str, keep_default_na=False)
+except (OSError, ValueError):
+    st.error('Could not read this CSV.')
+    st.stop()
+if len(workspace_rows(raw, workspace_id)) != len(raw):
+    st.error('CSV contains rows from another workspace.')
+    st.stop()
 locked = filter_locked_proof_rows(raw)
 repaired = repair_legacy_rows(raw, workspace_id=workspace_id) if locked.empty else pd.DataFrame()
 rows_to_save = locked if not locked.empty else repaired
+if len(rows_to_save) != len(raw):
+    st.error('Separate locked and legacy records and review missing or duplicate rows before saving.')
+    st.stop()
+if not repaired.empty:
+    st.warning('Reconstructed research only. The timestamp records this import, not the original prediction.')
 existing = load_persistent_ledger(workspace_id=workspace_id)
 combined = merge_ledgers(existing, rows_to_save)
 
@@ -94,9 +107,12 @@ if rows_to_save.empty:
 st.dataframe(rows_to_save, use_container_width=True, hide_index=True)
 
 if st.button('Save these rows to workspace', type='primary', use_container_width=True):
-    saved = save_persistent_ledger(combined, workspace_id=workspace_id)
+    try:
+        saved = save_persistent_ledger(rows_to_save, workspace_id=workspace_id)
+    except (ValueError, OSError):
+        st.error('Could not save. Review the workspace and existing ledger before retrying.')
+        st.stop()
     records = saved.to_dict('records') if not saved.empty else []
     for key in ['odds_lock_pro_locked_rows', 'public_proof_dashboard_refresh_rows']:
         st.session_state[key] = records
-        save_held_rows(key, records, workspace_id)
     st.success(f'Saved: {workspace_id} / {len(saved)} rows')

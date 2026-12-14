@@ -8,7 +8,7 @@ import pandas as pd
 import streamlit as st
 
 from autonomous_betting_agent import proof_center_control_service
-from autonomous_betting_agent.commercial_platform_tools import load_persistent_ledger, normalize_workspace_id
+from autonomous_betting_agent.commercial_platform_tools import load_persistent_ledger, normalize_workspace_id, workspace_rows
 from autonomous_betting_agent.event_list_dedupe import collapse_to_event_rows, event_duplicate_summary
 from autonomous_betting_agent.explanations import build_client_safe_pick_summary
 from autonomous_betting_agent.grading_rules import summarize_event_level, summarize_row_level
@@ -740,10 +740,8 @@ workspace_id = normalize_workspace_id(st.session_state.get("aba_test_window_id",
 st.caption(f"{t('workspace')}: {workspace_id}")
 
 store = LocalStorage()
-local_rows = store.load_rows()
+local_rows = to_records(workspace_rows(store.load_rows(), workspace_id, untagged_workspace="test_01"))
 ledger_rows = to_records(load_persistent_ledger(workspace_id=workspace_id, active_only=False))
-if not ledger_rows and workspace_id != "default":
-    ledger_rows = to_records(load_persistent_ledger(active_only=False))
 rows = merge_rows(local_rows, ledger_rows)
 st.caption(t("source_counts").format(total=len(rows), local=len(local_rows), ledger=len(ledger_rows)))
 
@@ -856,6 +854,9 @@ with tabs[5]:
     source_file = safe_text(getattr(uploaded_csv, "name", "uploaded.csv")) or "uploaded.csv"
     approval_reason = st.text_input(t("approval_reason"), value="", key="proof_center_approval_reason")
     upload_frame, upload_warnings, upload_errors = validate_uploaded_proof_csv(uploaded_csv)
+    if len(workspace_rows(upload_frame, control_workspace)) != len(upload_frame):
+        upload_errors.append("El CSV contiene filas de otro espacio." if LANG == "es"
+                             else "CSV contains rows from another workspace.")
     current_fingerprint = proof_center_upload_fingerprint(uploaded_csv, control_workspace, source_key, source_file) if uploaded_csv is not None else ""
 
     st.markdown(f"**{t('upload_status')}**")

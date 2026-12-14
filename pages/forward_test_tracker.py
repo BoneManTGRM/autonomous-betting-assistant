@@ -6,6 +6,8 @@ import json
 
 import streamlit as st
 
+from autonomous_betting_agent.prediction_capture_ui import render_stage_evidence
+from autonomous_betting_agent.prediction_stage_evidence import SESSION_KEY
 from autonomous_betting_agent.prospective_evidence import (
     prepare_packet, preparation_template, receipt_template, review_packet,
 )
@@ -94,6 +96,8 @@ st.write(T['steps'])
 mode = st.radio(T['mode'], ['prepare', 'review', 'legacy'], format_func=lambda key: T[key], key=f'{PREFIX}_mode', horizontal=True)
 
 if mode == 'prepare':
+    if st.session_state.get(SESSION_KEY):
+        render_stage_evidence(st.session_state[SESSION_KEY], LANG, show_rows=True)
     st.caption(T['schema'])
     st.download_button(T['template'], dump(preparation_template()), 'prospective_preparation_blank.json', 'application/json')
     source = st.text_area(T['input'], height=300, key=f'{PREFIX}_source')

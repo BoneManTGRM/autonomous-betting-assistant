@@ -34,6 +34,9 @@ from autonomous_betting_agent.commercial_platform_tools import (
     normalize_workspace_id,
     proof_audit_summary,
     save_persistent_ledger,
+    select_workspace,
+    session_rows,
+    workspace_rows,
 )
 from autonomous_betting_agent.dynamic_odds_display import build_dynamic_odds_shadow_rows, dynamic_odds_shadow_safety_summary
 from autonomous_betting_agent.four_tool_orchestrator import page_health_frame
@@ -261,6 +264,7 @@ TEXT = {
 }
 
 RESEARCH_TEST_IGNORED_BLOCKERS = {
+    'watch_only', 'no_positive_value',
     'missing_decimal_price', 'missing_bookmaker_or_odds_source', 'invalid_decimal_price',
     'negative_model_edge', 'negative_expected_value', 'robust_ev_below_0', 'robust_profit80_below_0',
     'strict_robust_ev_below_1_5pct', 'price_range_risk_too_high', 'price_range_risk_above_profit_mode_limit',
@@ -315,13 +319,12 @@ def save_to_local_storage(frame: pd.DataFrame, *, source_label: str) -> None:
 
 def rows_from_sources(workspace_id: str) -> tuple[str, list[dict[str, Any]]]:
     for key in HANDOFF_KEYS:
-        rows = st.session_state.get(key) or []
-        if rows:
-            return key, [dict(row) for row in rows if isinstance(row, dict)]
+        rows = session_rows(st.session_state, key, workspace_id)
+        if not rows.empty:
+            return key, rows.to_dict('records')
     key, rows = load_first_available(HANDOFF_KEYS, workspace_id)
     if rows:
-        st.session_state[key] = rows
-        return f'local:{key}', rows
+        return f'local:{key}', workspace_rows(rows, workspace_id).to_dict('records')
     return '', []
 
 
@@ -333,16 +336,19 @@ def read_inputs(workspace_id: str) -> tuple[str, pd.DataFrame]:
     if use_session and rows:
         frames.append(pd.DataFrame(rows))
         names.append(label or 'saved_rows')
-    uploads = st.file_uploader(t('upload'), type=['csv'], accept_multiple_files=True)
+    uploads = st.file_uploader(t('upload'), type=['csv'], accept_multiple_files=True, key=f'odds_lock_upload_{workspace_id}')
     if uploads:
         for upload in uploads:
             try:
                 frame = pd.read_csv(upload)
+                if frame.empty or len(workspace_rows(frame, workspace_id)) != len(frame):
+                    raise ValueError('CSV vacío o de otro espacio' if LANG == 'es' else 'Empty CSV or different workspace')
                 frame['source_file'] = upload.name
                 frames.append(frame)
                 names.append(upload.name)
             except Exception as exc:
-                st.warning(f'{upload.name}: {exc}')
+                st.error(f'{upload.name}: {exc}')
+                st.stop()
     if not frames:
         return '', pd.DataFrame()
     return ', '.join(names), pd.concat(frames, ignore_index=True, sort=False)
@@ -432,7 +438,7 @@ def _first_float(row: Mapping[str, Any], names: list[str]) -> float | None:
 
 def research_stake_units(row: Mapping[str, Any], *, max_units: float) -> float:
     incoming = _first_float(row, ['stake_units', 'recommended_stake_units'])
-    if incoming is None or incoming <= 0:
+    if incoming is None:
         incoming = 1.0
     return round(max(0.0, min(float(max_units), incoming)), 2)
 
@@ -482,17 +488,16 @@ def mark_official_locked(frame: pd.DataFrame, workspace_id: str) -> pd.DataFrame
 def publish_locked_rows(locked: pd.DataFrame, *, source_label: str, workspace_id: str) -> pd.DataFrame:
     if locked.empty:
         return pd.DataFrame()
-    locked = locked.copy()
-    locked['test_window_id'] = workspace_id
-    existing = load_persistent_ledger(workspace_id=workspace_id)
-    session_locked = pd.DataFrame(st.session_state.get('odds_lock_pro_locked_rows', []))
-    combined = merge_ledgers(existing, locked, session_locked)
-    saved = save_persistent_ledger(combined, workspace_id=workspace_id)
-    final = saved if not saved.empty else filter_locked_proof_rows(locked)
+    try:
+        final = save_persistent_ledger(locked, workspace_id=workspace_id)
+    except (OSError, ValueError):
+        st.error('No se pudo guardar el registro. Revisa el almacenamiento.' if LANG == 'es'
+                 else 'Could not save the ledger. Check the workspace and storage.')
+        st.stop()
     records = final.to_dict('records')
     for key in ['odds_lock_pro_locked_rows', 'public_proof_dashboard_refresh_rows', 'ara_latest_predictions']:
         st.session_state[key] = records
-        save_held_rows(key, records, workspace_id)
+    save_held_rows('ara_latest_predictions', records, workspace_id)
     st.session_state['ara_latest_predictions_source'] = f'Odds Lock Pro {source_label}:{workspace_id}'
     save_to_local_storage(final, source_label=source_label)
     return final
@@ -645,7 +650,7 @@ st.caption(t('saved_note'))
 with st.expander(t('input'), expanded=True):
     workspace_input = st.text_input(t('test_window'), value=st.session_state.get('aba_test_window_id', 'test_01'), help=t('test_window_help'))
     workspace_id = normalize_workspace_id(workspace_input)
-    st.session_state['aba_test_window_id'] = workspace_id
+    select_workspace(st.session_state, workspace_id)
     source_name, raw = read_inputs(workspace_id)
     include_watch = st.checkbox(t('include_watch'), value=True)
     analyst = st.text_input(t('analyst'), value='ABA Signal Pro · Powered by Reparodynamics')
@@ -683,8 +688,7 @@ else:
 
 official_candidates = review_rows[review_rows.get('official_lock_ready', pd.Series(dtype=bool)).fillna(False)].copy() if not review_rows.empty else pd.DataFrame()
 research_candidates = review_rows[review_rows.get('research_lock_ready', pd.Series(dtype=bool)).fillna(False)].copy() if not review_rows.empty else pd.DataFrame()
-session_locked = filter_locked_proof_rows(pd.DataFrame(st.session_state.get('odds_lock_pro_locked_rows', [])))
-active_locked = merge_ledgers(persistent_locked, session_locked, uploaded_locked)
+active_locked = merge_ledgers(persistent_locked, uploaded_locked)
 
 status_cols = st.columns(6)
 status_cols[0].metric(t('input_rows'), int(len(normalized)))

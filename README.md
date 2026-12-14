@@ -9,6 +9,19 @@ ABA Signal Pro is a proprietary, source-available sports analytics, proof-tracki
 
 **Important:** this software does not execute transactions, does not guarantee winners, and does not guarantee returns. It is an analytics and research system. Any real-world decision remains the responsibility of the user.
 
+## Run locally
+
+Use Python 3.11 or 3.12 in a virtual environment.
+
+```sh
+python -m pip install -r requirements.txt
+python -m streamlit run streamlit_app.py --server.address=127.0.0.1
+```
+
+Open **Compare odds** to enter prices or import a CSV. **Manage subscribers** opens the profile editor. Follow the [local subscriber guide](docs/LOCAL_SUBSCRIBERS.md) to compare books, create an individual English or Spanish report, and review outcomes. Save profile and ledger CSVs privately before closing the session.
+
+The default app has no login. Keep it local. See [owner-only deployment](docs/OWNER_DEPLOYMENT.md) for the separate gated entrypoint. A price-only scan produces research rows. Independent analysis and a current verified quote are required for subscriber eligibility.
+
 ## Local-first commercial workflow
 
 ```text

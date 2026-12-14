@@ -2,9 +2,11 @@
 
 On Pro Predictor or Pro Predictor Volume, the paper-evidence panel can download
 available fields from every row in `pro_predictor_all_rows` with one tap. It
-works on reruns without another scan. It reads only this session key, never
-saved lists or history. Opening the panel does not buy data, place a bet, train,
-promote a model or change stored records. Existing scan actions are unchanged.
+works on reruns without another scan. It reads predictions only from this session
+key and checks their originating workspace. It never loads saved lists or
+history. A new scan request or a session reset retires the previous downloads,
+even if the next scan fails or no decisions pass. Opening the panel does
+not buy data, place a bet, train, promote a model or change stored records.
 
 This is an **evidence snapshot and gap report**, not a completed prospective
 packet or authenticated forward test. Current predictor output lacks exact

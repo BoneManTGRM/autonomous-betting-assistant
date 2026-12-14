@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
 import pandas as pd
 
+from .value_math import lacks_sports_support, odds_market_fresh, odds_source_verified
 from .row_normalizer import normalize_frame, probability_value, result_status, safe_text
 
 PUBLIC_COLUMNS = [
@@ -51,9 +53,9 @@ def parse_datetime_utc(value: Any) -> datetime | None:
 def decimal_to_implied(decimal_price: Any) -> float | None:
     try:
         price = float(decimal_price)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    if price <= 1.0:
+    if not math.isfinite(price) or price <= 1.0:
         return None
     return round(1.0 / price, 6)
 
@@ -65,9 +67,9 @@ def bookmaker_or_source(row: Mapping[str, Any]) -> str:
 def _safe_float(value: Any) -> float | None:
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    if pd.isna(parsed):
+    if not math.isfinite(parsed):
         return None
     return parsed
 
@@ -179,10 +181,24 @@ def tier_cap(row: Mapping[str, Any], *, max_units: float) -> float:
     return max(0.0, cap)
 
 
+def _watch_only(row: Mapping[str, Any]) -> bool:
+    decision = safe_text(row.get('agent_decision')) or safe_text(row.get('decision'))
+    return (
+        lacks_sports_support(row)
+        or decision.lower() in {'watch_only', 'watch', 'research_watch'}
+        or not odds_source_verified(row, _safe_float(row.get('decimal_price')))
+        or not odds_market_fresh(row)
+    )
+
+
 def recommended_stake_units(row: Mapping[str, Any], *, max_units: float = 0.5, risk_multiplier: float = 0.15) -> float:
+    if _watch_only(row) or (model_edge(row) or 0) <= 0 or (expected_value(row) or 0) <= 0:
+        return 0.0
     probability = probability_value(row, 'model_probability')
     price = _safe_float(row.get('decimal_price'))
     fraction = kelly_fraction(probability, price)
+    if fraction <= 0:
+        return 0.0
     agent_decision = safe_text(row.get('agent_decision') or row.get('decision')).lower()
     agent_score = _safe_float(row.get('agent_score')) or 0.0
     scanner_score = _safe_float(row.get('scanner_strength_score')) or 0.0
@@ -258,6 +274,8 @@ def lock_status(row: Mapping[str, Any], locked_at: datetime | None = None) -> st
 
 def lock_blockers(row: Mapping[str, Any], *, require_future: bool = False, locked_at: datetime | None = None) -> list[str]:
     blockers: list[str] = []
+    if _watch_only(row):
+        blockers.append('watch_only')
     for field in REQUIRED_OFFICIAL_LOCK_FIELDS:
         if not safe_text(row.get(field)):
             blockers.append(f'missing_{field}')
@@ -274,6 +292,10 @@ def lock_blockers(row: Mapping[str, Any], *, require_future: bool = False, locke
     robust_profit = robust_profit_at_80(row)
     risk = price_range_risk(row)
     tier = safe_text(row.get('volume_tier')).lower()
+    price = _safe_float(row.get('decimal_price'))
+    # A stale uploaded EV or edge column must not overrule the actual quote.
+    if edge == 0.0 or ev == 0.0 or (probability is not None and price is not None and probability * price <= 1.0):
+        blockers.append('no_positive_value')
     if edge is not None and edge < 0.0:
         blockers.append('negative_model_edge')
     if ev is not None and ev < 0.0:
@@ -295,6 +317,8 @@ def lock_blockers(row: Mapping[str, Any], *, require_future: bool = False, locke
 
 
 def _decision_candidate(row: Mapping[str, Any], *, include_watch: bool) -> bool:
+    if _watch_only(row):
+        return include_watch
     decision = safe_text(row.get('agent_decision') or row.get('decision')).lower()
     lock_ready = safe_text(row.get('lock_ready')).lower() in {'true', '1', 'yes', 'y'}
     ultra = safe_text(row.get('ultra80_candidate')).lower() in {'true', '1', 'yes', 'pass'}
@@ -327,8 +351,9 @@ def prepare_lock_candidates(
         if not _decision_candidate(row, include_watch=include_watch):
             continue
         item = dict(row)
-        if not safe_text(item.get('agent_decision') or item.get('decision')) and include_watch:
+        if _watch_only(item) or (not safe_text(item.get('agent_decision') or item.get('decision')) and include_watch):
             item['agent_decision'] = 'watch_only'
+            item['decision'] = 'watch_only'
         if not safe_text(item.get('bookmaker')) and bookmaker_or_source(item):
             item['bookmaker'] = bookmaker_or_source(item)
         item['implied_probability'] = decimal_to_implied(item.get('decimal_price'))
@@ -375,18 +400,17 @@ def lock_rows(
         item['_robust_expected_value'] = robust_expected_value(item)
         item['_robust_profit_at_80_percent'] = robust_profit_at_80(item)
         item['_price_range_risk'] = price_range_risk(item)
-        if strict:
-            blockers = lock_blockers(item, require_future=require_future, locked_at=locked_dt)
-            if blockers:
-                continue
+        blockers = lock_blockers(item, require_future=require_future, locked_at=locked_dt)
+        if strict and blockers:
+            continue
         item['locked_at_utc'] = locked_time
         item['analyst'] = analyst or 'private_analyst'
         item['stake_units'] = recommended_stake_units(item, max_units=max_units)
         price = _safe_float(item.get('decimal_price'))
-        item['kelly_fraction'] = kelly_fraction(probability_value(item, 'model_probability'), price)
+        item['kelly_fraction'] = 0.0 if _watch_only(item) else kelly_fraction(probability_value(item, 'model_probability'), price)
         item['proof_status'] = lock_status(item, locked_at=locked_dt)
-        item['lock_blockers'] = ''
-        item['official_lock_ready'] = True
+        item['lock_blockers'] = '; '.join(blockers)
+        item['official_lock_ready'] = not blockers
         item['public_confidence'] = public_confidence(item)
         item['public_reason'] = public_reason(item)
         item['result_status'] = result_status(item)
@@ -401,7 +425,13 @@ def profit_units(row: Mapping[str, Any]) -> float | None:
     status = result_status(row)
     if status not in {'win', 'loss', 'void'}:
         return None
-    stake = _safe_float(row.get('stake_units')) or 1.0
+    stake = _safe_float(row.get('stake_units'))
+    if stake is None:
+        if safe_text(row.get('stake_units')):
+            return None
+        stake = 1.0
+    if stake < 0:
+        return None
     price = _safe_float(row.get('decimal_price'))
     if status == 'void':
         return 0.0
@@ -409,7 +439,8 @@ def profit_units(row: Mapping[str, Any]) -> float | None:
         return round(-stake, 4)
     if price is None or price <= 1.0:
         return None
-    return round(stake * (price - 1.0), 4)
+    profit = stake * (price - 1.0)
+    return round(profit, 4) if math.isfinite(profit) else None
 
 
 def update_profit_columns(frame: pd.DataFrame | list[dict[str, Any]]) -> pd.DataFrame:

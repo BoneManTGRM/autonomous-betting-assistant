@@ -9,7 +9,7 @@ import pandas as pd
 import streamlit as st
 
 from autonomous_betting_agent.app_feed_delivery import save_app_feed
-from autonomous_betting_agent.commercial_platform_tools import load_persistent_ledger, normalize_workspace_id
+from autonomous_betting_agent.commercial_platform_tools import load_persistent_ledger, normalize_workspace_id, select_workspace, session_rows, workspace_rows
 import autonomous_betting_agent.magazine_book_export as magazine_book_export
 from autonomous_betting_agent.magazine_api_sources import api_provenance
 from autonomous_betting_agent.magazine_live_api_enrichment import ENRICHMENT_VERSION, prepare_report_snapshot_rows, install as install_magazine_live_api_enrichment
@@ -263,17 +263,14 @@ def localized_dataframe(frame: pd.DataFrame, language: str) -> pd.DataFrame:
     return global_localize_dataframe(frame, language)
 
 
-def _rows_to_frame(rows) -> pd.DataFrame:
-    if isinstance(rows, pd.DataFrame):
-        return rows.copy()
-    if rows:
-        return pd.DataFrame(rows)
-    return pd.DataFrame()
-
-
 def load_current_session_rows() -> tuple[str, pd.DataFrame]:
-    for key in HANDOFF_KEYS:
-        frame = _rows_to_frame(st.session_state.get(key) or [])
+    workspace = st.session_state.get("aba_test_window_id", "test_01")
+    # A new scan supersedes yesterday's locked rows until the operator locks again.
+    keys = HANDOFF_KEYS
+    if str(st.session_state.get("ara_latest_predictions_source", "")).startswith(("Pro Predictor", "Fresh Odds Slate Builder")):
+        keys = ("pro_predictor_latest_rows", *HANDOFF_KEYS)
+    for key in keys:
+        frame = session_rows(st.session_state, key, workspace)
         if not frame.empty:
             return f"session:{key}", frame
     return "", pd.DataFrame()
@@ -281,7 +278,7 @@ def load_current_session_rows() -> tuple[str, pd.DataFrame]:
 
 def load_saved_handoff_rows(workspace_id: str) -> tuple[str, pd.DataFrame]:
     key, rows = load_first_available(HANDOFF_KEYS, workspace_id)
-    frame = _rows_to_frame(rows)
+    frame = workspace_rows(rows, workspace_id)
     return (f"saved:{key}", frame) if not frame.empty else ("", pd.DataFrame())
 
 
@@ -311,17 +308,21 @@ def rows_from_saved_sources(workspace_id: str) -> tuple[str, pd.DataFrame]:
 
 
 def read_uploaded_rows() -> tuple[str, pd.DataFrame]:
-    uploads = st.file_uploader(t("upload"), type=["csv"], accept_multiple_files=True)
+    workspace = st.session_state["aba_test_window_id"]
+    uploads = st.file_uploader(t("upload"), type=["csv"], accept_multiple_files=True, key=f"report_csv_{workspace}")
     frames: list[pd.DataFrame] = []
     names: list[str] = []
     for upload in uploads or []:
         try:
             frame = pd.read_csv(upload)
+            if frame.empty or len(workspace_rows(frame, workspace)) != len(frame):
+                raise ValueError("CSV vacío o de otro espacio" if LANG == "es" else "Empty CSV or different workspace")
             frame["source_file"] = upload.name
             frames.append(frame)
             names.append(upload.name)
         except Exception as exc:
-            st.warning(f"{upload.name}: {exc}")
+            st.error(f"{upload.name}: {exc}")
+            st.stop()
     if not frames:
         return "", pd.DataFrame()
     source_name = "uploaded:" + ",".join(names)
@@ -466,10 +467,10 @@ profile_background_bytes = st.session_state.get("report_studio_profile_backgroun
 with st.expander(t("input"), expanded=True):
     workspace_input = st.text_input(t("workspace"), value=st.session_state.get("aba_test_window_id", "test_01"))
     workspace_id = normalize_workspace_id(workspace_input)
-    st.session_state["aba_test_window_id"] = workspace_id
+    select_workspace(st.session_state, workspace_id)
     use_saved = st.checkbox(t("use_saved"), value=True)
     upload_source, upload_rows = read_uploaded_rows()
-    saved_source, saved_rows = rows_from_saved_sources(workspace_id) if use_saved else ("", pd.DataFrame())
+    saved_source, saved_rows = rows_from_saved_sources(workspace_id) if use_saved and upload_rows.empty else ("", pd.DataFrame())
     source_note, raw, source_mode_value = choose_report_studio_source(saved_source, saved_rows, upload_source, upload_rows)
     st.caption(f"{t('source')}: {localize_value(source_note or 'none', LANG)} · Source mode: {source_mode_value} · Rows: {len(raw)}")
     if source_note == "persistent_proof_ledger":

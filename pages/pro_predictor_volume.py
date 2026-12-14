@@ -4,31 +4,13 @@ import json
 import pandas as pd
 import streamlit as st
 
-import autonomous_betting_agent.adaptive_learning as adaptive_learning
+from autonomous_betting_agent.adaptive_learning import apply_adaptive_learning as _original_apply_adaptive_learning
 from autonomous_betting_agent.auto_learning_cycle import run_auto_learning_cycle
 from autonomous_betting_agent.dashboard_sync import sync_dashboard_state
 from autonomous_betting_agent.full_auto_update import full_update_and_sync
 from autonomous_betting_agent.odds_lock_tools import lock_rows, now_utc
 from autonomous_betting_agent.pick_hold_store import normalize_workspace_id
 from autonomous_betting_agent.profit_guard import add_profit_guard, filter_profit_guard
-
-_original_number_input = st.number_input
-if not hasattr(adaptive_learning, '_aba_original_apply_adaptive_learning'):
-    adaptive_learning._aba_original_apply_adaptive_learning = adaptive_learning.apply_adaptive_learning
-_original_apply_adaptive_learning = adaptive_learning._aba_original_apply_adaptive_learning
-
-
-def volume_number_input(label, *args, **kwargs):
-    text = str(label)
-    if text.startswith('Max large-list') or text.startswith('Máximo de filas'):
-        kwargs['max_value'] = 1000
-        kwargs['value'] = 700
-    elif text.startswith('Minimum model probability') or text.startswith('Probabilidad mínima'):
-        kwargs['value'] = 0.50
-    elif text.startswith('Large-list min learned score') or text.startswith('Puntaje aprendido mínimo'):
-        kwargs['value'] = 50.0
-    return _original_number_input(label, *args, **kwargs)
-
 
 def _num(frame: pd.DataFrame, col: str, default: float = 0.0) -> pd.Series:
     if col not in frame.columns:
@@ -68,8 +50,8 @@ def _recompute_learned_probability_edge(frame: pd.DataFrame) -> pd.DataFrame:
     out['market_implied_probability'] = market_implied.where(valid_market, pd.NA).round(6)
     out['model_probability'] = model_prob.round(6)
     out['model_probability_clean'] = model_prob.round(6)
-    out['model_probability_source'] = 'adaptive_learning_model_probability'
-    out.loc[_num(out, 'learned_model_probability', 0.0).le(0), 'model_probability_source'] = 'base_market_probability_no_learning_adjustment'
+    # Preserve the actual source even when historic patterns adjust ranking.
+    out['model_probability_source'] = 'market_baseline_only'
     out['model_market_edge'] = (model_prob - market_implied).where(valid_market, pd.NA).round(6)
     out['expected_value_per_unit'] = (model_prob * odds - 1.0).where(valid_market, pd.NA).round(6)
     out['edge_status'] = 'computed_from_model_probability_vs_odds_api_price'
@@ -135,13 +117,11 @@ def apply_volume_pattern_points(frame, *args, **kwargs):
     out = add_profit_guard(out)
 
     out['agent_decision'] = 'watch_only'
-    out.loc[out.get('profit_volume_safe', pd.Series(False, index=out.index)).astype(bool) & pattern_score.ge(55), 'agent_decision'] = 'research_watch'
-    out.loc[out.get('profit_balanced_ok', pd.Series(False, index=out.index)).astype(bool) & pattern_score.ge(65) & edge.ge(0.0) & ev.ge(0.0), 'agent_decision'] = 'play_small'
-    out.loc[out.get('profit_official_ok', pd.Series(False, index=out.index)).astype(bool) & edge.ge(0.015) & ev.ge(0.015) & pattern_score.ge(75), 'agent_decision'] = 'play_strong'
-    out['decision_rank'] = out['agent_decision'].map({'play_strong': 1, 'play_small': 2, 'research_watch': 3, 'watch_only': 4}).fillna(5)
+    out.loc[out['profit_watchlist_ok'] & pattern_score.ge(55), 'agent_decision'] = 'research_watch'
+    out['decision_rank'] = out['agent_decision'].map({'research_watch': 1, 'watch_only': 2})
 
     if 'decision_signals' in out.columns:
-        out['decision_signals'] = out['decision_signals'].astype(str) + '; pattern_points_v3; learned_edge_recomputed; nonnegative_ev_decisions; profit_guard_v2'
+        out['decision_signals'] = out['decision_signals'].astype(str) + '; pattern_points_v3; learned_edge_recomputed; research_only; profit_guard_v2'
     return out
 
 
@@ -151,11 +131,15 @@ def publish_predictor_handoff_to_dashboard(handoff: pd.DataFrame | list[dict], w
         return {'status': 'empty_handoff', 'input_rows': 0, 'locked_rows': 0}
     frame = frame.copy()
     input_rows = int(len(frame))
+    if 'sports_analysis_supported' in frame.columns:
+        frame = frame[frame['sports_analysis_supported'].eq(True)].copy()
+        if frame.empty:
+            return {'status': 'research_only', 'input_rows': input_rows, 'locked_rows': 0}
     if 'lock_ready' in frame.columns:
         frame = frame[frame['lock_ready'].astype(bool)].copy()
     if frame.empty:
         return {'status': 'no_future_lock_ready_rows', 'input_rows': input_rows, 'locked_rows': 0}
-    locked = lock_rows(frame, analyst='ABA Signal Pro · Powered by Reparodynamics', max_units=1.0, include_watch=True, strict=False, require_future=True)
+    locked = lock_rows(frame, analyst='ABA Signal Pro · Powered by Reparodynamics', max_units=1.0, include_watch=False, strict=True, require_future=True)
     if locked.empty:
         return {'status': 'lock_rows_empty', 'input_rows': input_rows, 'future_rows': int(len(frame)), 'locked_rows': 0}
     if 'proof_status' in locked.columns:
@@ -326,14 +310,16 @@ def _replace_required(source: str, old: str, new: str, label: str) -> str:
     return source.replace(old, new, 1)
 
 
-adaptive_learning.apply_adaptive_learning = apply_volume_pattern_points
-st.number_input = volume_number_input
+# The base script runs in this page's namespace. Keep the Volume ranker and
+# defaults local so another Streamlit session cannot inherit them.
 code = Path(__file__).with_name('pro_predictor.py').read_text(encoding='utf-8')
+code = _replace_required(code, "out = apply_adaptive_learning(out)", "out = apply_volume_pattern_points(out)", 'volume_ranker')
+code = _replace_required(code, "st.title(t('title'))", "DEFAULTS.update(min_prob=0.50, min_agent=50.0, max_rows=700)\nst.title(t('title'))", 'volume_defaults')
 code = _replace_required(code, "latest_event_date = st.date_input(t('latest_date'), value=next_sunday())", "latest_event_date = st.date_input(t('latest_date'), value=date.today() + timedelta(days=14))", 'latest_event_date_14_day_default')
 code = _replace_required(code, "min_agent = h3.number_input(t('min_agent'), min_value=0.0, max_value=100.0, value=DEFAULTS['min_agent'], step=1.0)", "min_agent = h3.number_input(t('min_agent'), min_value=0.0, max_value=100.0, value=DEFAULTS['min_agent'], step=1.0)\n    pattern_options = localized_options([('Research learning 55+', 'Investigación aprendizaje 55+'), ('Strong test 65+', 'Prueba fuerte 65+'), ('Official proof 75+', 'Prueba oficial 75+'), ('Elite proof 85+', 'Prueba élite 85+'), ('Low-confidence pattern candidates', 'Candidatos de patrón con baja confianza')])\n    pattern_mode_label = st.selectbox(volume_ui_t('pattern_mode'), list(pattern_options.keys()), index=0)\n    pattern_mode = pattern_options[pattern_mode_label]\n    profit_options = localized_options([('Research no profit guard', 'Investigación sin guardia de ganancias'), ('Volume-safe profit guard', 'Guardia de ganancias volumen-seguro'), ('Balanced ROI guard', 'Guardia ROI balanceada'), ('Official ROI guard', 'Guardia ROI oficial'), ('Elite ROI guard', 'Guardia ROI élite')])\n    profit_mode_labels = list(profit_options.keys())\n    profit_mode_label = st.selectbox(volume_ui_t('profit_mode'), profit_mode_labels, index=1, help=volume_ui_t('profit_help'))\n    profit_mode = profit_options[profit_mode_label]", 'pattern_mode_insert')
 code = _replace_required(code, "decisions = decisions[pd.to_numeric(decisions.get('agent_score'), errors='coerce').fillna(0) >= float(min_agent)]", "decisions = decisions[pd.to_numeric(decisions.get('agent_score'), errors='coerce').fillna(0) >= float(min_agent)]\n    decisions = filter_profit_guard(decisions, profit_mode)\n    pp = pd.to_numeric(decisions.get('pattern_points'), errors='coerce').fillna(0)\n    if pattern_mode.startswith('Research'):\n        decisions = decisions[pp >= 55]\n    elif pattern_mode.startswith('Strong'):\n        decisions = decisions[pp >= 65]\n    elif pattern_mode.startswith('Official'):\n        decisions = decisions[pp >= 75]\n    elif pattern_mode.startswith('Elite'):\n        decisions = decisions[pp >= 85]\n    else:\n        decisions = decisions[decisions.get('low_confidence_pattern_candidate', pd.Series(False, index=decisions.index)).astype(bool)]", 'pattern_mode_filter')
 code = _replace_required(code, "persist_handoff(decisions=decisions, large=large, handoff=handoff)", "persist_handoff(decisions=decisions, large=large, handoff=handoff)\n    dashboard_sync_report = publish_predictor_handoff_to_dashboard(handoff, str(st.session_state.get('aba_test_window_id', 'test_01') or 'test_01'))\n    st.session_state['predictor_dashboard_sync_report'] = dashboard_sync_report", 'auto_dashboard_sync')
-code = _replace_required(code, "st.success(t('saved'))", "st.success(t('saved'))\n    if st.session_state.get('predictor_dashboard_sync_report', {}).get('status') == 'synced':\n        st.success(volume_ui_t('dashboard_synced', rows=st.session_state['predictor_dashboard_sync_report'].get('synced_rows', 0)))\n    else:\n        st.warning(volume_ui_t('dashboard_status', status=st.session_state.get('predictor_dashboard_sync_report', {}).get('status', 'unknown')))", 'auto_dashboard_sync_message')
+code = _replace_required(code, "st.success(t('saved'))", "st.success(t('saved'))\n    if st.session_state.get('predictor_dashboard_sync_report', {}).get('status') == 'synced':\n        st.success(volume_ui_t('dashboard_synced', rows=st.session_state['predictor_dashboard_sync_report'].get('synced_rows', 0)))\n    elif st.session_state.get('predictor_dashboard_sync_report', {}).get('status') == 'research_only':\n        st.info('Research rows are ready for manual review in Odds Lock Pro.' if LANG == 'en' else 'Las filas de investigación están listas para revisión manual en Odds Lock Pro.')\n    else:\n        st.warning(volume_ui_t('dashboard_status', status=st.session_state.get('predictor_dashboard_sync_report', {}).get('status', 'unknown')))", 'auto_dashboard_sync_message')
 code = _replace_required(code, "['learned_agent_score', 'agent_score', 'learning_adjustment_score', 'scanner_strength_score', 'model_probability_clean', 'model_market_edge']", "['portfolio_priority_score', 'profit_protection_score', 'pattern_points', 'learned_agent_score', 'agent_score', 'learning_adjustment_score', 'scanner_strength_score', 'model_probability_clean', 'model_market_edge']", 'pattern_sort_columns')
 code = _replace_required(code, "'event', 'sport', 'market_type', 'line_point', 'prediction',", "'event', 'sport', 'market_type', 'line_point', 'prediction', 'pattern_points', 'pattern_confidence_tier', 'pattern_edge_label', 'profit_lane', 'profit_guard_status', 'portfolio_priority_score', 'portfolio_group_rank', 'suggested_stake_units', 'profit_protection_score', 'profit_expected_value', 'profit_volume_safe', 'profit_balanced_ok', 'pattern_high_confidence', 'low_confidence_pattern_candidate',", 'pattern_display_columns')
 exec(code, globals())

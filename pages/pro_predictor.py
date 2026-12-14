@@ -17,8 +17,9 @@ from autonomous_betting_agent.four_tool_orchestrator import page_health, page_he
 from autonomous_betting_agent.extended_api_context import ExtendedLiveAPIContextBuilder as LiveAPIContextBuilder
 from autonomous_betting_agent.live_odds import list_sports, scan_market
 from autonomous_betting_agent.multi_source_fusion import fuse_row
-from autonomous_betting_agent.pick_hold_store import save_held_rows
+from autonomous_betting_agent.pick_hold_store import normalize_workspace_id, save_held_rows
 from autonomous_betting_agent.scanner_strength import score_scanner_frame, scanner_strength_summary
+from autonomous_betting_agent.prediction_capture_ui import render_prediction_capture, render_stage_evidence
 from autonomous_betting_agent.prediction_stage_evidence import SESSION_KEY, capture_stage_evidence
 
 APP_VERSION = 'pro-predictor-v24-balldontlie-api-registry'
@@ -125,21 +126,6 @@ def parse_event_date(value: Any) -> date | None:
     return parsed.astimezone(timezone.utc).date()
 
 
-def future_lock_ready(value: Any) -> bool:
-    text = str(value or '').strip()
-    if not text:
-        return False
-    try:
-        if text.endswith('Z'):
-            text = text[:-1] + '+00:00'
-        start = datetime.fromisoformat(text)
-        if start.tzinfo is None:
-            start = start.replace(tzinfo=timezone.utc)
-        return datetime.now(timezone.utc) < start.astimezone(timezone.utc)
-    except Exception:
-        return False
-
-
 def parse_manual_keys(value: str) -> list[str]:
     keys: list[str] = []
     for item in value.replace('\n', ',').split(','):
@@ -169,7 +155,7 @@ def pct(value: float | None) -> str:
     return 'N/A' if value is None else f'{value * 100:.1f}%'
 
 
-def api_coverage_fields(api_context: dict[str, Any], *, odds: bool, sports: bool, weather: bool, api_football: bool = False, perplexity: bool = False, newsapi: bool = False, balldontlie: bool = False) -> dict[str, Any]:
+def api_coverage_fields(api_context: dict[str, Any], *, odds: bool, sports: bool, weather: bool, perplexity: bool = False, newsapi: bool = False, balldontlie: bool = False) -> dict[str, Any]:
     configured, used = [], []
     if odds:
         configured.append('odds_api'); used.append('odds_api')
@@ -181,10 +167,6 @@ def api_coverage_fields(api_context: dict[str, Any], *, odds: bool, sports: bool
         configured.append('weatherapi')
         if str(api_context.get('weather_source_used', '')).lower() == 'yes':
             used.append('weatherapi')
-    if api_football:
-        configured.append('api_football')
-        if str(api_context.get('api_football_source_used', '')).lower() == 'yes':
-            used.append('api_football')
     if perplexity:
         configured.append('perplexity')
         if str(api_context.get('perplexity_source_used', '')).lower() == 'yes':
@@ -201,7 +183,7 @@ def api_coverage_fields(api_context: dict[str, Any], *, odds: bool, sports: bool
     return {'configured_api_sources': ','.join(configured), 'api_sources_used': ','.join(used), 'api_coverage_score': score, 'api_coverage_percent': pct(score)}
 
 
-def build_rows(events: list[Any], sport: Any, *, context_builder: LiveAPIContextBuilder, odds_key: str, sports_key: str, weather_key: str, team_filter: str, latest_event_date: date, min_books: int, api_football_key: str = '', perplexity_key: str = '', newsapi_key: str = '', balldontlie_key: str = '') -> list[dict[str, Any]]:
+def build_rows(events: list[Any], sport: Any, *, context_builder: LiveAPIContextBuilder, odds_key: str, sports_key: str, weather_key: str, team_filter: str, latest_event_date: date, min_books: int, perplexity_key: str = '', newsapi_key: str = '', balldontlie_key: str = '') -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for event in events:
         sport_title = getattr(event, 'sport_title', getattr(sport, 'title', ''))
@@ -216,19 +198,21 @@ def build_rows(events: list[Any], sport: Any, *, context_builder: LiveAPIContext
             continue
         event_name = f"{getattr(event, 'away_team', '')} at {getattr(event, 'home_team', '')}".strip()
         for outcome in getattr(event, 'outcomes', []) or []:
-            books = int(getattr(event, 'bookmaker_count', 0) or getattr(outcome, 'source_count', 0) or 0)
+            books = int(getattr(outcome, 'source_count', 0) or 0)
             if books < int(min_books):
                 continue
             prediction = getattr(outcome, 'name', '')
             market_type = getattr(outcome, 'market', 'h2h') or 'h2h'
             line_point = getattr(outcome, 'point', None)
             market_probability = float(getattr(outcome, 'normalized_probability', 0.0) or 0.0)
-            best_price = getattr(outcome, 'best_price', None) or getattr(outcome, 'average_price', None)
+            best_price = getattr(outcome, 'best_price', None)
+            if not 0 < market_probability <= 1 or not best_price or not 1 < float(best_price) < float('inf'):
+                continue
             try:
                 api_context = context_builder.context_for_event(event, pick_name=prediction)
             except Exception as exc:
-                api_context = {'api_context_error': str(exc)[:180]}
-            api_context.update(api_coverage_fields(api_context, odds=bool(odds_key), sports=bool(sports_key), weather=bool(weather_key), api_football=bool(api_football_key), perplexity=bool(perplexity_key), newsapi=bool(newsapi_key), balldontlie=bool(balldontlie_key)))
+                api_context = {'api_context_error': type(exc).__name__}
+            api_context.update(api_coverage_fields(api_context, odds=bool(odds_key), sports=bool(sports_key), weather=bool(weather_key), perplexity=bool(perplexity_key), newsapi=bool(newsapi_key), balldontlie=bool(balldontlie_key)))
             fused = fuse_row({'market_probability': market_probability, 'learning_adjustment': 0.0})
             model_probability = round(float(fused.final_probability), 6)
             implied = None if not best_price or float(best_price) <= 1 else round(1 / float(best_price), 6)
@@ -241,6 +225,11 @@ def build_rows(events: list[Any], sport: Any, *, context_builder: LiveAPIContext
                 'bookmaker': getattr(outcome, 'best_bookmaker', '') or '', 'bookmaker_count': books, 'books': books, 'market_overround': getattr(event, 'market_overround', None), 'odds_source': 'The Odds API',
                 'final_probability': pct(model_probability), 'reliability_score': fused.reliability_score, 'confidence': fused.confidence, 'fusion_reason': fused.fusion_reason, 'fusion_warning': fused.fusion_warning,
                 'match_score': f'{match:.0%}', 'prediction_timestamp': '', 'result_status': '', **api_context,
+                # The fusion input above is derived from market prices. Context
+                # and saved pattern adjustments are not independent predictions.
+                'model_probability_source': 'market_baseline_only',
+                'sports_analysis_supported': False, 'odds_verified': False,
+                'market_freshness_status': 'observation_time_unavailable',
             })
     return rows
 
@@ -252,14 +241,19 @@ def add_large_list_scores(frame: pd.DataFrame, *, strong_edge: float) -> pd.Data
     signal = pd.to_numeric(out.get('scanner_strength_score'), errors='coerce').fillna(0.0)
     coverage = pd.to_numeric(out.get('api_coverage_score'), errors='coerce').fillna(0.0)
     out['agent_score'] = (prob * 55.0 + edge.clip(-0.10, 0.15) * 180.0 + signal * 0.20 + coverage * 8.0).clip(0, 100).round(3)
-    out['agent_decision'] = 'play_small'
-    out.loc[(edge >= float(strong_edge)) & (prob >= 0.66), 'agent_decision'] = 'play_strong'
-    out['decision_rank'] = out['agent_decision'].map({'play_strong': 1, 'play_small': 2}).fillna(3)
-    out['lock_ready'] = out['event_start_utc'].apply(future_lock_ready)
-    out['decision_reasons'] = ''
+    out['agent_decision'] = 'watch_only'
+    out.loc[(edge >= float(strong_edge)) & (prob >= 0.66), 'agent_decision'] = 'research_watch'
+    out['decision_rank'] = out['agent_decision'].map({'research_watch': 1, 'watch_only': 2})
+    out['lock_ready'] = False
+    out['decision_reasons'] = 'independent_sports_analysis_required'
+    out['test_window_id'] = normalize_workspace_id(st.session_state.get('aba_test_window_id'))
     out['decision_signals'] = 'large_list_volume_candidate'
-    out['recommended_stake_units'] = 0.10
+    out['recommended_stake_units'] = 0.0
     out = apply_adaptive_learning(out)
+    # The ranker may assign units. Neither route may turn a price-derived
+    # baseline into a recommendation or an automatic dashboard lock.
+    out['recommended_stake_units'] = 0.0
+    out['suggested_stake_units'] = 0.0
     out['agent_score'] = pd.to_numeric(out.get('learned_agent_score'), errors='coerce').fillna(out['agent_score']).round(3)
     out['decision_signals'] = out['decision_signals'].astype(str) + '; adaptive_learning_ranker'
     return out
@@ -270,41 +264,43 @@ def display_frame(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 def persist_handoff(*, decisions: pd.DataFrame, large: pd.DataFrame, handoff: pd.DataFrame) -> None:
-    workspace_id = str(st.session_state.get('aba_test_window_id', 'test_01') or 'test_01')
-    for target_workspace in {workspace_id, 'test_01'}:
-        save_held_rows('pro_predictor_latest_rows', handoff, target_workspace)
-        save_held_rows('pro_predictor_high_confidence_rows', large, target_workspace)
-        save_held_rows('ara_latest_predictions', handoff, target_workspace)
+    workspace_id = normalize_workspace_id(st.session_state.get('aba_test_window_id'))
+    save_held_rows('pro_predictor_latest_rows', handoff, workspace_id)
+    save_held_rows('pro_predictor_high_confidence_rows', large, workspace_id)
+    save_held_rows('ara_latest_predictions', handoff, workspace_id)
+    st.session_state['pro_predictor_latest_workspace_id'] = workspace_id
 
 
 st.title(t('title'))
 st.caption(t('caption'))
 st.info(t('workflow'))
+st.warning(
+    'Research only. Rankings start from market prices. These scans lack an independent sports forecast and a verified quote time. They cannot recommend a stake or create an official lock.'
+    if LANG == 'en' else
+    'Solo investigación. El ranking parte de precios de mercado. Faltan un pronóstico deportivo independiente y la hora verificada de las cuotas. No se recomienda ningún monto ni se crea un bloqueo oficial.'
+)
 st.caption(f"App version: {APP_VERSION}")
 
 st.subheader(t('api_sources'))
 saved_odds = get_secret('ODDS_API_KEY', 'THE_ODDS_API_KEY')
 saved_sports = get_secret('SPORTSDATAIO_API_KEY')
 saved_weather = get_secret('WEATHERAPI_KEY', 'WEATHER_API_KEY')
-saved_api_football = get_secret('API_FOOTBALL_KEY')
 saved_perplexity = get_secret('PERPLEXITY_API_KEY')
 saved_newsapi = get_secret('NEWSAPI_KEY')
-saved_balldontlie = get_secret('BALLDONTLIE_API_KEY')
+balldontlie_key = get_secret('BALLDONTLIE_API_KEY', 'BDL_API_KEY', 'BALLDONTLIE_KEY')
 api1, api2, api3 = st.columns(3)
 odds_key = api1.text_input(t('odds_key'), type='password', placeholder='Loaded from secrets' if saved_odds else '').strip() or saved_odds
 sports_key = api2.text_input(t('sports_key'), type='password', placeholder='Loaded from secrets' if saved_sports else '').strip() or saved_sports
 weather_key = api3.text_input(t('weather_key'), type='password', placeholder='Loaded from secrets' if saved_weather else '').strip() or saved_weather
-api4, api5, api6, api7 = st.columns(4)
-api_football_key = api4.text_input('API-Football key', type='password', placeholder='Loaded from secrets' if saved_api_football else '').strip() or saved_api_football
+api5, api6, api7 = st.columns(3)
 perplexity_key = api5.text_input('Perplexity API key', type='password', placeholder='Loaded from secrets' if saved_perplexity else '').strip() or saved_perplexity
 newsapi_key = api6.text_input('NewsAPI key', type='password', placeholder='Loaded from secrets' if saved_newsapi else '').strip() or saved_newsapi
-balldontlie_key = api7.text_input("Ball Don't Lie key", type='password', placeholder='Loaded from secrets' if saved_balldontlie else '').strip() or saved_balldontlie
+api7.caption("Ball Don't Lie uses the server secret BALLDONTLIE_API_KEY." if LANG == 'en' else "Ball Don't Lie usa la clave BALLDONTLIE_API_KEY del servidor.")
 s1, s2, s3 = st.columns(3)
 s1.metric('Odds API', t('enabled') if odds_key else t('missing'))
 s2.metric('SportsDataIO', t('enabled') if sports_key else t('missing'))
 s3.metric('WeatherAPI', t('enabled') if weather_key else t('missing'))
-s4, s5, s6, s7 = st.columns(4)
-s4.metric('API-Football', t('enabled') if api_football_key else t('missing'))
+s5, s6, s7 = st.columns(3)
 s5.metric('Perplexity', t('enabled') if perplexity_key else t('missing'))
 s6.metric('NewsAPI', t('enabled') if newsapi_key else t('missing'))
 s7.metric("Ball Don't Lie", t('enabled') if balldontlie_key else t('missing'))
@@ -340,8 +336,20 @@ with st.expander(t('large_setup'), expanded=True):
     min_agent = h3.number_input(t('min_agent'), min_value=0.0, max_value=100.0, value=DEFAULTS['min_agent'], step=1.0)
 
 if st.button(t('run'), type='primary', use_container_width=True):
-    # A new requested run invalidates old stage evidence, even if it stops early.
+    # Both downloads belong to this request, even if it stops before ranking.
+    # Preserve historical files, but never reuse a previous scan as current.
+    for key in ('pro_predictor_all_rows', 'pro_predictor_latest_rows', 'pro_predictor_high_confidence_rows',
+                'pro_predictor_latest_workspace_id', 'predictor_dashboard_sync_report'):
+        st.session_state.pop(key, None)
+    if str(st.session_state.get('ara_latest_predictions_source', '')).startswith('Pro Predictor'):
+        for key in ('ara_latest_predictions', 'ara_latest_predictions_source', 'ara_latest_predictions_saved_at'):
+            st.session_state.pop(key, None)
+    if st.session_state.get('market_optimizer_source_key') == 'pro_predictor_latest_rows':
+        for key in ('market_optimizer_source_key', 'market_optimizer_draft', 'market_optimizer_preview_report',
+                    'subscriber_intelligence_report', 'subscriber_export_center_report'):
+            st.session_state.pop(key, None)
     st.session_state.pop(SESSION_KEY, None)
+    st.session_state['aba_pre_ranking_workspace_id'] = st.session_state.get('aba_test_window_id', 'test_01')
     st.session_state['aba_pre_ranking_evidence_status'] = 'not_captured'
     if not odds_key:
         st.error('Odds API key is required.' if LANG == 'en' else 'La clave de Odds API es obligatoria.')
@@ -350,7 +358,7 @@ if st.button(t('run'), type='primary', use_container_width=True):
     try:
         sports = list_sports(odds_key, include_all=False)
     except Exception as exc:
-        st.warning(f"{t('api_error')} Error: {str(exc)[:220]}")
+        st.warning(f"{t('api_error')} ({type(exc).__name__})")
         sports = []
     scope = {labels[0]: 'all', labels[1]: 'one', labels[2]: 'team', labels[3]: 'manual'}[chosen]
     if scope == 'manual' or not sports:
@@ -361,16 +369,16 @@ if st.button(t('run'), type='primary', use_container_width=True):
         selected_sports = sorted(selected_sports, key=lambda sport: sport_score(sport, sport_query), reverse=True)[: int(max_sports)]
         if scope == 'one' and sport_query.strip() and clean(sport_query) != 'auto':
             selected_sports = [sport for sport in selected_sports if sport_score(sport, sport_query) >= 0.35]
-    context_builder = LiveAPIContextBuilder(sportsdataio_key=sports_key, weatherapi_key=weather_key, api_football_key=api_football_key, perplexity_key=perplexity_key, newsapi_key=newsapi_key)
+    context_builder = LiveAPIContextBuilder(sportsdataio_key=sports_key, weatherapi_key=weather_key, perplexity_key=perplexity_key, newsapi_key=newsapi_key)
     rows: list[dict[str, Any]] = []
     progress = st.progress(0)
     for index, sport in enumerate(selected_sports):
         try:
             events = scan_market(odds_key, sport.key, regions=','.join(regions), max_events=int(max_events), markets=','.join(markets or ['h2h']))
         except Exception as exc:
-            skipped.append(f'{getattr(sport, "title", sport.key)}: {str(exc)[:180]}')
+            skipped.append(f'{getattr(sport, "title", sport.key)}: {type(exc).__name__}')
             events = []
-        rows.extend(build_rows(events, sport, context_builder=context_builder, odds_key=odds_key, sports_key=sports_key, weather_key=weather_key, team_filter=team_filter, latest_event_date=latest_event_date, min_books=int(min_books), api_football_key=api_football_key, perplexity_key=perplexity_key, newsapi_key=newsapi_key, balldontlie_key=balldontlie_key))
+        rows.extend(build_rows(events, sport, context_builder=context_builder, odds_key=odds_key, sports_key=sports_key, weather_key=weather_key, team_filter=team_filter, latest_event_date=latest_event_date, min_books=int(min_books), perplexity_key=perplexity_key, newsapi_key=newsapi_key, balldontlie_key=balldontlie_key))
         progress.progress((index + 1) / max(1, len(selected_sports)))
     progress.empty()
     raw = pd.DataFrame(rows)
@@ -384,6 +392,8 @@ if st.button(t('run'), type='primary', use_container_width=True):
     else:
         st.session_state['aba_pre_ranking_evidence_status'] = 'no_built_rows'
     if raw.empty:
+        if skipped:
+            st.warning(f"{t('api_error')} {' · '.join(skipped[:10])}")
         st.info(t('no_rows'))
         st.stop()
     scored = score_scanner_frame(raw)
@@ -394,6 +404,8 @@ if st.button(t('run'), type='primary', use_container_width=True):
     decisions = decisions[pd.to_numeric(decisions.get('agent_score'), errors='coerce').fillna(0) >= float(min_agent)]
     if decisions.empty:
         st.info(t('no_rows'))
+        render_stage_evidence(st.session_state.get(SESSION_KEY), LANG,
+                              status=st.session_state.get('aba_pre_ranking_evidence_status'))
         st.stop()
     sort_cols = [col for col in ['learned_agent_score', 'agent_score', 'learning_adjustment_score', 'scanner_strength_score', 'model_probability_clean', 'model_market_edge'] if col in decisions.columns]
     decisions = decisions.sort_values(sort_cols, ascending=False, na_position='last').reset_index(drop=True)
@@ -420,7 +432,7 @@ if st.button(t('run'), type='primary', use_container_width=True):
     st.subheader(t('handoff'))
     st.dataframe(display_frame(page_health_frame(handoff, page='pro_predictor')), use_container_width=True, hide_index=True)
     tabs = st.tabs([t('large_tab'), t('all_tab'), t('lock_tab'), t('skipped')])
-    display_cols = [col for col in ['event', 'sport', 'market_type', 'line_point', 'prediction', 'model_probability_clean', 'learned_model_probability', 'market_implied_probability', 'model_market_edge', 'decimal_price', 'odds_at_pick', 'bookmaker', 'agent_decision', 'agent_score', 'learning_adjustment_score', 'learning_pattern_count', 'scanner_strength_score', 'scanner_strength_tier', 'lock_ready', 'learning_notes', 'decision_signals', 'configured_api_sources', 'api_sources_used', 'api_coverage_percent'] if col in decisions.columns]
+    display_cols = [col for col in ['event', 'sport', 'market_type', 'line_point', 'prediction', 'model_probability_clean', 'learned_model_probability', 'market_implied_probability', 'model_market_edge', 'decimal_price', 'odds_at_pick', 'bookmaker', 'agent_decision', 'decision_reasons', 'recommended_stake_units', 'agent_score', 'learning_adjustment_score', 'learning_pattern_count', 'scanner_strength_score', 'scanner_strength_tier', 'lock_ready', 'learning_notes', 'decision_signals', 'configured_api_sources', 'api_sources_used', 'api_coverage_percent'] if col in decisions.columns]
     with tabs[0]:
         st.dataframe(display_frame(large[display_cols] if display_cols else large), use_container_width=True, hide_index=True)
         csv_link(t('download_large'), display_frame(large), 'pro_predictor_large_list_volume.csv')
@@ -437,8 +449,6 @@ if st.button(t('run'), type='primary', use_container_width=True):
             st.caption(t('no_skipped'))
 
 # Session-only paper capture works on reruns without launching another scan.
-from autonomous_betting_agent.prediction_capture_ui import render_prediction_capture
 render_prediction_capture(st.session_state.get('pro_predictor_all_rows'), LANG)
-from autonomous_betting_agent.prediction_capture_ui import render_stage_evidence
 render_stage_evidence(st.session_state.get(SESSION_KEY), LANG,
                       status=st.session_state.get('aba_pre_ranking_evidence_status'))

@@ -1,16 +1,22 @@
 import json
+from datetime import datetime, timedelta, timezone
 
 from autonomous_betting_agent import market_optimizer_preview as opt
 
 
 def _market_rows():
-    return [
+    now = datetime.now(timezone.utc)
+    receipt = dict(source_mode="manual_verified", verification_method="manual", manual_attestation=True,
+                   price_timestamp=now.isoformat(), event_start_utc=(now + timedelta(hours=1)).isoformat(),
+                   sports_analysis_supported=True)
+    rows = [
         {"event_id": "e1", "event": "A vs B", "sport": "tennis", "league": "atp", "sportsbook": "Book A", "market_type": "moneyline", "selection": "A", "decimal_odds": "2.10", "model_probability": "60%", "calibrated_probability": "58%"},
         {"event_id": "e1", "event": "A vs B", "sport": "tennis", "league": "atp", "sportsbook": "Book B", "market_type": "moneyline", "selection": "A", "decimal_odds": "2.20", "model_probability": "60%", "calibrated_probability": "58%"},
         {"event_id": "e2", "event": "C vs D", "sport": "wnba", "league": "wnba", "sportsbook": "Book A", "market_type": "spread", "selection": "C -2.5", "decimal_odds": "1.95", "model_probability": "57%", "calibrated_probability": "56%"},
         {"event_id": "e3", "event": "E vs F", "sport": "soccer", "league": "liga", "sportsbook": "Book C", "market_type": "correct_score", "selection": "1-0", "decimal_odds": "6.00", "model_probability": "12%", "calibrated_probability": "10%"},
         {"event_id": "e4", "event": "G vs H", "sport": "tennis", "league": "atp", "sportsbook": "Book A", "market_type": "moneyline", "selection": "G", "decimal_odds": "1.60", "model_probability": "55%", "calibrated_probability": "54%", "line_status": "stale"},
     ]
+    return [{**receipt, **row} for row in rows]
 
 
 def _history_rows():

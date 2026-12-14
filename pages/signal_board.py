@@ -5,6 +5,7 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
+from autonomous_betting_agent.commercial_platform_tools import select_workspace, session_rows, workspace_rows
 from autonomous_betting_agent.pick_hold_store import (
     load_first_available,
     normalize_workspace_id,
@@ -117,13 +118,13 @@ def frame_from_records(rows: list[dict[str, Any]]) -> pd.DataFrame:
 
 def session_source(workspace_id: str) -> tuple[str, pd.DataFrame]:
     for key, label_key in HANDOFF_SOURCES:
-        rows = records_from(st.session_state.get(key))
+        rows = records_from(session_rows(st.session_state, key, workspace_id))
         if rows:
             return source_label(label_key), frame_from_records(rows)
 
     key, rows = load_first_available([key for key, _label_key in HANDOFF_SOURCES], workspace_id)
     if rows:
-        st.session_state[key] = rows
+        rows = workspace_rows(rows, workspace_id).to_dict("records")
         label_key = next((source_label_key for source_key, source_label_key in HANDOFF_SOURCES if source_key == key), key)
         return f'{source_label(label_key)} · {t("durable_suffix")}', frame_from_records(rows)
 
@@ -131,13 +132,11 @@ def session_source(workspace_id: str) -> tuple[str, pd.DataFrame]:
 
 
 def persist_handoff(frame: pd.DataFrame, keys: list[str], workspace_id: str) -> int:
-    records = frame.to_dict('records')
+    records = workspace_rows(frame, workspace_id).assign(test_window_id=workspace_id).to_dict('records')
     saved = 0
     for key in keys:
         st.session_state[key] = records
         saved = max(saved, save_held_rows(key, records, workspace_id))
-        if workspace_id != 'test_01':
-            save_held_rows(key, records, 'test_01')
     return saved
 
 
@@ -201,7 +200,7 @@ st.info(t('guide_text'))
 
 workspace_default = normalize_workspace_id(st.session_state.get('aba_test_window_id', 'test_01'))
 workspace_id = normalize_workspace_id(st.text_input(t('workspace'), value=workspace_default))
-st.session_state['aba_test_window_id'] = workspace_id
+select_workspace(st.session_state, workspace_id)
 
 source, raw = session_source(workspace_id)
 

@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timedelta, timezone
 
 from autonomous_betting_agent import subscriber_intelligence as sub
 
@@ -35,7 +36,11 @@ def _profiles():
 
 
 def _market_rows():
-    return [
+    now = datetime.now(timezone.utc)
+    receipt = dict(source_mode="manual_verified", verification_method="manual", manual_attestation=True,
+                   price_timestamp=now.isoformat(), event_start_utc=(now + timedelta(hours=1)).isoformat(),
+                   sports_analysis_supported=True)
+    rows = [
         {
             "event_id": "e1",
             "event": "A vs B",
@@ -45,9 +50,10 @@ def _market_rows():
             "selection": "A",
             "decimal_odds": 2.1,
             "minimum_playable_odds": 1.8,
-            "calibrated_probability": 0.58,
-            "calibrated_edge": 0.104,
-            "ev": 0.218,
+            "model_probability": 0.65,
+            "calibrated_probability": 0.63,
+            "calibrated_edge": 0.15381,
+            "ev": 0.323,
             "risk_level": "LOW",
             "suggested_stake_fraction": 0.02,
             "final_action": "PLAYABLE VALUE",
@@ -61,9 +67,10 @@ def _market_rows():
             "market_type": "total",
             "selection": "Over 2.5",
             "decimal_odds": 2.4,
-            "calibrated_probability": 0.50,
-            "calibrated_edge": 0.083,
-            "ev": 0.20,
+            "model_probability": 0.55,
+            "calibrated_probability": 0.55,
+            "calibrated_edge": 0.133,
+            "ev": 0.32,
             "risk_level": "HIGH",
             "final_action": "PLAYABLE VALUE",
         },
@@ -75,6 +82,7 @@ def _market_rows():
             "market_type": "spread",
             "selection": "E -3",
             "decimal_odds": 1.8,
+            "model_probability": 0.50,
             "calibrated_probability": 0.50,
             "ev": -0.10,
             "risk_level": "HIGH",
@@ -82,6 +90,7 @@ def _market_rows():
             "why_fail": "negative EV",
         },
     ]
+    return [{**receipt, **row} for row in rows]
 
 
 def test_normalize_profile_sets_defaults_and_hash():
