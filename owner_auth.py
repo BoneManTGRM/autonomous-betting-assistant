@@ -11,11 +11,13 @@ from dataclasses import dataclass
 import hashlib
 import hmac
 from http.cookies import SimpleCookie
+import logging
 import os
 import re
 import secrets
 import time
 from urllib.parse import parse_qs, urlsplit
+import weakref
 
 SESSION_COOKIE = '__Host-aba_owner'
 CSRF_COOKIE = '__Host-aba_owner_csrf'
@@ -39,13 +41,12 @@ class OwnerConfig:
     fingerprint: str
 
 
-def read_config(environ=None) -> OwnerConfig | None:
+def read_config(environ=None, *, report_invalid=False) -> OwnerConfig | None:
     env = os.environ if environ is None else environ
     username = env.get('ABA_OWNER_USERNAME', '')
     encoded = env.get('ABA_OWNER_PASSWORD_HASH', '')
     origin = env.get('ABA_OWNER_ORIGIN', '')
-    if not re.fullmatch(r'[A-Za-z0-9_.@-]{1,128}', username):
-        return None
+    valid_username = re.fullmatch(r'[A-Za-z0-9_.@-]{1,128}', username)
     match = re.fullmatch(r'pbkdf2_sha256\$600000\$([a-f0-9]{32})\$([a-f0-9]{64})', encoded)
     try:
         parsed = urlsplit(origin)
@@ -54,8 +55,16 @@ def read_config(environ=None) -> OwnerConfig | None:
                         and not parsed.path and not parsed.query and not parsed.fragment
                         and re.fullmatch(r'[a-z0-9.-]+(?::[0-9]{1,5})?', parsed.netloc))
     except ValueError:
-        return None
-    if not match or not valid_origin:
+        valid_origin = False
+    if not valid_username or not match or not valid_origin:
+        if report_invalid:
+            # Only fixed setting names belong in operator logs, never their values.
+            missing = [key for key, valid in (
+                ('ABA_OWNER_USERNAME', valid_username),
+                ('ABA_OWNER_PASSWORD_HASH', match),
+                ('ABA_OWNER_ORIGIN', valid_origin),
+            ) if not valid]
+            logging.getLogger(__name__).error('Missing or invalid owner settings: %s', ', '.join(missing))
         return None
     fingerprint = hashlib.sha256((username + '\0' + encoded + '\0' + origin).encode()).hexdigest()
     return OwnerConfig(username, origin, parsed.netloc, bytes.fromhex(match[1]), bytes.fromhex(match[2]), fingerprint)
@@ -97,6 +106,18 @@ class _Revoked(Exception):
     pass
 
 
+_owner_gate = None
+
+
+def owner_session_active(token: str) -> bool:
+    """Read the single-process gate without mutating its state from the Streamlit worker."""
+    gate = _owner_gate() if _owner_gate is not None else None
+    if gate is None or not token:
+        return False
+    config = read_config(gate.environ)
+    return bool(config and gate._session_active(token, config.fingerprint))
+
+
 class OwnerAuthMiddleware:
     def __init__(self, app, *, environ=None, clock=None):
         self.app = app
@@ -107,6 +128,10 @@ class OwnerAuthMiddleware:
         self.csrf_key = secrets.token_bytes(32)
         self.consumed_csrf = {}  # consumed challenge digest -> expiry; never evict live entries
         self.attempts = deque(maxlen=5)
+        if environ is None:
+            global _owner_gate
+            _owner_gate = weakref.ref(self)
+            read_config(report_invalid=True)
 
     def _config(self):
         config = read_config(self.environ)
@@ -123,9 +148,11 @@ class OwnerAuthMiddleware:
 
     def _valid(self, token, fingerprint):
         config = self._config()
+        return bool(config and config.fingerprint == fingerprint and self._session_active(token, fingerprint))
+
+    def _session_active(self, token, fingerprint):
         session = self.sessions.get(token)
-        return bool(config and config.fingerprint == fingerprint and session
-                    and session[1] == fingerprint and session[0] > self.clock())
+        return bool(session and session[1] == fingerprint and session[0] > self.clock())
 
     async def _respond(self, send, status, body='', extra=()):
         headers = [(b'content-type', b'text/html; charset=utf-8'),

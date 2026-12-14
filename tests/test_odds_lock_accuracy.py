@@ -152,3 +152,35 @@ def test_private_csv_round_trip_keeps_proof_and_review_evidence_out_of_public_vi
     export = client_view([conflict, conflict], public_only=False).to_dict('records')
     assert len(export) == 2
     assert review_calibration(export[:1], now=after)['exclusions'] == {'conflict': 1}
+
+
+def test_verified_future_lock_is_explicitly_pending_until_an_owner_records_a_result(tmp_path, monkeypatch):
+    from autonomous_betting_agent import odds_lock_tools
+    from autonomous_betting_agent.forecast_report import render_accuracy_html
+    from autonomous_betting_agent.forecast_settlement import can_settle, settle_forecast
+    from autonomous_betting_agent.storage import LocalStorage
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2025, 1, 1, 15, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(odds_lock_tools, "datetime", Clock)
+    pending = official(pick(event_start_utc="2025-01-01T16:00:00Z")).iloc[0].to_dict()
+    assert pending["result_status"] == "pending"
+    storage = LocalStorage(tmp_path / "proof.sqlite", tmp_path / "csv")
+    storage.save_row(pending)
+    row = storage.load_rows()[0]
+    assert can_settle(row)
+    assert settle_forecast(storage, row["proof_id"], "loss", source_name="Results archive",
+                           source_url="https://example.org/results/12", confirmed=True)
+    storage.save_rows([pending])
+    settled = storage.load_rows()[0]
+    assert proof_hash(settled) == pending["proof_hash"]
+    assert settled["grade"] == "loss" and settled["independently_verified"] is False
+    report = review_calibration(storage.load_rows())
+    assert report["scored"] == report["manual_grades"] == 1
+    assert report["brier"] == pytest.approx(.62 ** 2)
+    assert "Manually graded forecasts included: 1" in render_accuracy_html(report, "en")
+    es = render_accuracy_html(report, "es")
+    assert "resultado manual incluidos: 1" in es and "example.org" not in es

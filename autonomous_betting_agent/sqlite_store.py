@@ -104,14 +104,20 @@ class SQLiteStore:
         if event_start_value(payload) and not payload.get("event_start_time"):
             payload["event_start_time"] = event_start_value(payload)
         grade = _grade_value(payload)
-        if grade and not payload.get("grade"):
+        if grade and payload.get("grade") in (None, ""):
             payload["grade"] = grade
-        if grade and not payload.get("result_status"):
+        if grade and payload.get("result_status") in (None, ""):
             payload["result_status"] = grade
         proof_key = _proof_key(payload)
         now = _utc_now()
         with self.connect() as conn:
-            existing = conn.execute("SELECT created_at_utc FROM proof_rows WHERE proof_key = ?", (proof_key,)).fetchone()
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT created_at_utc, row_json FROM proof_rows WHERE proof_key = ?", (proof_key,)
+            ).fetchone()
+            # Replaying the persistent ledger must not undo a local settlement.
+            if existing and json.loads(existing["row_json"]).get("settlement_method") == "owner_manual":
+                return proof_key
             created_at = existing["created_at_utc"] if existing else now
             conn.execute(
                 """
@@ -170,7 +176,7 @@ class SQLiteStore:
                 row.setdefault("ledger_type", item["ledger_type"])
                 if event_start_value(row) and not row.get("event_start_time"):
                     row["event_start_time"] = event_start_value(row)
-                if _grade_value(row) and not row.get("result_status"):
+                if _grade_value(row) and row.get("result_status") in (None, ""):
                     row["result_status"] = _grade_value(row)
                 out.append(row)
             return out
@@ -186,11 +192,15 @@ class SQLiteStore:
     ) -> bool:
         now = _utc_now()
         with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             item = conn.execute(
                 "SELECT proof_key, row_json, grade FROM proof_rows WHERE proof_key = ? OR proof_id = ?",
                 (proof_key_or_id, proof_key_or_id),
             ).fetchone()
             if not item:
+                return False
+            row = json.loads(item["row_json"])
+            if row.get("settlement_method") == "owner_manual":
                 return False
             old_grade = item["grade"]
             old_normalized = normalize_grade(old_grade)
@@ -209,7 +219,6 @@ class SQLiteStore:
                 )
                 conn.commit()
                 return False
-            row = json.loads(item["row_json"])
             row.update(
                 {
                     "grade": grade,

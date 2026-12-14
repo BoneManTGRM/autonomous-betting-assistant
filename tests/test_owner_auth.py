@@ -285,3 +285,33 @@ def test_concurrent_challenge_replay_only_admitted_once(env):
         assert sorted(result[0]['status'] for result in results)==[303,403]
         assert len(h.gate.consumed_csrf)==1 and len(h.gate.attempts)==1
     run(scenario())
+
+
+def test_calibration_can_only_read_an_active_owner_session(monkeypatch, env):
+    from owner_auth import owner_session_active
+
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    h = Harness(env)
+    h.gate = OwnerAuthMiddleware(h.gate.app, clock=lambda: h.now)
+    _, token = run(h.login())
+    assert token and owner_session_active(token)
+    assert not owner_session_active('bogus')
+    assert not owner_session_active('')
+    with monkeypatch.context() as patch:
+        patch.setenv('ABA_OWNER_USERNAME', 'rotated')
+        assert not owner_session_active(token)
+    h.now += SESSION_SECONDS
+    assert not owner_session_active(token)
+    assert token in h.gate.sessions  # The Streamlit worker never mutates middleware state.
+
+
+def test_invalid_config_diagnostic_is_limited_to_setting_names(env, caplog):
+    malformed = dict(env, ABA_OWNER_ORIGIN='https://very-private.test:bad',
+                     ABA_OWNER_PASSWORD_HASH='invalid-private-hash')
+    assert read_config(malformed) is None
+    assert read_config(env, report_invalid=True)
+    assert not caplog.messages
+    assert read_config(malformed, report_invalid=True) is None
+    assert caplog.messages == ['Missing or invalid owner settings: ABA_OWNER_PASSWORD_HASH, ABA_OWNER_ORIGIN']
+    assert not any(value in caplog.text for value in malformed.values())

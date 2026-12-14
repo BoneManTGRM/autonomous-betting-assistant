@@ -537,6 +537,8 @@ def lock_rows(
         item['public_confidence'] = 'Watch' if blockers else _eligible_confidence(item)
         item['public_reason'] = public_reason(item)
         item['result_status'] = result_status(item)
+        if strict and require_future and not blockers and not item['result_status']:
+            item['result_status'] = 'pending'
         item['profit_units'] = profit_units(item)
         item['proof_hash'] = proof_hash(item)
         item['proof_id'] = proof_id_from_hash(item['proof_hash'])

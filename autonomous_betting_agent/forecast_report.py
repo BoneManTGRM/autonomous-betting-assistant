@@ -153,6 +153,10 @@ def render_accuracy_html(report: dict, language: str) -> str:
     ledger = t(*LEDGERS[report["ledger"]])
     totals = t(f"{report['scored']} of {report['rows']} rows scored · {report['events']} events · {report['rows'] - report['scored']} excluded",
                f"{report['scored']} de {report['rows']} filas evaluadas · {report['events']} eventos · {report['rows'] - report['scored']} excluidas")
+    manual = report.get("manual_grades", 0)
+    if manual:
+        totals += t(f" · Manually graded forecasts included: {manual}",
+                    f" · Pronósticos con resultado manual incluidos: {manual}")
     sections = accuracy_sections(report, language)
     if report["exclusions"]:
         sections.append(Section(

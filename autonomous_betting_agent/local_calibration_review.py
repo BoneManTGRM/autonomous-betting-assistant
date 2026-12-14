@@ -91,6 +91,7 @@ def review_calibration(
     baseline = []
     events = set()
     forecasts = []
+    manual_grades = 0
     missing_grade_times = 0
     for row, selection, reason in checked:
         event, market, _ = selection
@@ -121,6 +122,9 @@ def review_calibration(
                 baseline.append({"grade": grade, "model_probability": 1 / price})
                 events.add(event)
                 missing_grade_times += graded_at is None
+                manual_grades += (_key(row.get("settlement_method")) == "owner_manual"
+                                  or _key(row.get("grade_confidence")) == "manual"
+                                  or bool(safe_text(row.get("manual_grade"))))
         decisions.append({"proof_id": safe_text(row.get("proof_id")), "event": safe_text(row.get("event")),
                           "reason": reason or "included", **evidence})
 
@@ -128,7 +132,7 @@ def review_calibration(
     return {
         "as_of": now.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"), "ledger": ledger,
         "rows": len(decisions), "scored": len(sample), "events": len(events),
-        "decisions": decisions, "missing_grade_times": missing_grade_times,
+        "decisions": decisions, "missing_grade_times": missing_grade_times, "manual_grades": manual_grades,
         "exclusions": dict(Counter(d["reason"] for d in decisions if d["reason"] != "included")),
         "brier": brier_score(sample), "price_brier": brier_score(baseline),
         "buckets": buckets, **evaluate_forecasts(forecasts, buckets),
