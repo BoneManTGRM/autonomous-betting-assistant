@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -9,8 +10,9 @@ import requests
 
 from .commercial_platform_tools import filter_locked_proof_rows, latest_active_list, load_persistent_ledger
 from .dashboard_sync import sync_dashboard_state
+from .forward_ledger import reconcile_scores
 from .live_odds import _get_json, validate_api_key
-from .result_grading_v2 import apply_fuzzy_updates, odds_scores_to_result_frame_v2, restore_result_receipt, result_receipts_survive_normalization
+from .result_grading_v2 import score_value as _score_int, apply_fuzzy_updates, odds_scores_to_result_frame_v2, restore_result_receipt, result_receipts_survive_normalization
 from .row_normalizer import first_text, result_status, safe_text
 
 ESPN_SCOREBOARD_MAP = {
@@ -53,17 +55,8 @@ def sport_keys_from_ledger(frame: pd.DataFrame | list[dict[str, Any]]) -> list[s
 
 
 def _public_error(exc: Exception) -> str:
-    text = str(exc)
-    if 'apiKey=' in text:
-        text = text.split('apiKey=', 1)[0] + 'apiKey=<hidden>'
-    return text[:240]
-
-
-def _score_int(value: Any) -> int | None:
-    try:
-        return int(float(value))
-    except (TypeError, ValueError):
-        return None
+    # HTTP exceptions can contain the full authenticated URL.
+    return type(exc).__name__
 
 
 def _team_name(competitor: dict[str, Any]) -> str:
@@ -88,8 +81,7 @@ def _espn_event_row(event: dict[str, Any], sport_key: str) -> dict[str, Any] | N
         return None
     status = event.get('status') or {}
     status_type = status.get('type') or {}
-    completed = bool(status_type.get('completed')) or safe_text(status_type.get('state')).lower() == 'post'
-    if not completed:
+    if status_type.get('completed') is not True or safe_text(status_type.get('state')).lower() not in ('', 'post'):
         return None
     home_team = _team_name(home)
     away_team = _team_name(away)
@@ -102,7 +94,7 @@ def _espn_event_row(event: dict[str, Any], sport_key: str) -> dict[str, Any] | N
         winner = home_team
     elif away.get('winner') is True or away_score > home_score:
         winner = away_team
-    result_status = 'void' if home_score == away_score else 'final'
+    result_status = 'final'
     return {
         'event': f'{away_team} at {home_team}',
         'sport_key': sport_key,
@@ -165,12 +157,20 @@ def fetch_completed_scores_for_ledger(ledger: pd.DataFrame | list[dict[str, Any]
             continue
         sport_frames: list[pd.DataFrame] = []
         odds_error = ''
+        journal_status = 'no_provider_feed'
         try:
             payload = _get_json(f'/v4/sports/{key}/scores/', {'apiKey': api_key, 'daysFrom': odds_days, 'dateFormat': 'iso'})
             odds_frame = odds_scores_to_result_frame_v2(payload)
             if not odds_frame.empty:
                 sport_frames.append(odds_frame)
             odds_status = 'ok'
+            # Reuse the authorized feed without triggering additional provider requests.
+            # Do not expose any journal contents or counts across Streamlit sessions.
+            try:
+                reconcile_scores(payload)
+                journal_status = 'processed'
+            except (ValueError, TypeError, OverflowError, OSError, sqlite3.Error):
+                journal_status = 'needs_review'
         except Exception as exc:
             odds_status = 'skipped_error'
             odds_error = _public_error(exc)
@@ -190,12 +190,14 @@ def fetch_completed_scores_for_ledger(ledger: pd.DataFrame | list[dict[str, Any]
             item = {'sport_key': key, 'result_rows': int(len(combined)), 'status': status, 'source': source, 'requested_days': requested_days, 'odds_api_days_from': odds_days}
             if odds_error:
                 item['odds_api_error'] = odds_error
+            item['forward_journal'] = journal_status
             stats.append(item)
             frames.append(combined)
         else:
             item = {'sport_key': key, 'result_rows': 0, 'status': 'skipped_error', 'source': 'none', 'requested_days': requested_days, 'odds_api_days_from': odds_days}
             if odds_error:
                 item['error'] = odds_error
+            item['forward_journal'] = journal_status
             stats.append(item)
     return _merge_result_frames(frames), stats
 

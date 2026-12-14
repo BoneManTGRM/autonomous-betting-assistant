@@ -122,6 +122,10 @@ if mode == 'prepare':
         st.download_button(T['download'], dump(packet), f"prospective_{packet['packet_sha256'][:16]}.json", 'application/json')
         st.download_button(T['receipts_template'], dump(receipt_template(packet)), f"receipts_{packet['packet_sha256'][:16]}.json", 'application/json')
 elif mode == 'review':
+    st.caption(
+        'Usa win, loss, push, void, half_win o half_loss con source_final_status = final. Para postponed o cancelled, repite el estado en ambos campos. Los aplazamientos siguen abiertos.'
+        if LANG == 'es' else
+        'Use win, loss, push, void, half_win or half_loss with source_final_status = final. For postponed or cancelled, repeat the status in both fields. Postponed events remain open.')
     packet_text = st.text_area(T['packet'], height=250, key=f'{PREFIX}_review_packet')
     receipts_text = st.text_area(T['receipts'], value='[]', height=250, key=f'{PREFIX}_review_receipts')
     current = fingerprint(packet_text, receipts_text)
@@ -143,6 +147,12 @@ elif mode == 'review':
         for start in range(0, len(fields), 3):
             for col, field in zip(st.columns(3), fields[start:start + 3]):
                 col.metric(T[field], report[field])
+        labels = [('supplied_pushes', 'Pushes', 'Empates con reembolso'),
+                  ('supplied_cancelled', 'Cancellations', 'Cancelaciones'),
+                  ('supplied_postponed', 'Postponements', 'Aplazamientos'),
+                  ('supplied_half_wins', 'Half wins', 'Medias ganancias'),
+                  ('supplied_half_losses', 'Half losses', 'Medias pérdidas')]
+        st.caption(' · '.join(f"{es if LANG == 'es' else en} {report[k]}" for k, en, es in labels))
         st.caption(T['denominator'])
         with st.expander(T['raw']):
             st.json(report)

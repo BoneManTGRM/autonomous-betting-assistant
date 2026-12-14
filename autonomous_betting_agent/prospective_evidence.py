@@ -30,6 +30,7 @@ PREDICTION_TEXT_FIELDS = {
 }
 PREDICTION_TIME_FIELDS = {"event_start", "raw_probability_available_at", "baseline_probability_available_at", "odds_observed_at"}
 PREDICTION_FIELDS = PREDICTION_TEXT_FIELDS | PREDICTION_TIME_FIELDS | {"raw_model_probability", "baseline_probability", "decimal_odds"}
+RESULTS = frozenset({"win", "loss", "push", "void", "cancelled", "postponed", "half_win", "half_loss"})
 RECEIPT_FIELDS = {
     "packet_sha256", "prediction_id", "event_namespace", "event_id", "market_id", "selection_id",
     "result_status", "result_available_at", "source_observed_at", "verified_at", "source_url",
@@ -212,10 +213,12 @@ def _check_receipt(receipt: Any, packet: Mapping[str, Any], prediction: Mapping[
     for key in ("event_namespace", "event_id", "market_id", "selection_id"):
         if receipt[key] != row[key]:
             raise ValueError(f"receipt: {key} identity mismatch")
-    if receipt["result_status"] not in {"win", "loss", "void"}:
-        raise ValueError("receipt: exact win/loss/void required")
-    if receipt["source_final_status"] != "final":
-        raise ValueError("receipt: explicit final source status required; it remains a supplied claim")
+    outcome = receipt["result_status"]
+    if outcome not in RESULTS:
+        raise ValueError("receipt: unknown settlement outcome")
+    source_status = outcome if outcome in {"postponed", "cancelled"} else "final"
+    if receipt["source_final_status"] != source_status:
+        raise ValueError("receipt: explicit matching source status required; it remains a supplied claim")
     _digest(receipt["source_sha256"], "source_sha256")
     url = urlsplit(receipt["source_url"])
     if url.scheme != "https" or not url.hostname or url.username or url.password or any(char.isspace() for char in receipt["source_url"]):
@@ -224,8 +227,11 @@ def _check_receipt(receipt: Any, packet: Mapping[str, Any], prediction: Mapping[
     available = _time(receipt["result_available_at"], "result_available_at")
     observed = _time(receipt["source_observed_at"], "source_observed_at")
     verified = _time(receipt["verified_at"], "verified_at")
-    if not start < available <= observed <= verified <= now:
-        raise ValueError("receipt: start/result/source-observation/review chronology invalid")
+    # A cancellation or postponement can be announced before kickoff.
+    prepared = _time(packet["prepared_at"], "prepared_at")
+    after = prepared if outcome in {"postponed", "cancelled"} else start
+    if not after < available <= observed <= verified <= now:
+        raise ValueError("receipt: prediction/result/source-observation/review chronology invalid")
 
 
 def review_packet(packet_text: str, receipts_text: str, *, now: datetime | None = None) -> dict[str, Any]:
@@ -279,6 +285,9 @@ def review_packet(packet_text: str, receipts_text: str, *, now: datetime | None 
         "unique_supplied_event_ids": len({(r["prediction"]["event_namespace"], r["prediction"]["event_id"]) for r in cohort}),
         "pending_rows": counts["pending"], "needs_review_rows": counts["needs_review"],
         "supplied_wins": counts["supplied_win"], "supplied_losses": counts["supplied_loss"], "supplied_voids": counts["supplied_void"],
+        "supplied_pushes": counts["supplied_push"], "supplied_cancelled": counts["supplied_cancelled"],
+        "supplied_postponed": counts["supplied_postponed"],
+        "supplied_half_wins": counts["supplied_half_win"], "supplied_half_losses": counts["supplied_half_loss"],
         "unverified_rows": len(cohort), "authenticated_rows": 0,
         "receipt_count": len(entries), "rejected_receipts": rejected,
         "duplicate_or_revised_receipts": sum(len(indices) for indices in grouped.values() if len(indices) > 1),

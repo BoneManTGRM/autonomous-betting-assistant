@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from difflib import SequenceMatcher
 from typing import Any, Mapping
@@ -150,17 +151,22 @@ def score_value(value: Any) -> int | None:
     try:
         if value is None or str(value).strip() == '':
             return None
-        return int(float(value))
-    except (TypeError, ValueError):
+        if isinstance(value, bool):
+            return None
+        n = float(value)
+        return int(n) if n.is_integer() and 0 <= n <= 999999 else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
 def number(value: Any) -> float | None:
     try:
+        if isinstance(value, bool):
+            return None
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    if pd.isna(parsed):
+    if not math.isfinite(parsed):
         return None
     return parsed
 
@@ -201,8 +207,7 @@ def normalize_results(results: pd.DataFrame | list[dict[str, Any]]) -> pd.DataFr
                 winner = home
             elif away_score > home_score:
                 winner = away
-            else:
-                item['result_status'] = 'void'
+
         if winner:
             item['winner'] = winner
         if home and away and not safe_text(item.get('event')):
@@ -220,10 +225,13 @@ def normalize_results(results: pd.DataFrame | list[dict[str, Any]]) -> pd.DataFr
 def odds_scores_to_result_frame_v2(payload: list[dict[str, Any]]) -> pd.DataFrame:
     rows = []
     for event in payload or []:
-        if not bool(event.get('completed', False)):
+        if not isinstance(event, dict) or event.get('completed') is not True:
+            continue
+        scores = event.get('scores')
+        if not isinstance(scores, list) or len(scores) != 2 or not all(isinstance(s, dict) for s in scores):
             continue
         score_map = {}
-        for score in event.get('scores') or []:
+        for score in scores:
             name = safe_text(score.get('name'))
             value = score_value(score.get('score'))
             if name and value is not None:
@@ -232,18 +240,13 @@ def odds_scores_to_result_frame_v2(payload: list[dict[str, Any]]) -> pd.DataFram
         away = safe_text(event.get('away_team'))
         home_score = score_map.get(home)
         away_score = score_map.get(away)
-        winner = ''
-        status = 'pending'
-        if home_score is not None and away_score is not None:
-            if home_score > away_score:
-                winner = home
-                status = 'final'
-            elif away_score > home_score:
-                winner = away
-                status = 'final'
-            else:
-                status = 'void'
+        if home_score is None or away_score is None or home == away or len(score_map) != 2:
+            continue
+        # Tied scores alone do not establish a void for any market.
+        winner = home if home_score > away_score else away if away_score > home_score else ''
         rows.append({
+            'event_id': safe_text(event.get('id')), 'event_id_namespace': 'the_odds_api',
+            'result_source': 'the_odds_api_scores',
             'event': f'{away} at {home}' if away and home else safe_text(event.get('id')),
             'sport_key': safe_text(event.get('sport_key')),
             'sport': safe_text(event.get('sport_title') or event.get('sport_key')),
@@ -253,7 +256,7 @@ def odds_scores_to_result_frame_v2(payload: list[dict[str, Any]]) -> pd.DataFram
             'home_score': home_score,
             'away_score': away_score,
             'winner': winner,
-            'result_status': status,
+            'result_status': 'final',
             'final_score': '' if home_score is None or away_score is None else f'{away} {away_score} - {home_score} {home}',
         })
     return pd.DataFrame(rows)
@@ -309,6 +312,15 @@ def grade_pick(ledger_row: Mapping[str, Any], result_row: Mapping[str, Any]) -> 
         return 'void'
     hs = score_value(result_row.get('home_score'))
     aw = score_value(result_row.get('away_score'))
+    if (hs is not None and aw is not None) and safe_text(result_row.get('winner')):
+        winning_team = result_row.get('home_team') if hs > aw else result_row.get('away_team')
+        if hs == aw or _identity_team(result_row['winner']) != _identity_team(winning_team):
+            return 'pending'
+    # A quarter line may split the stake. A binary grade would be wrong.
+    if kind in {'spread', 'total'}:
+        line = line_value(ledger_row)
+        if line is None or not float(line * 2).is_integer():
+            return 'pending'
     if kind == 'total':
         line = line_value(ledger_row)
         pick = clean(ledger_row.get('prediction'))
@@ -339,8 +351,7 @@ def grade_pick(ledger_row: Mapping[str, Any], result_row: Mapping[str, Any]) -> 
         if not pair or not pick_id or not winner_id or pick_id not in pair or winner_id not in pair:
             return 'pending'
         return 'win' if pick_id == winner_id else 'loss'
-    if hs is not None and aw is not None and hs == aw:
-        return 'void'
+    # Draw settlement varies by market and sportsbook. Require explicit terms.
     return 'pending'
 
 
@@ -501,7 +512,11 @@ def automatic_identity_issue(ledger_row: Mapping[str, Any], result_row: Mapping[
     right_day = _utc_identity_day(result_row.get('event_start_utc'))
     if not left_day or not right_day:
         return 'event_utc_date_unverified'
-    return '' if left_day == right_day else 'event_utc_date_mismatch'
+    if left_day != right_day:
+        return 'event_utc_date_mismatch'
+    if pd.Timestamp(ledger_row['event_start_utc']) != pd.Timestamp(result_row['event_start_utc']):
+        return 'event_start_mismatch'
+    return ''
 
 
 def _result_evidence(row: Mapping[str, Any]) -> tuple[Any, ...]:

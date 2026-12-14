@@ -7,6 +7,7 @@ import pandas as pd
 
 from .commercial_platform_tools import apply_result_updates, filter_locked_proof_rows, load_persistent_ledger, save_persistent_ledger
 from .row_normalizer import safe_text
+from .result_grading_v2 import odds_scores_to_result_frame_v2, score_value as _score_value
 
 
 def _clean(value: Any) -> str:
@@ -44,8 +45,7 @@ def normalize_result_feed(frame: pd.DataFrame | list[dict[str, Any]]) -> pd.Data
                 winner = home
             elif away_score > home_score:
                 winner = away
-            else:
-                item['result_status'] = 'void'
+
         if winner:
             item['winner'] = winner
         if home and away and not safe_text(item.get('event')):
@@ -56,57 +56,11 @@ def normalize_result_feed(frame: pd.DataFrame | list[dict[str, Any]]) -> pd.Data
     return pd.DataFrame(rows)
 
 
-def _score_value(value: Any) -> int | None:
-    try:
-        if value is None or str(value).strip() == '':
-            return None
-        return int(float(value))
-    except (TypeError, ValueError):
-        return None
-
-
 def odds_scores_to_result_frame(payload: list[dict[str, Any]]) -> pd.DataFrame:
-    rows = []
-    for event in payload or []:
-        completed = bool(event.get('completed', False))
-        if not completed:
-            continue
-        scores = event.get('scores') or []
-        score_map: dict[str, int] = {}
-        for score in scores:
-            name = safe_text(score.get('name'))
-            raw_score = _score_value(score.get('score'))
-            if name and raw_score is not None:
-                score_map[name] = raw_score
-        home = safe_text(event.get('home_team'))
-        away = safe_text(event.get('away_team'))
-        home_score = score_map.get(home)
-        away_score = score_map.get(away)
-        winner = ''
-        status = 'pending'
-        if home_score is not None and away_score is not None:
-            if home_score > away_score:
-                winner = home
-                status = 'win_or_loss_by_pick'
-            elif away_score > home_score:
-                winner = away
-                status = 'win_or_loss_by_pick'
-            else:
-                status = 'void'
-        rows.append({
-            'event': f'{away} at {home}' if away and home else safe_text(event.get('id')),
-            'sport_key': safe_text(event.get('sport_key')),
-            'sport': safe_text(event.get('sport_title') or event.get('sport_key')),
-            'event_start_utc': safe_text(event.get('commence_time')),
-            'home_team': home,
-            'away_team': away,
-            'home_score': home_score,
-            'away_score': away_score,
-            'winner': winner,
-            'result_status': status,
-            'final_score': '' if home_score is None or away_score is None else f'{away} {away_score} - {home_score} {home}',
-        })
-    return pd.DataFrame(rows)
+    frame = odds_scores_to_result_frame_v2(payload)
+    if not frame.empty:
+        frame.loc[frame['winner'].ne(''), 'result_status'] = 'win_or_loss_by_pick'
+    return frame
 
 
 def fuzzy_match_results(ledger: pd.DataFrame | list[dict[str, Any]], results: pd.DataFrame | list[dict[str, Any]], *, threshold: float = 0.86) -> pd.DataFrame:

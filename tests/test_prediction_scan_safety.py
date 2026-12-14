@@ -20,7 +20,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
-def scan(monkeypatch):
+def scan(monkeypatch, tmp_path):
+    from autonomous_betting_agent import forward_ledger
+    monkeypatch.setattr(forward_ledger, 'default_path', lambda: tmp_path / 'journal.db')
     def deny(*args, **kwargs):
         raise AssertionError('No external calls allowed')
 
@@ -86,6 +88,8 @@ def test_real_context_builder_and_local_ranker_without_provider_calls(scan, rout
         assert row['suggested_stake_units'] == row['recommended_stake_units'] == 0
         assert not row['lock_ready']
     assert json.loads(app.session_state[SESSION_KEY])['row_count'] == 2
+    assert any('aba_scan_journal' in b.proto.id for b in app.get('download_button'))
+    assert all('_capture_index' not in row for row in rows)
     if route.endswith('volume'):
         assert 'pattern_points' in rows[0] and not rows[0]['profit_official_ok']
         assert app.session_state['predictor_dashboard_sync_report']['status'] == 'research_only'
@@ -111,6 +115,7 @@ def test_no_pass_keeps_only_this_runs_pre_ranking_evidence(scan, route):
     next(x for x in app.number_input if x.label == 'Minimum model probability').set_value(.99)
     run_scan(app)
     assert not saves
+    assert any('aba_scan_journal' in b.proto.id for b in app.get('download_button'))
     assert 'pro_predictor_all_rows' not in app.session_state
     assert json.loads(app.session_state[SESSION_KEY])['rows'][0]['fields']['provider_event_id'] == 'new-event'
     assert any('aba_stage_evidence_download' in b.proto.id for b in app.get('download_button'))
