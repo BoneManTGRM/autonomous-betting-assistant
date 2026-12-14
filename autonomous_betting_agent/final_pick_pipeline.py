@@ -14,6 +14,7 @@ from .market_accuracy_profiles import enrich_with_market_profiles, summarize_pro
 from .multi_source_fusion import FusionPolicy, fuse_rows
 from .prediction_validator import ValidationPolicy, validate_prediction_rows, write_report as write_validation_report
 from .reporting import build_daily_markdown_report
+from .report_verification_gate import apply_correlation_control, detect_duplicate_rows, VERIFIED_BUYER_PICK
 
 
 @dataclass(frozen=True)
@@ -95,8 +96,11 @@ def run_final_pick_pipeline(
         elif validation_report.status == "WATCH":
             warnings.append(f"prediction validation passed with {validation_report.warning_count} warning(s)")
 
+    # Retain original decision-time rows. Market fusion and historical
+    # diagnostics are unvalidated and cannot create a publishable opportunity.
+    originals = [dict(row) for row in rows]
     if fusion_policy is not None:
-        rows = fuse_rows(list(rows), policy=fusion_policy, override_model_probability=True)
+        rows = fuse_rows(list(rows), policy=fusion_policy, override_model_probability=False)
         steps.append("multi_source_fusion")
         if any(not row.get("market_probability") for row in rows):
             warnings.append("some rows are missing market probability; fusion used model probability fallback where available")
@@ -109,7 +113,7 @@ def run_final_pick_pipeline(
         if calibration_report.calibrated_rows < raw_count:
             warnings.append("some rows could not be calibrated because probability was missing")
     else:
-        warnings.append("calibration history not supplied; using raw/fused probabilities")
+        warnings.append("No calibration history supplied for shadow evaluation.")
 
     if line_movement_history_csv:
         history = read_csv_rows(line_movement_history_csv)
@@ -119,7 +123,7 @@ def run_final_pick_pipeline(
         if movement_report.with_closing_rows < raw_count:
             warnings.append("some rows are missing closing odds for line-movement scoring")
     else:
-        warnings.append("line movement history not supplied; market support may be weaker")
+        warnings.append("No line movement history supplied for shadow evaluation.")
 
     if market_profile_history_csv:
         history = read_csv_rows(market_profile_history_csv)
@@ -129,8 +133,26 @@ def run_final_pick_pipeline(
         if profile_report.profile_count == 0:
             warnings.append("no market accuracy profiles met sample-size requirements")
     else:
-        warnings.append("market profile history not supplied; trust levels default lower")
+        warnings.append("No market profile history supplied for shadow evaluation.")
 
+    diagnostics = rows
+    rows = []
+    reviewed = detect_duplicate_rows(originals)
+    for original, checked, diagnostic in zip(originals, reviewed, diagnostics, strict=True):
+        for key, value in diagnostic.items():
+            if key not in original:
+                checked[f"shadow_{key}"] = value
+        rows.append(checked)
+    rows = apply_correlation_control(rows)
+    for checked in rows:
+        checked["publication_blocked"] = (checked["report_verification_class"] != VERIFIED_BUYER_PICK
+                                           or checked.get("validation_status") == "INVALID")
+        if not checked["publication_blocked"]:
+            checked["best_price"] = checked["verified_price"]
+            checked["edge"] = checked["model_market_edge"]
+            checked["calibrated_probability"] = checked["model_probability"]
+    steps.append("report_verification_gate")
+    warnings.append("Market fusion and historical enrichments are shadow diagnostics only.")
     rows = apply_ensemble_scoring(list(rows))
     steps.append("ensemble_agreement")
     ensemble_report = summarize_ensemble(list(rows))
@@ -139,6 +161,13 @@ def run_final_pick_pipeline(
 
     rows = apply_bankroll_exposure(list(rows), policy=bankroll_policy)
     steps.append("bankroll_exposure")
+    for scored in rows:
+        if scored["bankroll_action"] != "BET":
+            for key in ("recommendation", "consumer_action", "agent_decision", "final_decision",
+                        "recommended_action", "public_action"):
+                scored[key] = "NO BET"
+            scored["final_explanation"] = (scored["verification_reason"] if scored["publication_blocked"]
+                                           else scored["do_not_bet_reason"] or scored["exposure_warning"])
     bankroll_report = summarize_bankroll(list(rows))
 
     final_bets, watchlist, rejected = _split_rows(list(rows))
@@ -179,7 +208,7 @@ def run_final_pick_pipeline(
         ),
         warnings=warnings,
         notes=[
-            "Final bets are rows that survived validation, multi-source fusion, calibration/profile/ensemble scoring and bankroll exposure checks.",
+            "Final selections require current quote verification, positive value and exposure checks.",
             "Fusion starts from market probability and only lets stats, context, injuries and ARA memory move the line within capped limits.",
             "Watchlist rows are not automatic bets; they need better odds, more data or lower exposure risk.",
             "Rejected rows should not be used for performance claims unless separately tracked as rejected candidates.",
