@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from autonomous_betting_agent.performance_ledger_service import with_ledger_snapshot
 from autonomous_betting_agent.proof_package_service import (
     EMPTY_GRADE,
     PRIVATE_PACKAGE_TYPES,
@@ -462,6 +463,7 @@ def _qa_report_hash(report: Mapping[str, Any]) -> str:
     return _hash_text("qa_hash", _canonical_dumps(stable), length=32)
 
 
+@with_ledger_snapshot
 def build_proof_package_qa_report(workspace_id: str | None = None, package_type: str = "public") -> dict[str, Any]:
     selected_type = str(package_type or "public").strip().lower()
     if selected_type not in PACKAGE_BUILDERS:

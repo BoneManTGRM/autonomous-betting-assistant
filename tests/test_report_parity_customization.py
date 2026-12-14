@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 
 from PIL import Image, ImageChops, ImageDraw
 
@@ -26,8 +27,8 @@ def _manual_leg(event: str, event_id: str, selection: str, odds: float, probabil
         "manual_attestation": True,
         "verification_method": "manual",
         "sportsbook": "Demo Book",
-        "captured_at_utc": "now",
-        "event_start_utc": "2026-09-01T20:00:00Z",
+        "captured_at_utc": datetime.now(timezone.utc).isoformat(),
+        "event_start_utc": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
     }
 
 
@@ -245,9 +246,14 @@ def test_synthetic_demo_fixture_is_truthfully_labeled_without_operator_attestati
     parlays, diagnostics = page2.generate_parlay_candidates(row)
     playable = [candidate for candidate in parlays if candidate.status == page2.PARLAY_PLAYABLE]
     assert diagnostics["eligible_legs"] == 3
-    assert playable
-    assert all(leg.verification_method == "synthetic_fixture" for leg in playable[0].legs)
-    assert playable[0].quote_verification_method == "synthetic_fixture"
+    # A synthetic ticket cannot establish either price or joint evidence.
+    # Require the calculation and verify every structured candidate is inert.
+    assert not playable
+    assert diagnostics["playable_parlays"] == 0
+    assert parlays and all(p.status == page2.PARLAY_WATCHLIST for p in parlays)
+    assert all(leg.verification_method == "synthetic_fixture" for p in parlays for leg in p.legs)
+    assert all(p.pricing_source == page2.SYNTHETIC_PRODUCT_PRICE for p in parlays)
+    assert all(p.suggested_stake_units == 0 for p in parlays)
 
     sections = page2._page_two_sections(row, "en", parlays=parlays, diagnostics=diagnostics)
     rendered = "\n".join(item for _title, rows, _color in sections for item in rows)

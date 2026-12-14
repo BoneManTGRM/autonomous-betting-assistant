@@ -54,3 +54,29 @@ def test_ledger_summary_and_metrics_share_a_single_legacy_read(monkeypatch):
         proof_center_control_service.get_dashboard_readiness('test_01')
         assert summary == dashboard['sync_summary']
     load.assert_called_once_with(workspace_id='test_01', active_only=False)
+
+
+def test_archive_and_qa_share_one_read_but_next_request_refreshes(monkeypatch):
+    from autonomous_betting_agent.proof_archive_service import build_proof_archive_snapshot
+    from unittest.mock import Mock
+
+    load = Mock(return_value=pd.DataFrame(columns=ledger.SCHEMA_FIELDS))
+    monkeypatch.setattr(ledger, "read_performance_ledger", lambda **kw: pd.DataFrame())
+    monkeypatch.setattr(ledger, "_read_legacy_performance_frame", load)
+    for count in (1, 2):
+        build_proof_archive_snapshot("test_01", "public")
+        assert load.call_count == count
+
+
+def test_local_cli_credential_is_not_implicit_storage_permission(monkeypatch):
+    import streamlit as st
+    from autonomous_betting_agent.storage_access import proof_token
+    monkeypatch.setattr(st, "secrets", {})
+    for key in ("GITHUB_PROOF_TOKEN", "PROOF_GITHUB_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GH_TOKEN", "cli-placeholder")
+    assert not proof_token()
+    monkeypatch.setenv("GITHUB_PROOF_TOKEN", "storage-placeholder")
+    assert proof_token() == "storage-placeholder"
+    monkeypatch.setattr(st, "secrets", {"GH_TOKEN": "deployed-placeholder"})
+    assert proof_token() == "deployed-placeholder"

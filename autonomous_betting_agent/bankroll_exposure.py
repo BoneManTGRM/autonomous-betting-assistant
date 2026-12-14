@@ -6,6 +6,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
+from .accuracy_calibration import parse_probability
+
 PRICE_COLUMNS = ("best_price", "entry_odds", "price", "odds", "decimal_odds")
 PROBABILITY_COLUMNS = ("calibrated_probability", "model_probability", "probability", "prop_blended_probability", "prop_model_probability")
 EDGE_COLUMNS = ("edge", "expected_value", "ev", "prop_implied_edge")
@@ -92,22 +94,12 @@ def parse_price(value: Any) -> float | None:
     return None
 
 
-def parse_probability(value: Any) -> float | None:
-    probability = _float(value)
-    if probability is None:
-        return None
-    if probability > 1.0:
-        probability /= 100.0
-    if probability < 0 or probability > 1:
-        return None
-    return probability
-
-
 def _edge(row: Mapping[str, Any]) -> float | None:
-    value = _float(_first(row, EDGE_COLUMNS))
+    raw = _first(row, EDGE_COLUMNS)
+    value = _float(raw)
     if value is None:
         return None
-    return value / 100.0 if abs(value) > 1.0 else value
+    return value / 100.0 if str(raw).strip().endswith("%") or abs(value) > 1.0 else value
 
 
 def _score(row: Mapping[str, Any]) -> float:
@@ -153,7 +145,9 @@ def _base_rejection_reasons(row: Mapping[str, Any], policy: BankrollPolicy) -> l
     probability = parse_probability(_first(row, PROBABILITY_COLUMNS))
     edge = _edge(row)
     price = parse_price(_first(row, PRICE_COLUMNS))
-    if policy.require_ensemble_accept and ensemble_status and ensemble_status != "ACCEPT":
+    if row.get("publication_blocked") is True:
+        reasons.append("verification_gate_rejected")
+    if policy.require_ensemble_accept and ensemble_status != "ACCEPT":
         reasons.append(f"ensemble_status_{ensemble_status.lower()}")
     if policy.reject_low_trust_profiles and trust == "LOW":
         reasons.append("low_trust_profile")
@@ -167,6 +161,8 @@ def _base_rejection_reasons(row: Mapping[str, Any], policy: BankrollPolicy) -> l
         reasons.append("edge_below_minimum")
     if price is None:
         reasons.append("missing_price")
+    elif probability is not None and probability * price <= 1:
+        reasons.append("non_positive_expected_value")
     return reasons
 
 

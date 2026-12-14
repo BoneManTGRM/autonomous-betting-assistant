@@ -7,6 +7,7 @@ from typing import Any, Mapping, Sequence
 
 import pandas as pd
 
+from autonomous_betting_agent.performance_ledger_service import with_ledger_snapshot
 from autonomous_betting_agent.dashboard_data_service import build_dashboard_data
 from autonomous_betting_agent.dashboard_ui import dashboard_json_text, operator_top_positive_ev_picks
 from autonomous_betting_agent.performance_ledger_service import (
@@ -457,10 +458,12 @@ def _build_base_package(workspace_id: str | None = None, package_type: str = "pu
     return _finalize_package(package)
 
 
+@with_ledger_snapshot
 def build_public_proof_package(workspace_id: str | None = None) -> dict[str, Any]:
     return _build_base_package(workspace_id=workspace_id, package_type="public")
 
 
+@with_ledger_snapshot
 def build_client_summary_package(workspace_id: str | None = None) -> dict[str, Any]:
     return _build_base_package(workspace_id=workspace_id, package_type="client")
 
@@ -497,12 +500,14 @@ def _private_fields(workspace: str) -> dict[str, Any]:
     }
 
 
+@with_ledger_snapshot
 def build_private_audit_package(workspace_id: str | None = None) -> dict[str, Any]:
     package = _build_base_package(workspace_id=workspace_id, package_type="private")
     package.update(_private_fields(str(package.get("workspace_id") or "default")))
     return _finalize_package(package)
 
 
+@with_ledger_snapshot
 def build_internal_review_package(workspace_id: str | None = None) -> dict[str, Any]:
     package = _build_base_package(workspace_id=workspace_id, package_type="internal_review")
     package.update(_private_fields(str(package.get("workspace_id") or "default")))

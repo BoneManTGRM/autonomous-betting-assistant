@@ -5,6 +5,8 @@ from typing import Any
 import pandas as pd
 
 from .agent_decision_engine import evaluate_row
+from .historical_context import settled_history
+from .offline_learning_validation import MIN_TRAIN_EVENTS
 from .row_normalizer import normalize_frame, result_status, safe_text
 
 SPORT_RULES = {
@@ -62,8 +64,9 @@ def sport_specific_decision(row: dict[str, Any], history: pd.DataFrame | None = 
         decision['decision_reasons'] = (decision.get('decision_reasons', '') + ' | below_sport_min_probability').strip(' |')
         decision['agent_decision'] = 'watch_only'
         decision['recommended_stake_units'] = 0.0
-    perf = segment_performance(history if history is not None else pd.DataFrame(), row.get('sport'), row.get('market_type'))
-    if perf['resolved_rows'] >= 20 and perf['hit_rate'] is not None and perf['hit_rate'] < 0.52 and decision['agent_decision'] in {'play_strong', 'play_small'}:
+    past = history.astype(object).where(history.notna(), None).to_dict(orient='records') if history is not None else []
+    perf = segment_performance(pd.DataFrame(settled_history(row, past)), row.get('sport'), row.get('market_type'))
+    if perf['resolved_rows'] >= MIN_TRAIN_EVENTS and perf['hit_rate'] is not None and perf['hit_rate'] < 0.52 and decision['agent_decision'] in {'play_strong', 'play_small'}:
         decision['decision_reasons'] = (decision.get('decision_reasons', '') + ' | weak_historical_segment').strip(' |')
         decision['agent_decision'] = 'watch_only'
         decision['recommended_stake_units'] = 0.0
@@ -82,7 +85,7 @@ def build_sport_specific_decisions(frame: pd.DataFrame, history: pd.DataFrame | 
     if frame is None or frame.empty:
         return pd.DataFrame()
     data = normalize_frame(frame)
-    hist = history if history is not None else data
+    hist = history
     rows: list[dict[str, Any]] = []
     for row in data.to_dict(orient='records'):
         item = dict(row)

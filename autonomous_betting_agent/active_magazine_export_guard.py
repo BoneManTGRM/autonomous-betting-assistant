@@ -398,9 +398,9 @@ def install(module: Any) -> Any:
         from autonomous_betting_agent import magazine_second_page_patch as page2
         original_discover = getattr(page2, "discover_markets", None)
         if callable(original_discover) and not getattr(original_discover, "_ABA_ACTIVE_EXPORT_DISCOVER", False):
-            def guarded_discover(pick: Any):
+            def guarded_discover(pick: Any, **kwargs: Any):
                 row = normalize_row(pick)
-                markets, diag = original_discover(row)
+                markets, diag = original_discover(row, **kwargs)
                 for market in markets:
                     if getattr(market, "edge", None) is not None and getattr(market, "ev", None) is not None and (market.edge <= 0 or market.ev <= 0):
                         market.badge = "NO " + "BET / PRICE REJECTED"

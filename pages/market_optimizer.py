@@ -63,8 +63,8 @@ TEXT = {
         "invalid": "Check the CSV headers, row lengths and workspace IDs. Include market and selection columns. Use UTF-8 and up to 10 MB per CSV.",
         "expired": "A price has expired. Refresh the source and run the preview again.",
         "changed": "Inputs changed. Run a new preview before using the results.",
-        "summary": "Price review", "hunter": "Markets", "books": "Best prices", "chains": "Combinations",
-        "chain_note": "Illustrative combinations use up to 24 eligible events. Combined prices are mathematical estimates. No combined quote has been verified.",
+        "summary": "Price review", "hunter": "Markets", "books": "Best prices", "chains": "Parlays",
+        "chain_note": "Simultaneous parlays · Research only. The comparison uses up to 24 eligible events. Combined prices are mathematical estimates. No combined quote has been verified.",
         "avoid": "Exclusions", "marco": "Pro view JSON", "safety": "Technical details and safety",
         "playable_count": "Qualified", "watch_count": "Watch", "wait_count": "Wait", "no_play_count": "No bet",
         "next": "Review by subscriber", "snapshot": "Snapshot at", "expires": "Earliest price expiry",
@@ -94,7 +94,7 @@ TEXT = {
         "expired": "Una cuota venció. Actualiza los datos y repite la comparación.",
         "changed": "Los datos cambiaron. Repite la comparación antes de usar los resultados.",
         "summary": "Revisión de cuotas", "hunter": "Mercados", "books": "Mejores cuotas", "chains": "Combinadas",
-        "chain_note": "Los ejemplos incluyen hasta 24 eventos elegibles. Las cuotas combinadas son estimaciones matemáticas sin verificación de la casa.",
+        "chain_note": "Parlays simultáneos · Solo análisis. Se comparan hasta 24 eventos elegibles. Las cuotas combinadas son estimaciones matemáticas sin verificación de la casa.",
         "avoid": "Exclusiones", "marco": "Vista profesional JSON", "safety": "Detalles técnicos y seguridad",
         "playable_count": "Aptas", "watch_count": "Observar", "wait_count": "Esperar", "no_play_count": "No apostar",
         "next": "Revisar por suscriptor", "snapshot": "Datos al", "expires": "Primer vencimiento de cuota",
@@ -288,14 +288,17 @@ def review_table(rows: list[dict]) -> pd.DataFrame:
         "player": "Jugador", "prop_name": "Estadística", "team": "Equipo",
         "blocked_count": "Excluidas", "row_count": "Filas", "avoid_reasons": "Motivos de exclusión",
         "selections": "Selecciones", "sportsbooks": "Casas", "combined_decimal_odds": "Cuota estimada",
+        "weakest_selection": "Selección más débil", "without_weakest_ev": "VE sin esa selección",
         "combined_probability": "Prob. estimada", "combined_ev": "VE estimado",
     }
     table = pd.DataFrame(rows).filter(items=labels).dropna(how="all", axis=1)
+    if "final_action" in table:
+        table["final_action"] = table["final_action"].replace({"CHAIN PREVIEW": "RESEARCH"})
     if LANG == "es":
         if "final_action" in table:
             table["final_action"] = table["final_action"].replace({
                 "PLAYABLE VALUE": "Apta", "NO BET": "No apostar", "WAIT FOR BETTER ODDS": "Esperar mejor cuota",
-                "WATCH ONLY": "Observar", "CHAIN PREVIEW": "Simulación", "DO NOT USE": "Descartada",
+                "WATCH ONLY": "Observar", "RESEARCH": "Solo análisis", "DO NOT USE": "Descartada",
             })
         return table.rename(columns=labels)
     return table.rename(columns=lambda key: key.replace("_", " ").capitalize() if key != "ev" else "EV")
@@ -420,6 +423,51 @@ for tab, (label, key) in zip(st.tabs([t(name) for name in tables]), tables.items
             st.dataframe(review_table(report[key]), hide_index=True)
         else:
             st.caption(t("empty"))
+
+def sequence_review(report):
+    """An explicit flat-stake scenario independent of the simultaneous quote table."""
+    from autonomous_betting_agent.chain_analysis import chain_summary
+    from autonomous_betting_agent.market_optimizer_preview import PLAYABLE_VALUE
+    from autonomous_betting_agent.market_quote import utc_time
+    from autonomous_betting_agent.subscriber_report import selection_label
+
+    eligible = [row for row in report["market_hunter_rows"] if row["final_action"] == PLAYABLE_VALUE]
+    with st.expander(tr("Sequential chain analysis", "Análisis de cadena secuencial")):
+        st.caption(tr("Flat one-unit scenarios only. Each step must settle before the next start. A later price needs a new check.",
+                      "Escenarios de una unidad fija. Cada paso debe liquidarse antes del siguiente inicio. Vuelve a verificar cada cuota."))
+        if len(eligible) < 2:
+            st.info(tr("NO BET · At least two verified offers are required.",
+                       "SIN APUESTA · Se requieren al menos dos ofertas verificadas."))
+            return
+        key = "sequence_" + report["optimizer_hash"]
+        def label(i):
+            r = eligible[i]
+            return " · ".join((r["event"], selection_label(r, LANG == "es"), r["sportsbook"], r["event_start_utc"]))
+        selected = st.multiselect(tr("Choose two to eight steps", "Elige de dos a ocho pasos"),
+                                  list(range(len(eligible))), format_func=label, max_selections=8, key=key)
+        if len(selected) < 2:
+            return
+        ordered = sorted(selected, key=lambda i: utc_time(eligible[i]["event_start_utc"]))
+        scenario = []
+        for position, i in enumerate(ordered):
+            step = dict(eligible[i])
+            st.text(label(i))
+            if i != ordered[-1]:
+                step["expected_settlement_utc"] = st.text_input(
+                    tr("Expected settlement (ISO 8601 with offset)", "Liquidación estimada (ISO 8601 con zona horaria)"),
+                    key=f"{key}_{i}_end", placeholder="YYYY-MM-DDThh:mm:ssZ")
+            if i != ordered[0]:
+                basis = st.text_input(tr("Evidence for independence from prior outcomes (leave blank if unknown)",
+                                         "Evidencia de independencia de los resultados previos (deja en blanco si se desconoce)"),
+                                      key=f"{key}_{ordered[:position+1]}_basis")
+                if basis.strip():
+                    step.update(independence_basis=basis, independence_confirmed=True)
+            scenario.append(step)
+        for line in chain_summary(scenario, LANG):
+            st.text(line)
+
+
+sequence_review(report)
 
 with st.expander(t("safety")):
     st.caption(" ".join(t(key) for key in ("preview_only", "no_files", "no_live")))

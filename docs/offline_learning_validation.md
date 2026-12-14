@@ -5,7 +5,7 @@
 This is an isolated, **observation-only** experiment runner. It reads an explicitly
 provided JSON file and prints a report. It does not discover or train on existing
 ledgers, change saved learning state, alter live predictions, place bets, call a
-provider, install dependencies, or promote a model. It does not write files.
+provider, install dependencies, or promote a model. By default it only prints the report. An optional private registry records holdout use.
 
 `live_mutation_allowed`, `promotion_allowed`, and `predictive_gain_proven` are
 always `false`, including for a `REVIEW_CANDIDATE` report. That status means only
@@ -41,12 +41,12 @@ The input is a JSON array. Each row must contain:
 | `decision_time` | Actual prediction decision time, ISO timestamp with timezone |
 | `prediction_recorded_at` | When the immutable prediction was recorded; no later than decision time |
 | `event_start` | Verified start; strictly after decision time |
-| `result_available_at` | When the final outcome became available; no earlier than event start |
+| `result_available_at` | When the final outcome became available; strictly later than event start |
 | `verified_at` | When the final grade was independently verified; no earlier than availability |
 | `outcome_verified` | JSON `true`; a string such as `"true"` is not accepted |
 | `result_status` | Exact final win/loss (numeric 1/0 and recognized exact aliases supported) |
 | `raw_model_probability`, `baseline_probability` | Explicit finite decimals in [0,1]; never derived from confidence words or odds |
-| `raw_probability_available_at`, `baseline_probability_available_at` | Both no later than decision time |
+| `raw_probability_available_at`, `baseline_probability_available_at` | Both no later than prediction recording |
 | `raw_model_version`, `baseline_model_version` | One frozen raw-model version and one frozen incumbent version per experiment |
 | `event_source`, `prediction_source`, `result_source` | References to independent evidence; nonempty strings are necessary but not proof of authenticity |
 | `features` | Optional allowlisted context object, with value, availability time and source for every feature |
@@ -71,7 +71,7 @@ Only the following feature names are admitted. Each uses the object shape:
 {"rest_days": {"value": 2, "available_at": "2026-01-01T10:00:00Z", "source": "verified-reference"}}
 ```
 
-Features must be known at decision time and within their fixed maximum age:
+Features must be known at prediction recording and within their fixed maximum age:
 
 - 1 hour: `source_disagreement`, `weather_wind_kph`
 - 6 hours: `injury_count`, `lineup_confirmed`, `expected_minutes`
@@ -87,7 +87,7 @@ candidate's decision view. Unknown feature names fail closed.
 ### Optional market benchmark
 
 `market_snapshot` may provide a complete `moneyline_2way` (home/away),
-`moneyline_3way` (home/draw/away), or `total_2way` (over/under) market.
+`moneyline_3way` (home/draw/away), `total_2way` (over/under) or `spread_2way` (home/away) market. Totals require identical numeric lines. For spreads supply the home line at the row and snapshot level and opposing signed lines on the outcomes.
 The snapshot and every quote must agree on event, market, bookmaker, snapshot ID
 and availability timestamp. The timestamp must precede decision time by no more
 than five minutes. Decimal prices must be finite and greater than one.
@@ -169,6 +169,38 @@ python -m tools.run_offline_learning_validation verified-experiment.json \
 The command writes JSON to stdout only. Exit 0 means local `REVIEW_CANDIDATE`,
 not deployable or profitable; exit 2 means insufficient evidence or invalid CLI
 input. No existing data file or learned state is selected implicitly.
+
+## Shadow comparison and holdout control
+
+Add `--holdout-registry ~/aba-holdouts.sqlite` to reserve the admitted final
+events before printing results. Reuse the same private file for every attempt.
+The CLI atomically rejects overlap even after a label change. It stores hashes
+of event IDs and the holdout partition, evaluation time and protocol version.
+Deletion, rekeying, alternate registries and externally inspected results cannot
+be detected. Keep the independent pre-registration and checks.
+
+The `sport_challenger` section fits a separate regularized offset logistic
+model per sport and market. It uses training-only standardization, L2 strength
+one and a minimum of 50 events and 20 events per coefficient. The raw forecast
+sets the offset. Candidate terms include the de-vigged market log-odds difference
+and numeric context with complete training coverage. Constant and duplicate
+columns drop out. Missing required terms cause an explicit coverage shortfall.
+Monthly expanding development windows admit only results verified strictly
+before the first decision. The final fit uses the original training period.
+No comparison grants activation. Rollback consists of discarding the shadow
+report since the incumbent has remained in place.
+
+Straight economics use an explicit boolean `recommended` decision. Missing
+decisions leave coverage unknown. The row's numeric `decimal_odds` and
+`bookmaker` must match the selected snapshot quote. Returns assume one unit
+per priced binary recommendation. Drawdown follows verification time, with
+simultaneous results netted and a win ending a losing streak. Price CLV equals
+entry divided by close minus one. An optional `closing_quote` must match
+event, market, selection, bookmaker and line and have `is_close` true,
+numeric `decimal_odds` and `available_at` after the decision within five
+minutes before start. These values never enter prediction. The monitor breaks
+down the frozen incumbent by sport, league, market, month and probability
+decile. Shifts are descriptive and can reflect population changes.
 
 ## What to teach next, after verified evidence exists
 

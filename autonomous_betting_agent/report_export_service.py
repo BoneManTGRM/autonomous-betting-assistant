@@ -25,7 +25,7 @@ from autonomous_betting_agent.report_product_layer import (
 from autonomous_betting_agent.report_summary import build_report_summary_bundle
 from autonomous_betting_agent.two_page_decision_export import build_two_page_decision_export
 from autonomous_betting_agent.report_display_contract import tr as display_tr
-from autonomous_betting_agent.report_verification_gate import VERSION as VERIFICATION_GATE_VERSION, VERIFIED_BUYER_PICK, classify_report_row
+from autonomous_betting_agent.report_verification_gate import VERSION as VERIFICATION_GATE_VERSION, VERIFIED_BUYER_PICK, detect_duplicate_rows
 
 
 @dataclass(frozen=True)
@@ -87,8 +87,7 @@ def verified_report_cards(cards: pd.DataFrame, language: str = "en") -> pd.DataF
     if source.empty:
         return source
     records = []
-    for raw in source.to_dict("records"):
-        row = classify_report_row(raw)
+    for row in detect_duplicate_rows(source.to_dict("records")):
         verified = row["report_verification_class"] == VERIFIED_BUYER_PICK
         # Do not reuse a positive market note from before the final quote check.
         if "market_read" in row:
@@ -163,9 +162,9 @@ def build_report_export_bundle(cards: pd.DataFrame, brand: MagazineBrand | Mappi
     input_sha256 = _records_sha256(cards)
     cards = verified_report_cards(cards, _brand_from(brand).language)
     manifest = _verification_manifest(cards, input_sha256=input_sha256)
-    decision = build_two_page_decision_export(cards)
+    decision = build_two_page_decision_export(cards, _brand_from(brand).language)
     cards_with_decisions = decision.cards
-    summary = build_report_summary_bundle(cards_with_decisions)
+    summary = build_report_summary_bundle(cards_with_decisions, language=_brand_from(brand).language)
     cards_with_summary = summary.rows
     base_html = render_consumer_magazine_html(cards, brand, mode=mode)
     html = clean_legacy_report_labels(base_html + "\n" + _render_summary_html(summary.markdown) + "\n" + _render_summary_html(decision.markdown))

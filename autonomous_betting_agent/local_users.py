@@ -145,6 +145,11 @@ def install_streamlit_local_user_selector() -> None:
         import streamlit as st
     except Exception:
         return
+    # Import hooks also run in offline export workers and the test runner.
+    # There is no user workspace to recover outside an active script session.
+    from streamlit.runtime.scriptrunner import get_script_run_ctx
+    if get_script_run_ctx(suppress_warning=True) is None:
+        return
     _sync_held_picks(st)
     if st.session_state.get('_local_user_selector_rendered'):
         return

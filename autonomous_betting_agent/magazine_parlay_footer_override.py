@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from autonomous_betting_agent.multi_leg_report import format_items
+from .magazine_combo_section_patch import combo_section_items
 
 _FLAG = "_ABA_PARLAY_FOOTER_OVERRIDE_V3"
 _VERSION_SUFFIX = "_parlay_footer_v3"
@@ -17,17 +17,6 @@ def _row(value: Any) -> dict[str, Any]:
     return dict(getattr(value, "__dict__", {}) or {})
 
 
-def _bad(value: Any) -> bool:
-    return value is None or str(value).strip().lower() in {"", "nan", "none", "null", "n/a", "na", "--"}
-
-
-def _split(value: Any) -> list[str]:
-    if _bad(value):
-        return []
-    text = str(value).replace("•", "\n").replace(";", "\n").replace("|", "\n")
-    return [part.strip(" -•") for part in text.splitlines() if part.strip(" -•")]
-
-
 def _lang(row: dict[str, Any], explicit: str | None = None) -> str:
     text = str(explicit or row.get("report_language") or row.get("language") or row.get("lang") or "").lower()
     return "es" if text.startswith("es") or "español" in text or "espanol" in text else "en"
@@ -35,10 +24,7 @@ def _lang(row: dict[str, Any], explicit: str | None = None) -> str:
 
 def parlay_review_items(row_value: Any, language: str = "en") -> list[str]:
     row = _row(row_value)
-    explicit: list[str] = []
-    for key in ("combo_magazine_items", "parlay_magazine_items", "combo_recommendation", "parlay_recommendation", "combo_note", "parlay_note"):
-        explicit.extend(_split(row.get(key)))
-    return explicit[:3] if explicit else format_items([row], language, 3)
+    return combo_section_items(dict(row, report_language=language))
 
 
 def _repaint_footer(module: Any, image: Any, language: str) -> None:
@@ -53,7 +39,7 @@ def _repaint_footer(module: Any, image: Any, language: str) -> None:
 def _repaint_parlay_box(module: Any, image: Any, row: dict[str, Any], language: str) -> None:
     draw = module.ImageDraw.Draw(image, "RGBA")
     x, y, width, height = 712, 1178, 348, 175
-    module._section(draw, x, y, width, height, "CHAIN BETTING NOTES", module.BLUE, language)
+    module._section(draw, x, y, width, height, "ANÁLISIS DE PARLAY" if language == "es" else "PARLAY REVIEW", module.BLUE, language)
     draw.rectangle((x + 10, y + 56, x + width - 10, y + height - 8), fill=module.CREAM)
     module._bullets_auto(draw, x + 24, y + 70, parlay_review_items(row, language), width - 48, height - 88, module.BLUE, 14, 7, 3, language)
 
@@ -103,7 +89,7 @@ def install(module: Any) -> Any:
         def wrapped_page(pick: Any, *args: Any, _original=original, **kwargs: Any):
             row = _row(pick)
             image = _original(row, *args, **kwargs)
-            explicit = kwargs.get("language") if "language" in kwargs else (args[9] if len(args) > 9 else None)
+            explicit = kwargs.get("language") if "language" in kwargs else (args[10] if len(args) > 10 else None)
             language = _lang(row, explicit)
             try:
                 _repaint_parlay_box(module, image, row, language)

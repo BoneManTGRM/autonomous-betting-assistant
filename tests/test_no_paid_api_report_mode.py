@@ -92,7 +92,8 @@ def test_page_two_builds_real_two_leg_chain_from_attested_manual_prices() -> Non
     assert "min " in rendered and "stake " in rendered and "profit " in rendered
 
 
-def test_exact_leg_matched_manual_parlay_quote_is_playable() -> None:
+def test_manual_parlay_requires_exact_selection_receipt_and_joint_evidence() -> None:
+    from autonomous_betting_agent.parlay_engine import ticket_key
     anchor = _manual_leg("Alpha vs Beta", "manual-alpha", "Alpha", 2.0, 0.60)
     anchor["advanced_market_rows"] = [
         _manual_leg("Gamma vs Delta", "manual-gamma", "Gamma", 1.9, 0.58)
@@ -108,6 +109,22 @@ def test_exact_leg_matched_manual_parlay_quote_is_playable() -> None:
     }]
 
     parlays, diagnostics = page2.generate_parlay_candidates(anchor)
+    # Knowing only event IDs cannot identify selections or exact lines.
+    # "now" cannot establish an observation time or an expiry.
+    assert diagnostics["playable_parlays"] == 0
+    assert parlays[0].pricing_source == page2.SYNTHETIC_PRODUCT_PRICE
+    for row in [anchor, *anchor["advanced_market_rows"]]:
+        row.update(model_probability_source="test model", sports_analysis_supported=True)
+    key = ticket_key([anchor, *anchor["advanced_market_rows"]])
+    joint = dict(ticket_id=key, method="independent", model_version="fixture",
+                 validation_id="fixture-only", validated=True, probability=.348,
+                 probability_lower=.33, modeled_at_utc=CAPTURED)
+    quote = anchor["parlay_price_quotes"][0]
+    quote["ticket_id"] = key
+    assert not page2.generate_parlay_candidates(anchor, validated_joints=[joint])[1]["playable_parlays"]
+    quote["captured_at_utc"] = CAPTURED
+    assert not page2.generate_parlay_candidates(anchor)[1]["playable_parlays"]
+    parlays, diagnostics = page2.generate_parlay_candidates(anchor, validated_joints=[joint])
     playable = [candidate for candidate in parlays if candidate.status == page2.PARLAY_PLAYABLE and candidate.parlay_type == "2-leg"]
 
     assert diagnostics["playable_parlays"] == 1
@@ -116,7 +133,11 @@ def test_exact_leg_matched_manual_parlay_quote_is_playable() -> None:
     assert candidate.combined_decimal_odds == 3.72
     assert candidate.pricing_source == page2.SPORTSBOOK_RETURNED_PARLAY_PRICE
     assert candidate.quoted_book == "Bet365"
-    assert candidate.quoted_timestamp == "now"
+    assert datetime.fromisoformat(candidate.quoted_timestamp) == datetime.fromisoformat(CAPTURED)
+    assert candidate.expires_at_utc
+    assert candidate.uncertainty_adjusted_ev == pytest.approx(.33 * 3.72 - 1)
+    anchor["advanced_market_rows"][0]["selection"] = "Delta"
+    assert not page2.generate_parlay_candidates(anchor, validated_joints=[joint])[1]["playable_parlays"]
 
 
 def test_same_game_price_without_joint_model_remains_blocked() -> None:

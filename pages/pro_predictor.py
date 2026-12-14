@@ -219,6 +219,7 @@ def build_rows(events: list[Any], sport: Any, *, context_builder: LiveAPIContext
             model_probability = round(float(fused.final_probability), 6)
             implied = round(1 / float(best_price), 6)
             edge = round(model_probability - implied, 6)
+            price_time = getattr(outcome, 'price_timestamp', '')
             rows.append({
                 'event': event_name, 'event_id': getattr(event, 'event_id', ''), 'sport': sport_title, 'sport_key': sport_key,
                 'event_start_utc': getattr(event, 'commence_time', ''), 'event_date': str(event_day), 'home_team': getattr(event, 'home_team', ''), 'away_team': getattr(event, 'away_team', ''),
@@ -227,12 +228,15 @@ def build_rows(events: list[Any], sport: Any, *, context_builder: LiveAPIContext
                 'market_implied_probability': implied, 'model_market_edge': edge, 'decimal_price': best_price, 'odds_at_pick': best_price, 'best_price': best_price, 'average_price': getattr(outcome, 'average_price', None), 'worst_price': getattr(outcome, 'worst_price', None),
                 'bookmaker': getattr(outcome, 'best_bookmaker', '') or '', 'bookmaker_count': books, 'books': books, 'market_overround': outcome_overround(event, outcome), 'odds_source': 'The Odds API',
                 'final_probability': pct(model_probability), 'reliability_score': fused.reliability_score, 'confidence': fused.confidence, 'fusion_reason': fused.fusion_reason, 'fusion_warning': fused.fusion_warning,
-                'match_score': f'{match:.0%}', 'prediction_timestamp': '', 'result_status': '', **api_context,
+                'match_score': f'{match:.0%}', 'result_status': '', **api_context,
+                'prediction_timestamp': datetime.now(timezone.utc).isoformat(),
+                'price_timestamp': price_time, 'baseline_probability': market_probability,
+                'baseline_timestamp': getattr(outcome, 'baseline_timestamp', ''),
                 # The fusion input above is derived from market prices. Context
                 # and saved pattern adjustments are not independent predictions.
                 'model_probability_source': 'market_baseline_only',
                 'sports_analysis_supported': False, 'odds_verified': False,
-                'market_freshness_status': 'observation_time_unavailable',
+                'market_freshness_status': 'provider_time_only' if price_time else 'observation_time_unavailable',
             })
     return rows
 
@@ -278,9 +282,9 @@ st.title(t('title'))
 st.caption(t('caption'))
 st.info(t('workflow'))
 st.warning(
-    'Research only. Rankings start from market prices. These scans lack an independent sports forecast and a verified quote time. They cannot recommend a stake or create an official lock.'
+    'Research only. Rankings start from market prices. Provider update times, when available, describe market observations. An independent sports forecast is still required. These scans cannot recommend a stake or create an official lock.'
     if LANG == 'en' else
-    'Solo investigación. El ranking parte de precios de mercado. Faltan un pronóstico deportivo independiente y la hora verificada de las cuotas. No se recomienda ningún monto ni se crea un bloqueo oficial.'
+    'Solo investigación. El ranking parte de precios de mercado. Las horas de actualización disponibles corresponden al mercado. Falta un pronóstico deportivo independiente. No se recomienda ningún monto ni se crea un bloqueo oficial.'
 )
 st.caption(f"App version: {APP_VERSION}")
 
@@ -399,12 +403,35 @@ if st.button(t('run'), type='primary', use_container_width=True):
             st.warning(f"{t('api_error')} {' · '.join(skipped[:10])}")
         st.info(t('no_rows'))
         st.stop()
-    scored = score_scanner_frame(raw)
+    # Ranking may reorder or reindex rows. Keep a detached link until the final filter.
+    scored = score_scanner_frame(raw.assign(_capture_index=range(len(raw))))
     decisions = add_large_list_scores(scored, strong_edge=float(strong_edge))
+    ranked = decisions
     decisions = decisions[pd.to_numeric(decisions['model_probability_clean'], errors='coerce').fillna(0) >= float(min_prob)]
     decisions = decisions[pd.to_numeric(decisions.get('model_market_edge'), errors='coerce').fillna(-999) >= float(min_edge)]
     decisions = decisions[pd.to_numeric(decisions.get('scanner_strength_score'), errors='coerce').fillna(0) >= float(min_signal)]
     decisions = decisions[pd.to_numeric(decisions.get('agent_score'), errors='coerce').fillna(0) >= float(min_agent)]
+    # Record the complete built population even if the last selection was excluded.
+    import json
+    import sqlite3
+    from autonomous_betting_agent.forward_ledger import capture_scan
+    try:
+        journal = capture_scan(
+            rows, ranked.to_dict('records'), set(decisions['_capture_index']), route=Path(__file__).stem,
+            limits=dict(model_probability_clean=float(min_prob), model_market_edge=float(min_edge),
+                        scanner_strength_score=float(min_signal), agent_score=float(min_agent)),
+        )
+    except (ValueError, TypeError, OverflowError, KeyError, OSError, sqlite3.Error):
+        st.warning('No se guardó el registro local de decisiones.' if LANG == 'es'
+                   else 'The local decision journal could not be saved.')
+    else:
+        st.caption('Se guardaron localmente todas las filas generadas y sus exclusiones. El servidor puede borrar estos archivos. Conserva una copia privada. Solo investigación.'
+                   if LANG == 'es' else 'All built rows and filter exclusions were saved locally. The server may discard these files. Keep a private copy. Research only.')
+        st.download_button('Descargar decisiones y exclusiones' if LANG == 'es' else 'Download decisions and exclusions',
+                           json.dumps(journal, ensure_ascii=False, allow_nan=False),
+                           file_name=f"aba_private_{journal[0]['batch']}.json",
+                           mime='application/json', key='aba_scan_journal', on_click='ignore')
+    decisions = decisions.drop(columns=['_capture_index'])
     if decisions.empty:
         st.info(t('no_rows'))
         render_stage_evidence(st.session_state.get(SESSION_KEY), LANG,

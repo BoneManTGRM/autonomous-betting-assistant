@@ -243,6 +243,8 @@ def reason_label(value):
              "subscriber bankroll exhausted": "Capital disponible insuficiente",
              "stake limit reached": "Límite de monto alcanzado",
              "eligible": "Cumple los criterios",
+             "unverified combination": "Solo análisis. Falta una cuota exacta o un modelo conjunto validado.",
+             "parlay only; single excluded": "Solo parlays. Se excluyen apuestas individuales.",
              "subscriber avoid-list match": "Término excluido por el suscriptor",
              "risk level not allowed": "Nivel de riesgo no permitido",
              "sport not preferred": "Deporte fuera de las preferencias",
@@ -265,6 +267,8 @@ def display_table(data, fields):
     }
     table = pd.DataFrame(data).filter(items=fields)
     if LANG == "es":
+        if "selection" in table:
+            table["selection"] = [r.get("selection_es") or r["selection"] for r in data]
         if "filter_reason" in table:
             table["filter_reason"] = table["filter_reason"].map(reason_label)
         if "personal_action" in table:

@@ -20,9 +20,13 @@ def row(event: str, pick: str = "Over 2.5 Goals", price: float = 1.6, prob: floa
 def test_builds_valid_two_leg_review_and_calculates_numbers():
     built = build([row("A vs B", price=1.6, prob=0.66), row("C vs D", price=1.7, prob=0.64)])
     assert built is not None
-    assert built["lane"] == "safe_two"
+    assert built["lane"] == "2_leg"
     assert round(built["price"], 2) == 2.72
-    assert round(built["confidence"], 4) == round(0.66 * 0.64 * 0.92, 4)
+    # Independent events multiply directly. The old .92 had no statistical basis.
+    assert built["confidence"] == 0.66 * 0.64
+    assert built["estimated_ev"] == built["price"] * 0.66 * 0.64 - 1
+    assert built["status"] == "RESEARCH"
+    assert built["estimated_price"] is True
 
 
 def test_rejects_negative_ev_and_negative_edge():
@@ -30,9 +34,10 @@ def test_rejects_negative_ev_and_negative_edge():
     assert build([row("A vs B", edge=-0.01), row("C vs D")]) is None
 
 
-def test_rejects_duplicate_events_unless_same_game_allowed():
+def test_rejects_duplicate_events_without_joint_evidence():
     assert build([row("A vs B", pick="Over 2.5"), row("A vs B", pick="Home")]) is None
-    assert build([row("A vs B", pick="Over 2.5"), row("A vs B", pick="Home", same_game_parlay_compatible=True)]) is not None
+    # Compatibility is a sportsbook rule, not evidence of independence.
+    assert build([row("A vs B", pick="Over 2.5"), row("A vs B", pick="Home", same_game_parlay_compatible=True)]) is None
 
 
 def test_rejects_blocked_stale_research_only_no_play_rows():
@@ -46,10 +51,11 @@ def test_english_and_spanish_items():
     rows = [row("A vs B", price=1.6, prob=0.66), row("C vs D", pick="Home", price=1.7, prob=0.64)]
     en = format_items(rows, "en", 4)
     es = format_items(rows, "es", 4)
-    assert en[0] == "Safer 2-leg parlay"
+    # A .62 threshold per leg does not establish safety for their intersection.
+    assert en[0] == "Research only · 2-leg parlay"
     assert any("Combined odds" in item for item in en)
     assert any("Estimated probability" in item for item in en)
-    assert es[0] == "Parlay más seguro de 2 selecciones"
+    assert es[0] == "Solo investigación · Parlay de 2 selecciones"
     assert any("Cuota combinada" in item for item in es)
     assert any("Probabilidad estimada" in item for item in es)
 

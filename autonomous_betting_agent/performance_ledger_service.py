@@ -1,6 +1,7 @@
 import json
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import wraps
 from typing import Any, Mapping, Sequence
 
 import pandas as pd
@@ -85,6 +86,17 @@ def dashboard_ledger_snapshot():
         yield
     finally:
         _dashboard_reads.reset(token)
+
+
+def with_ledger_snapshot(func):
+    """Share a consistent historical read across nested proof exports, never across requests."""
+    @wraps(func)
+    def wrapped(*args, **kwargs):
+        if _dashboard_reads.get() is not None:
+            return func(*args, **kwargs)
+        with dashboard_ledger_snapshot():
+            return func(*args, **kwargs)
+    return wrapped
 
 
 def _legacy_performance_frame(workspace_id: str | None = None) -> pd.DataFrame:

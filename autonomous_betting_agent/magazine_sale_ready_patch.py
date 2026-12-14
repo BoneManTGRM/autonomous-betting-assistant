@@ -428,7 +428,8 @@ def _overlay_metric_strip(patched: Any, draw: Any, row: dict[str, Any], lang: st
     if not callable(metric) or not callable(cells):
         return
     odds = patched._fmt(_first(row, "display_decimal_odds", "decimal_price", "decimal_odds", "odds", default=""), "odds")
-    probability = patched._num(row, "learned_model_probability", "model_probability_clean", "model_probability", "final_probability")
+    from .parlay_engine import model_probability
+    probability = model_probability(row)
     confidence = patched._pct(probability)
     edge = patched._edge(patched._num(row, "model_market_edge", "edge"))
     ev = patched._fmt(_first(row, "expected_value_per_unit", "profit_expected_value", "expected_value", "ev", default=""), "ev")
@@ -488,7 +489,8 @@ def _overlay_why_panel(patched: Any, draw: Any, row: dict[str, Any], lang: str) 
         return
     cream = getattr(patched, "CREAM", (255, 248, 230))
     red = getattr(patched, "RED", (190, 30, 28))
-    probability = patched._num(row, "learned_model_probability", "model_probability_clean", "model_probability", "final_probability")
+    from .parlay_engine import model_probability
+    probability = model_probability(row)
     implied = patched._num(row, "market_probability", "market_implied_probability")
     if implied is None:
         price = _decimal_text(_first(row, "display_decimal_odds", "decimal_price", "decimal_odds", "odds", default=""))
@@ -514,6 +516,7 @@ def _overlay_why_panel(patched: Any, draw: Any, row: dict[str, Any], lang: str) 
             "Not betting advice or live information.",
         ]
     draw.rectangle((23, 641, 337, 882), fill=cream)
+    patched._section(draw, 20, 585, 320, 300, "CÁLCULO DE EJEMPLO" if lang == "es" else "WORKED EXAMPLE", red, lang)
     _draw_readable_bullets(patched, draw, 44, 655, rows, 272, 210, red, lang)
 
 

@@ -73,6 +73,8 @@ class _Pick:
     events: frozenset[str]
     features: dict[str, Any]
     result: str
+    started: datetime | None
+    selection: tuple[str, str, str]
 
 
 def _text(value: Any) -> str:
@@ -139,7 +141,9 @@ def _prepare(rows: list[Mapping[str, Any]], now: datetime) -> list[_Pick]:
         keys.update(("selection", event, market, selection or locked, line) for event in events)
         # Quarantine conflicting copies before filtering by their outcome.
         repeats.update(keys)
-        if (has_lock_restriction(row) or is_research_or_learning(row) or not has_clean_audit(row)
+        if (_text(row.get("manual_grade")) or "manual" in _text(row.get("grade_source"))
+                or _text(row.get("grading_match_status")) not in {"", "matched", "verified"}
+                or has_lock_restriction(row) or is_research_or_learning(row) or not has_clean_audit(row)
                 or _text(row.get("local_duplicate_copy")) in {"1", "true", "yes"}):
             continue
         result = result_from_row(row)
@@ -154,9 +158,19 @@ def _prepare(rows: list[Mapping[str, Any]], now: datetime) -> list[_Pick]:
             if key in features:
                 features[key] = number(features[key])
         features.update(model_probability=probability, decimal_price=price)
-        candidates.append((keys, _Pick(locked, graded, events, features, result)))
+        candidates.append((keys, _Pick(locked, graded, events, features, result, start, (market, selection, line))))
     return sorted((pick for keys, pick in candidates if all(repeats[k] == 1 for k in keys)),
-                  key=lambda pick: pick.locked)
+                  key=lambda pick: (pick.locked, sorted(pick.events), pick.selection))
+
+
+def _unique_events(picks: list[_Pick], seen: set[str]) -> list[_Pick]:
+    """Keep the first decision per event, using every supplied event alias."""
+    unique = []
+    for pick in picks:
+        if pick.events.isdisjoint(seen):
+            unique.append(pick)
+        seen.update(pick.events)
+    return unique
 
 
 def _metrics(rows: list[Mapping[str, Any]]) -> tuple[int, int, int, float | None, float | None, float | None, float]:
@@ -206,23 +220,24 @@ def run_walk_forward_backtest_rows(
     ordered = _prepare(rows, datetime.now(timezone.utc))
     folds: list[WalkForwardFold] = []
     selected_all: list[Mapping[str, Any]] = []
+    seen_test_events: set[str] = set()
     covered_until = train_size
     for start in range(train_size, len(ordered), step):
         # The earliest scheduled window owns each test pick, even if rejected.
         end = min(start + test_size, len(ordered))
-        test = ordered[max(start, covered_until):end]
-        if not test:
-            break
+        test = _unique_events(ordered[max(start, covered_until):end], seen_test_events)
         covered_until = end
+        if not test:
+            continue
         cutoff = ordered[start].locked
         held_out = set().union(*(pick.events for pick in test))
         train = []
         if all(pick.events for pick in test):
-            train = [
+            train = _unique_events([
                 pick for pick in ordered[start - train_size:start]
                 if pick.result in {"win", "loss"} and pick.graded is not None and pick.graded < cutoff
-                and pick.events and pick.events.isdisjoint(held_out)
-            ]
+                and pick.started is not None and pick.events and pick.events.isdisjoint(held_out)
+            ], set())
         selected = _select(test, train)
         wins, losses, pushes, win_rate, avg_odds, roi, profit = _metrics(selected)
         folds.append(WalkForwardFold(
@@ -252,7 +267,7 @@ def run_walk_forward_backtest_rows(
         actions.append("Collect at least 25 selected win or loss decisions.")
     if any(fold.selected_rows < min_selected_per_fold for fold in folds):
         actions.append("One or more folds fell short of the requested ACCEPT count.")
-    if any(pick.graded is None or not pick.events for pick in ordered):
+    if any(pick.graded is None or pick.started is None or not pick.events for pick in ordered):
         actions.append("Descriptive only. Supply verifiable event identities and settlement times for every pick.")
     if len(ordered) < len(rows):
         actions.append("Review excluded chronology, duplicates, research-only rows, conflicting grades, forecasts or prices.")
@@ -284,7 +299,8 @@ def run_walk_forward_backtest_rows(
         notes=[
             f"Excluded {len(rows) - len(ordered)} of {len(rows)} input rows before constructing windows.",
             "Training uses only earlier settled decisions from other events. Missing settlement times cannot train.",
-            "Only ACCEPT selections count. The earliest window owns each test pick. Closing prices are unavailable to scoring.",
+            "One test decision per identified event, including abstentions. Only ACCEPT selections count toward ROI.",
+            "PASS is a diagnostic, never promotion evidence. Use strict offline validation for the 50/100/20 gates.",
             "ROI uses one unit per win or loss and excludes refunded pushes. This is historical analysis only.",
         ],
     )

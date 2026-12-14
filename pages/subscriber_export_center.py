@@ -9,6 +9,7 @@ from autonomous_betting_agent.security import sanitize_filename
 from autonomous_betting_agent.sidebar_nav import render_app_sidebar
 from autonomous_betting_agent.local_access import require_streamlit_access
 from autonomous_betting_agent.subscriber_exposure import LEDGERS, active_ledger
+from autonomous_betting_agent.subscriber_report import recipient_csv
 from autonomous_betting_agent.subscriber_export_center import (
     BLOCKED, READY,
     build_subscriber_export_center_from_text,
@@ -221,7 +222,7 @@ with st.container(border=True):
     _download("report", lambda: export_subscriber_text(build(), recipient, LANG),
               f"aba_{suffix}_{LANG}.txt", "text/plain")
     if package["client_safe_rows"]:
-        _download("rows", lambda: csv_from_rows(subscriber_package(build(), recipient)["client_safe_rows"]),
+        _download("rows", lambda: recipient_csv(subscriber_package(build(), recipient)["client_safe_rows"], LANG == "es"),
                   f"aba_selections_{suffix}.csv", "text/csv")
     if package["has_ledger"]:
         _download("history", lambda: csv_from_rows(subscriber_package(build(), recipient)["ledger_rows"]),

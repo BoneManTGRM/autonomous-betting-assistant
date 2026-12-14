@@ -3,19 +3,18 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
-import itertools
 import json
 import math
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from decimal import Decimal
-from fractions import Fraction
 from typing import Any, Mapping, Sequence
 
 from autonomous_betting_agent.row_normalizer import safe_text
 from .market_quote import (
     SUPPORTED_MARKETS, TRUE, decimal_odds, market_name, number, numeric_input_present,
-    probability, review_quote, selection_key, utc_time,
+    MIN_EDGE, MIN_EV, MIN_PROBABILITY, QUOTE_POLICY_VERSION,
+    _price_target, calibrated_probability, minimum_price, raw_model_probability, review_quote, selection_key, utc_time,
 )
 from .report_accounting import GRADE_FIELDS, INPUT_FIELD, NET_FIELDS, SETTLED, _amount, accounting_result
 from .report_public_quality import first_value
@@ -34,8 +33,6 @@ DO_NOT_USE = "DO NOT USE"
 FORBIDDEN = "FORBIDDEN"
 
 CHAIN_EVENT_LIMIT = 24
-MIN_EDGE = 0.02
-MIN_EV = 0.05
 SEGMENT_REASONS = ("low historical win rate", "negative CLV segment", "negative historical return")
 
 
@@ -137,23 +134,6 @@ def sportsbook(row: Mapping[str, Any]) -> str:
     return first_value(row, "sportsbook", "book", "bookmaker", "site") or "unknown"
 
 
-def calibrated_probability(row: Mapping[str, Any]) -> float | None:
-    if numeric_input_present(row.get("calibrated_probability")) or numeric_input_present(row.get("calibrated_prob")):
-        return _probability_aliases(row, "calibrated_probability", "calibrated_prob")
-    return raw_model_probability(row)
-
-
-def raw_model_probability(row: Mapping[str, Any]) -> float | None:
-    return _probability_aliases(row, "model_probability", "model_prob")
-
-
-def _probability_aliases(row: Mapping[str, Any], *keys: str) -> float | None:
-    values = [probability(row[k]) for k in keys if numeric_input_present(row.get(k))]
-    if not values or any(v is None or not math.isclose(v, values[0], rel_tol=1e-12) for v in values):
-        return None
-    return values[0]
-
-
 def fair_odds(prob: float | None) -> float | None:
     if prob is None or prob <= 0:
         return None
@@ -162,28 +142,6 @@ def fair_odds(prob: float | None) -> float | None:
 
 def min_playable_odds(prob: float | None, margin: float = MIN_EDGE) -> float | None:
     return _price_target(prob, margin, None, None)
-
-
-def _price_target(prob: float | None, margin: float, raw: float | None, quote: float | None) -> float | None:
-    if prob is None or not math.isfinite(prob) or not math.isfinite(margin) or prob <= max(margin, 0):
-        return None
-    # Work from decimal fractions. Binary division can otherwise turn a
-    # qualifying 1.75 at 60% into a requirement of 1.750001.
-    estimate = Fraction(str(prob))
-    inclusive = max(1 / (estimate - Fraction(str(margin))), (1 + Fraction(str(MIN_EV))) / estimate)
-    # A raw model that differs from the calibrated one also needs positive edge.
-    strict = 1 / Fraction(str(raw)) if raw and raw < prob else 0
-    increments = max(math.ceil(inclusive * 1_000_000), math.floor(strict * 1_000_000) + 1)
-    try:
-        target = increments / 1_000_000
-    except OverflowError:
-        return None
-    # Finer prices such as American -150 can meet both gates before rounding up.
-    if quote is not None and quote < target:
-        price = Fraction(str(quote))
-        if price >= inclusive and price > strict:
-            return quote
-    return target
 
 
 def ev(prob: float | None, dec_odds: float | None) -> float | None:
@@ -340,7 +298,6 @@ def _score_market_row(row: Mapping[str, Any], segment: Mapping[str, Any], now: d
     cal_edge = round(selected_prob - implied, 6) if selected_prob is not None and implied is not None else None
     row_ev = ev(selected_prob, dec)
     fair = fair_odds(selected_prob)
-    target = _price_target(selected_prob, MIN_EDGE, model_prob, dec)
     mtype = market_type(row)
     stale = is_stale(row)
     unsupported = mtype not in SUPPORTED_MARKETS
@@ -355,13 +312,7 @@ def _score_market_row(row: Mapping[str, Any], segment: Mapping[str, Any], now: d
     evidence, blockers = review_quote(row, scored, now)
     segment = _retain_segment_risk(row, segment, blockers)
     stale |= any("fresh price" in reason for reason in blockers)
-    supplied_minimum = row.get("minimum_playable_odds")
-    if numeric_input_present(supplied_minimum):
-        minimum = number(supplied_minimum)
-        if minimum is None or minimum <= 1:
-            blockers.append("invalid minimum price")
-        elif target is not None:
-            target = max(target, minimum)
+    target = minimum_price(row, selected_prob, model_prob, dec, blockers)
     # Never upgrade a declined or watch-only source when rescoring an import.
     source_action = ""
     for key in ("final_action", "source_action", "final_recommendation", "personal_action", "agent_decision", "final_decision"):
@@ -425,7 +376,7 @@ def _score_market_row(row: Mapping[str, Any], segment: Mapping[str, Any], now: d
         action = WAIT_FOR_BETTER_ODDS
     elif source_action in {WATCH_ONLY, "WATCH"}:
         action = WATCH_ONLY
-    elif row_ev is not None and row_ev >= MIN_EV and selected_prob is not None and selected_prob >= 0.52:
+    elif row_ev is not None and row_ev >= MIN_EV and selected_prob is not None and selected_prob >= MIN_PROBABILITY:
         action = PLAYABLE_VALUE
     elif row_ev is not None and row_ev > 0:
         action = WATCH_ONLY
@@ -451,6 +402,7 @@ def _score_market_row(row: Mapping[str, Any], segment: Mapping[str, Any], now: d
 
     return {
         "market_id": stable_hash("market", row, 16),
+        "verification_gate_version": QUOTE_POLICY_VERSION,
         "duplicate_quote": duplicate,
         **scored,
         **evidence,
@@ -556,6 +508,37 @@ def reconcile_quotes(rows: Sequence[dict[str, Any]]) -> None:
                 _exclude(offer, "inconsistent event start or model across books")
 
 
+def recheck_preview(markets: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Revalidate structured optimizer receipts before rendering a saved preview.
+
+    Older aggregate previews contain neither a quote nor a model provenance.
+    Their historical labels are retained solely for preview accounting, with
+    no actionable stake or eligibility.
+    """
+    now = datetime.now(timezone.utc)
+    result = []
+    checked = []
+    for original in markets:
+        row = dict(original)
+        if any(key in row for key in ("verification_gate_version", "price_timestamp", "provider_verified",
+                                     "manual_attestation", "source_mode", "expires_at_utc", "model_probability")):
+            scored = score_market_row(row, now=now)
+            checked.append(scored)
+            result.append((row, scored))
+        else:
+            row.update(actionable=False, suggested_stake_fraction=0, suggested_stake_units=0, chain_eligible=False)
+            result.append((row, {}))
+    reconcile_quotes(checked)
+    refreshed = []
+    for row, scored in result:
+        if scored:
+            row.update(scored)
+            if scored["final_action"] != PLAYABLE_VALUE:
+                row.update(actionable=False, suggested_stake_fraction=0, suggested_stake_units=0)
+        refreshed.append(row)
+    return refreshed
+
+
 def _offer_rank(row: Mapping[str, Any]) -> tuple:
     # Reported EV is rounded for display. Keep close quotes in the same
     # order across the single, sportsbook and synthetic chain previews.
@@ -612,67 +595,58 @@ def build_avoid_list(scored_rows: Sequence[Mapping[str, Any]]) -> list[dict[str,
     return sorted(output, key=lambda row: (row["blocked_ratio"], row["negative_ev_count"], row["stale_count"]), reverse=True)
 
 
-def chain_preview(scored_rows: Sequence[Mapping[str, Any]], max_legs: int = 3) -> list[dict[str, Any]]:
-    # O(n³) on an unbounded scan is prohibitive. Keep the highest-EV option
-    # per event and explicitly limit this non-actionable illustration.
-    best_by_event = {}
-    for row in scored_rows:
-        if row.get("chain_eligible") and row.get("final_action") == PLAYABLE_VALUE:
-            key = _text(row.get("event_id")).casefold()
-            if key and (key not in best_by_event or _offer_rank(row) > _offer_rank(best_by_event[key])):
-                best_by_event[key] = row
-    eligible = sorted(best_by_event.values(), key=_offer_rank, reverse=True)[:CHAIN_EVENT_LIMIT]
-    chains: list[dict[str, Any]] = []
-    for leg_count in (2, 3):
-        if leg_count > max_legs:
+def chain_preview(scored_rows: Sequence[Mapping[str, Any]], max_legs: int = 5, *,
+                  now: datetime | None = None) -> list[dict[str, Any]]:
+    """Adapt simultaneous parlay research to the v1 export schema.
+
+    The historical chain_builder_rows key is retained for dashboards. No
+    settlement sequence, quoted ticket, joint model or stake is implied.
+    """
+    from .parlay_engine import NO_BET, search_parlays
+
+    by_event = defaultdict(dict)
+    candidates = [r for r in scored_rows if r.get("chain_eligible") and r.get("final_action") == PLAYABLE_VALUE]
+    candidates.sort(key=lambda r: (len(_text(r.get("event_id"))), _text(r.get("event_id")).casefold(),
+                                   _text(r.get("market_id"))))
+    for row in sorted(candidates, key=_offer_rank, reverse=True):
+        event = _text(row.get("event_id")).casefold()
+        if not event or (event not in by_event and len(by_event) == CHAIN_EVENT_LIMIT):
             continue
-        for combo in itertools.combinations(eligible, leg_count):
-            event_ids = [str(row.get("event_id")) for row in combo]
-            correlated = len(set(event_ids)) != len(event_ids)
-            combined_odds = 1.0
-            combined_prob = 1.0
-            combined_ev: float | None = None
-            for row in combo:
-                combined_odds *= float(row.get("decimal_odds") or 1.0)
-                combined_prob *= float(row.get("calibrated_probability") or 0.0)
-            if combined_prob and combined_odds:
-                combined_ev = round(combined_prob * combined_odds - 1.0, 6)
-            blockers = []
-            if correlated:
-                blockers.append("correlated event legs")
-            if combined_ev is None or combined_ev <= 0:
-                blockers.append("non-positive combined EV")
-            if any(row.get("risk_level") == HIGH for row in combo):
-                blockers.append("high-risk leg")
-            if leg_count == 3 and combined_prob < 0.18:
-                blockers.append("combined probability too low")
-            if blockers:
-                risk_class = DO_NOT_USE
-            elif leg_count == 2 and combined_prob >= 0.32:
-                risk_class = MEDIUM
-            elif leg_count == 2:
-                risk_class = HIGH
-            else:
-                risk_class = HIGH
-            chains.append({
-                "chain_id": stable_hash("chain", [leg.get("market_id") for leg in combo], 16),
-                "pricing_source": "synthetic product, independent legs assumed",
-                "actionable": False,
-                "quote_status": "watch only; exact combined quote and joint model required",
-                "leg_count": leg_count,
-                "events": event_ids,
-                "markets": [row.get("market_type") for row in combo],
-                "selections": [row.get("selection") for row in combo],
-                "sportsbooks": [row.get("sportsbook") for row in combo],
-                "combined_decimal_odds": round(combined_odds, 6),
-                "combined_probability": round(combined_prob, 6),
-                "combined_ev": combined_ev,
-                "risk_class": risk_class,
-                "blockers": blockers,
-                "final_action": "CHAIN PREVIEW" if not blockers else DO_NOT_USE,
-                "mode": PREVIEW_ONLY,
-            })
-    return sorted(chains, key=lambda row: (row.get("final_action") == "CHAIN PREVIEW", float(row.get("combined_ev") or -999)), reverse=True)[:50]
+        # Keep alternatives for the same event, but only its best available
+        # book per exact contract. Prevent a large slate from dominating search.
+        if len(by_event[event]) < 3:
+            by_event[event].setdefault(contract_key(row), row)
+    pool = [offer for group in by_event.values() for offer in group.values()]
+    results = search_parlays(pool, sizes=range(2, min(5, max_legs) + 1), now=now,
+                             budget=5000, limit=100, include_rejected=True)
+    comparisons = []
+    for result in results:
+        items = sorted(result["items"], key=_offer_rank, reverse=True)
+        event_ids = [item["event_id"] for item in items]
+        if len(set(event_ids)) != len(items):
+            continue
+        blocked = result["status"] == NO_BET
+        weak = result.get("weakest_leg")
+        comparisons.append({
+            "chain_id": result["ticket_id"], "analysis_type": "parlay",
+            "decision_version": result["version"], "status": result["status"],
+            "pricing_source": "synthetic product" if result["price"] else "no synthetic price available",
+            "actionable": False, "quote_status": " / ".join(result["reasons"]),
+            "correlation_rating": result["correlation_rating"],
+            "leg_count": len(items), "events": event_ids,
+            "markets": [item["market_type"] for item in items],
+            "selections": [item["selection"] for item in items],
+            "sportsbooks": [item["sportsbook"] for item in items],
+            "combined_decimal_odds": result["price"], "combined_probability": result["confidence"],
+            "combined_ev": result["estimated_ev"], "fair_odds": result["fair_odds"],
+            "weakest_selection": result["items"][weak]["selection"] if weak is not None else "",
+            "without_weakest_ev": result["contributions"][weak]["without_ev"] if weak is not None else None,
+            "risk_class": DO_NOT_USE if blocked else HIGH, "blockers": result["reasons"],
+            "final_action": DO_NOT_USE if blocked else "CHAIN PREVIEW", "mode": PREVIEW_ONLY,
+        })
+        if len(comparisons) == 50:
+            break
+    return comparisons
 
 
 def marco_mode(scored_rows: Sequence[Mapping[str, Any]], avoid_rows: Sequence[Mapping[str, Any]], chains: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -713,7 +687,8 @@ def sanitize_client_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, An
         "why_value",
         "why_fail",
         "avoid_reasons",
-        "pricing_source", "actionable", "quote_status",
+        "pricing_source", "actionable", "quote_status", "analysis_type", "decision_version",
+        "correlation_rating", "weakest_selection", "without_weakest_ev", "status",
         "combined_decimal_odds",
         "combined_probability",
         "combined_ev",
@@ -738,7 +713,7 @@ def build_market_optimizer_preview(
     scored.sort(key=_offer_rank, reverse=True)
     best_books = group_best_books(scored)
     avoid = build_avoid_list(scored)
-    chains = chain_preview(scored)
+    chains = chain_preview(scored, now=now)
     action_counts = Counter(row.get("final_action") for row in scored)
     risk_counts = Counter(row.get("risk_level") for row in scored)
     playable = [row for row in scored if row.get("final_action") == PLAYABLE_VALUE]

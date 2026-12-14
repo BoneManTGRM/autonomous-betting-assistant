@@ -6,7 +6,6 @@ from autonomous_betting_agent.two_page_decision_engine import (
     DATA_UNAVAILABLE,
     FLASH_UNAVAILABLE,
     NO_BET,
-    PLAYABLE,
     REJECTED,
     WATCHLIST,
     american_to_decimal,
@@ -135,7 +134,11 @@ def test_page2_independent_parlay_calculates_combined_odds_probability_and_ev():
     bundle = build_two_page_decision_engine(rows)
     parlay = bundle.page2["best_conservative_parlay"]
 
-    assert parlay["status"] == PLAYABLE
+    # 2.0 × 1.9 estimates a product across two different books. This is
+    # not an executable ticket price, even though its modeled EV is positive.
+    assert parlay["status"] == WATCHLIST
+    assert "fresh exact sportsbook ticket" in parlay["rejection_reason"]
+    assert "validated joint probability" in parlay["rejection_reason"]
     assert round(parlay["combined_parlay_odds"], 3) == 3.8
     assert round(parlay["combined_model_probability"], 3) == 0.348
     assert round(parlay["parlay_EV"], 3) == 0.322

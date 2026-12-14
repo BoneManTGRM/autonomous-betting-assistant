@@ -24,6 +24,8 @@ LEARNING_INACTIVE = "Dynamic learning inactive: insufficient completed graded hi
 SAFETY_LANGUAGE = "Betting involves risk. Parlays are higher variance than straight bets. No guarantees."
 
 EVENT_KEY_FIELDS = (
+    "provider_event_id",
+    "manual_event_id",
     "source_event_id",
     "sportsbook_event_id",
     "event_id",
@@ -47,13 +49,6 @@ ODDS_TIMESTAMP_FIELDS = ("odds_timestamp", "price_timestamp", "signal_timestamp"
 LIVE_CLOCK_FIELDS = ("live_clock", "game_clock", "minute", "event_minute", "match_minute")
 LIVE_SCORE_FIELDS = ("live_score", "score", "current_score")
 
-PROBABILITY_FIELDS = (
-    "model_probability",
-    "advisory_probability",
-    "probability",
-    "confidence_probability",
-    "confidence",
-)
 DYNAMIC_PROBABILITY_FIELDS = ("dynamic_probability", "lr_probability")
 DECIMAL_ODDS_FIELDS = (
     "best_available_odds",
@@ -65,8 +60,6 @@ DECIMAL_ODDS_FIELDS = (
     "price",
 )
 AMERICAN_ODDS_FIELDS = ("american_odds", "odds_american", "moneyline", "line_price")
-RAW_EV_FIELDS = ("advisory_EV", "advisory_ev", "raw_EV", "raw_ev", "expected_value", "expected_value_per_unit", "EV", "ev")
-EDGE_FIELDS = ("advisory_edge", "raw_edge", "edge", "model_market_edge", "no_vig_edge")
 MARKET_COMPLETE_FIELDS = ("market_completeness_status", "market_complete", "has_all_market_sides", "market_coverage_status")
 STARTED_FIELDS = ("event_started", "started", "is_live", "in_progress")
 STALE_FIELDS = ("odds_stale", "stale_odds", "is_stale", "price_stale")
@@ -119,7 +112,8 @@ def _to_float(value: Any) -> float | None:
         return None
     text = text.replace("%", "").replace(",", "")
     try:
-        return float(text)
+        result = float(text)
+        return result if math.isfinite(result) else None
     except (TypeError, ValueError):
         return None
 
@@ -136,7 +130,7 @@ def _probability(value: Any) -> float | None:
     num = _to_float(value)
     if num is None:
         return None
-    if num > 1.0 and num <= 100.0:
+    if _text(value).endswith("%") or 1.0 < num <= 100.0:
         num /= 100.0
     if num < 0 or num > 1:
         return None
@@ -193,11 +187,8 @@ def fair_odds(probability: float | None) -> float | None:
 
 
 def _model_probability(row: Mapping[str, Any]) -> float | None:
-    for field in PROBABILITY_FIELDS:
-        prob = _probability(row.get(field))
-        if prob is not None:
-            return prob
-    return None
+    from .parlay_engine import model_probability
+    return model_probability(row)
 
 
 def _dynamic_probability(row: Mapping[str, Any]) -> float | None:
@@ -334,28 +325,37 @@ def calculate_row(row: Mapping[str, Any]) -> dict[str, Any]:
     # A gated report already has a matched quote and recomputed value.
     # Older advisory columns may describe a different book or earlier price.
     gated = bool(_text(row.get("verification_gate_version")))
+    if gated:
+        # A cached stamp alone cannot keep an expired quote actionable.
+        from .report_verification_gate import classify_report_row
+        row = classify_report_row(row)
     decimal = _to_float(row.get("verified_price")) if gated else decimal_odds_from_row(row)
-    ev_fields = ("expected_value_per_unit",) if gated else RAW_EV_FIELDS
-    edge_fields = ("model_market_edge",) if gated else EDGE_FIELDS
     raw_implied = implied_probability(decimal)
     model_prob = _model_probability(row)
     dynamic_prob = _dynamic_probability(row)
-    row_ev = next((_to_float(row.get(field)) for field in ev_fields if _to_float(row.get(field)) is not None), None)
-    raw_ev = row_ev if row_ev is not None else expected_value(model_prob, decimal)
-    raw_edge = next((_to_float(row.get(field)) for field in edge_fields if _to_float(row.get(field)) is not None), None)
-    if raw_edge is not None and abs(raw_edge) > 1.0 and abs(raw_edge) <= 100.0:
-        raw_edge /= 100.0
-    if raw_edge is None and model_prob is not None and raw_implied is not None:
-        raw_edge = model_prob - raw_implied
+    # Recompute for this exact price. Stale advisory EV/edge may refer to
+    # another book, or even to a different selection on the same event.
+    raw_ev = expected_value(model_prob, decimal)
+    if raw_ev is not None:
+        raw_ev = round(raw_ev, 12)
+    raw_edge = round(model_prob - raw_implied, 12) if model_prob is not None and raw_implied is not None else None
     odds_book = _first(row, SPORTSBOOK_FIELDS, default="consensus_average")
     line_shopping = _line_shopping_available(row)
     status = PLAYABLE
     reasons = no_bet_reasons(row, ev=raw_ev, edge=raw_edge, implied=raw_implied)
     if reasons:
         status = NO_BET
-    elif not line_shopping and "consensus" in odds_book.lower():
+    elif not gated or (not line_shopping and "consensus" in odds_book.lower()):
         status = WATCHLIST
     return {
+        "event": _first(row, ("event", "public_event", "event_name", "matchup", "game")),
+        "league": _first(row, ("league", "competition", "sport")),
+        "event_start_utc": _first(row, ("event_start_utc", "start_time", "commence_time")),
+        "price_timestamp": _first(row, ("verified_timestamp", "price_timestamp", "odds_timestamp", "captured_at_utc")),
+        "expires_at_utc": _first(row, ("expires_at_utc",)),
+        "market_type": _first(row, MARKET_FIELDS),
+        "selection": _first(row, SELECTION_FIELDS),
+        "line": _first(row, LINE_FIELDS),
         "unique_event_key": unique_event_key(row),
         "unique_pick_key": unique_pick_key(row),
         "market_category": market_category(row),
@@ -395,7 +395,7 @@ def select_page1(rows: Sequence[Mapping[str, Any]], diagnostics: Sequence[Mappin
     best = sorted(pool, key=lambda d: (float(d.get("raw_EV") or -999), float(d.get("raw_edge") or -999)), reverse=True)[0]
     return {
         "page": 1,
-        "label": "Best straight bet",
+        "label": "Best straight bet" if playable else "Straight bet review",
         "bet_status": best["bet_status"],
         "unique_event_key": best["unique_event_key"],
         "unique_pick_key": best["unique_pick_key"],
@@ -415,67 +415,88 @@ def select_page1(rows: Sequence[Mapping[str, Any]], diagnostics: Sequence[Mappin
     }
 
 
-def _parlay_correlation(legs: Sequence[Mapping[str, Any]]) -> tuple[str, str]:
-    event_keys = [str(leg.get("unique_event_key") or "") for leg in legs]
-    pick_keys = [str(leg.get("unique_pick_key") or "") for leg in legs]
-    if len(set(pick_keys)) < len(pick_keys):
-        return "market-duplicate correlated", "Rejected: duplicate market leg."
-    if len(set(event_keys)) < len(event_keys):
-        return "same-game correlated", "Rejected: same-game joint probability unavailable."
-    return "independent", ""
-
-
-def build_parlay_candidate(legs: Sequence[Mapping[str, Any]], label: str) -> dict[str, Any]:
-    if len(legs) < 2:
-        return {"label": label, "status": DATA_UNAVAILABLE, "rejection_reason": "fewer than two eligible legs"}
-    corr, reason = _parlay_correlation(legs)
-    leg_odds = [float(leg["decimal_odds"]) for leg in legs if leg.get("decimal_odds")]
-    leg_probs = [float(leg["model_probability"]) for leg in legs if leg.get("model_probability") is not None]
-    if len(leg_odds) != len(legs) or len(leg_probs) != len(legs):
-        return {"label": label, "status": DATA_UNAVAILABLE, "correlation_rating": corr, "rejection_reason": "missing leg odds or probability"}
-    parlay_odds = math.prod(leg_odds)
-    implied = implied_probability(parlay_odds)
-    if corr != "independent":
-        return {
-            "label": label,
-            "status": REJECTED,
-            "correlation_rating": corr,
-            "combined_parlay_odds": parlay_odds,
-            "parlay_implied_probability": implied,
-            "rejection_reason": reason,
-        }
-    combined_prob = math.prod(leg_probs)
-    parlay_ev = expected_value(combined_prob, parlay_odds)
+def _leg_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Adapt legacy diagnostics, retaining canonical source fields when present."""
     return {
-        "label": label,
-        "status": PLAYABLE if parlay_ev is not None and parlay_ev > 0 else REJECTED,
-        "risk_tier": HIGH_RISK,
-        "legs": [leg.get("unique_pick_key") for leg in legs],
-        "leg_count": len(legs),
-        "leg_odds": leg_odds,
-        "leg_model_probabilities": leg_probs,
-        "combined_parlay_odds": parlay_odds,
-        "parlay_implied_probability": implied,
-        "combined_model_probability": combined_prob,
-        "parlay_EV": parlay_ev,
-        "fair_parlay_odds": fair_odds(combined_prob),
-        "target_parlay_odds": fair_odds(combined_prob),
-        "correlation_rating": corr,
-        "sportsbook_parlay_price_available": False,
-        "estimated_parlay_price": True,
-        "safety_language": SAFETY_LANGUAGE,
-        "rejection_reason": "" if parlay_ev is not None and parlay_ev > 0 else "combined EV is not positive",
+        **row,
+        "event": _first(row, ("event", "unique_event_key")),
+        "selection": _first(row, (*SELECTION_FIELDS, "unique_pick_key")),
+        "market_type": _first(row, (*MARKET_FIELDS, "market_category")),
     }
 
 
-def build_page2(diagnostics: Sequence[Mapping[str, Any]], capabilities: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    eligible = [dict(d) for d in diagnostics if d.get("bet_status") == PLAYABLE and d.get("decimal_odds") and d.get("model_probability") is not None]
-    eligible = sorted(eligible, key=lambda d: float(d.get("raw_EV") or -999), reverse=True)
-    conservative = build_parlay_candidate(eligible[:2], "best conservative parlay")
-    aggressive = build_parlay_candidate(eligible[:4], "best aggressive parlay")
+def _parlay_summary(result: Mapping[str, Any], label: str) -> dict[str, Any]:
+    legs = result["items"]
+    estimated = result["estimated_price"]
+    return {
+        "label": label,
+        "status": {"PLAYABLE": PLAYABLE, "RESEARCH": WATCHLIST, "NO BET": REJECTED}[result["status"]],
+        "risk_tier": HIGH_RISK,
+        "legs": [leg.get("unique_pick_key") or unique_pick_key(leg) for leg in legs],
+        "leg_labels": [
+            {"event": _first(leg, ("event", "event_name", "public_event", "unique_event_key")),
+             "market_type": _first(leg, MARKET_FIELDS), "selection": _first(leg, SELECTION_FIELDS),
+             "line": _first(leg, LINE_FIELDS), "sportsbook": _first(leg, SPORTSBOOK_FIELDS)}
+            for leg in legs
+        ],
+        "leg_count": len(legs),
+        "leg_odds": [leg.get("_ml_price") for leg in legs],
+        "leg_model_probabilities": [leg.get("_ml_conf") for leg in legs],
+        "combined_parlay_odds": result["price"],
+        "parlay_implied_probability": result["implied_probability"],
+        "combined_model_probability": result["confidence"],
+        "parlay_EV": result["estimated_ev"],
+        "fair_parlay_odds": result["fair_odds"],
+        "target_parlay_odds": result["fair_odds"],
+        "correlation_rating": result["correlation_rating"],
+        "sportsbook_parlay_price_available": bool(result["price"] and not estimated),
+        "estimated_parlay_price": estimated,
+        "safety_language": SAFETY_LANGUAGE,
+        "rejection_reason": " / ".join(result["reasons"]),
+        "weakest_leg": result["weakest_leg"],
+        "contributions": result["contributions"],
+        "ticket_id": result["ticket_id"],
+        **{key: result.get(key) for key in ("version", "sportsbook", "price_timestamp", "expires_at_utc",
+                                           "probability_lower", "uncertainty_adjusted_ev", "price_sensitivity")},
+    }
+
+
+def build_parlay_candidate(legs: Sequence[Mapping[str, Any]], label: str, *, ticket=None, joint=None, now=None) -> dict[str, Any]:
+    if len(legs) < 2:
+        return {"label": label, "status": DATA_UNAVAILABLE, "rejection_reason": "fewer than two eligible legs"}
+    from . import parlay_engine
+    result = parlay_engine.analyze_parlay([_leg_row(row) for row in legs], ticket=ticket, joint=joint, now=now)
+    return _parlay_summary(result, label)
+
+
+def build_page2(diagnostics: Sequence[Mapping[str, Any]], capabilities: Sequence[Mapping[str, Any]],
+                *, rows=None, tickets=(), joints=(), now=None) -> dict[str, Any]:
+    from . import parlay_engine
+    # Each size has its own budget. A crowded two-leg search must never
+    # prevent the three-leg comparison or silently drop the last selection.
+    eligible = [
+        # Keep source aliases intact. Rounded diagnostic American odds are
+        # derived display values and cannot serve as separate quote evidence.
+        _leg_row(dict(rows[i], unique_pick_key=diag["unique_pick_key"],
+                      unique_event_key=diag["unique_event_key"]) if rows is not None else diag)
+        for i, diag in enumerate(diagnostics) if diag.get("bet_status") in (PLAYABLE, WATCHLIST)
+    ]
+    comparisons = []
+    for size in range(2, min(5, len(eligible)) + 1):
+        results = parlay_engine.search_parlays(eligible, sizes=(size,), tickets=tickets, joints=joints,
+                                                now=now, budget=500, limit=1)
+        if results:
+            comparisons.append(_parlay_summary(results[0], f"{size}-leg comparison"))
+    unavailable = build_parlay_candidate([], DATA_UNAVAILABLE)
+    if len(eligible) >= 2:
+        unavailable["rejection_reason"] = "no compatible combination"
+    conservative = next((p for p in comparisons if p["leg_count"] == 2), unavailable)
+    aggressive = next((p for p in comparisons if p["leg_count"] >= 3), unavailable)
     has_live = any(cap.get("live_odds_available") for cap in capabilities)
     return {
         "page": 2,
+        "comparisons": comparisons,
+        "decision_version": parlay_engine.VERSION,
         "best_conservative_parlay": conservative,
         "best_aggressive_parlay": aggressive,
         "best_prop_opportunity": DATA_UNAVAILABLE if not any(cap.get("player_props_available") or cap.get("team_props_available") for cap in capabilities) else WATCHLIST,
@@ -541,12 +562,12 @@ class TwoPageDecisionBundle:
     provider_capabilities_frame: Any = None
 
 
-def build_two_page_decision_engine(frame: Any) -> TwoPageDecisionBundle:
+def build_two_page_decision_engine(frame: Any, *, tickets=(), joints=(), now=None) -> TwoPageDecisionBundle:
     rows = _as_rows(frame)
     diagnostics = [calculate_row(row) for row in rows]
     capabilities = provider_capability_audit(rows)
     page1 = select_page1(rows, diagnostics)
-    page2 = build_page2(diagnostics, capabilities)
+    page2 = build_page2(diagnostics, capabilities, rows=rows, tickets=tickets, joints=joints, now=now)
     diagnostics_frame = pd.DataFrame(diagnostics) if pd is not None else diagnostics
     capabilities_frame = pd.DataFrame(capabilities) if pd is not None else capabilities
     return TwoPageDecisionBundle(page1=page1, page2=page2, diagnostics=diagnostics, provider_capabilities=capabilities, diagnostics_frame=diagnostics_frame, provider_capabilities_frame=capabilities_frame)

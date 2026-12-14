@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
+from .accuracy_calibration import parse_probability
+
 GAME_ID_COLUMNS = ("sdio_game_id", "sportsdataio_game_id", "game_id", "event_id", "sdio_result_game_id")
 EVENT_COLUMNS = ("event", "event_name", "game", "match", "fixture")
 START_COLUMNS = ("start", "start_time", "event_start", "date", "commence_time")
@@ -84,17 +86,6 @@ def _float(value: Any) -> float | None:
         return float(text)
     except ValueError:
         return None
-
-
-def parse_probability(value: Any) -> float | None:
-    number = _float(value)
-    if number is None:
-        return None
-    if number > 1.0:
-        number = number / 100.0
-    if number < 0 or number > 1:
-        return None
-    return number
 
 
 def parse_price(value: Any) -> float | None:

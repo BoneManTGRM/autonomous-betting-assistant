@@ -2,15 +2,17 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping
+
+from .accuracy_calibration import parse_probability
 
 PROBABILITY_COLUMNS = ("calibrated_probability", "model_probability", "probability", "prop_blended_probability", "prop_model_probability")
 EDGE_COLUMNS = ("edge", "expected_value", "ev", "prop_implied_edge")
 DATA_QUALITY_COLUMNS = ("data_quality", "prop_data_quality", "feature_data_quality")
 BOOKMAKER_COLUMNS = ("bookmaker_count", "book_count", "books")
-CLV_COLUMNS = ("closing_line_value", "clv", "clv_history_score")
 MARKET_SUPPORT_COLUMNS = ("market_support_score", "line_movement_strength", "profile_accuracy_score")
 NEGATIVE_FLAG_COLUMNS = ("injury_flag", "weather_flag", "lineup_flag", "duplicate_check", "market_disagreement_flag")
 
@@ -56,24 +58,14 @@ def _first(row: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
 
 
 def _float(value: Any) -> float | None:
-    text = str(value or "").strip().replace(",", "").replace("%", "")
+    text = str(value).strip().replace(",", ".").removesuffix("%")
     if not text or text.lower() in {"none", "null", "nan", "unknown"}:
         return None
     try:
-        return float(text)
+        number = float(text)
+        return number if math.isfinite(number) else None
     except ValueError:
         return None
-
-
-def _probability(value: Any) -> float | None:
-    number = _float(value)
-    if number is None:
-        return None
-    if number > 1.0:
-        number /= 100.0
-    if number < 0 or number > 1:
-        return None
-    return number
 
 
 def _truthy(value: Any) -> bool:
@@ -81,10 +73,11 @@ def _truthy(value: Any) -> bool:
 
 
 def _edge(row: Mapping[str, Any]) -> float | None:
-    value = _float(_first(row, EDGE_COLUMNS))
+    raw = _first(row, EDGE_COLUMNS)
+    value = _float(raw)
     if value is None:
         return None
-    return value / 100.0 if abs(value) > 1.0 else value
+    return value / 100.0 if str(raw).strip().endswith("%") or abs(value) > 1.0 else value
 
 
 def _quality(row: Mapping[str, Any]) -> float | None:
@@ -102,7 +95,7 @@ def score_ensemble_row(row: Mapping[str, Any], policy: EnsemblePolicy = Ensemble
     conflicts: list[str] = []
     score = 0.0
 
-    probability = _probability(_first(row, PROBABILITY_COLUMNS))
+    probability = parse_probability(_first(row, PROBABILITY_COLUMNS))
     if probability is not None and probability >= policy.min_probability:
         agreements.append("probability")
         score += min(30.0, max(0.0, (probability - 0.50) * 150.0))
@@ -138,14 +131,8 @@ def score_ensemble_row(row: Mapping[str, Any], policy: EnsemblePolicy = Ensemble
     else:
         conflicts.append("low_bookmaker_count")
 
-    clv = _float(_first(row, CLV_COLUMNS))
-    if clv is not None and clv > 0:
-        agreements.append("positive_clv_or_history")
-        score += min(10.0, clv * 200.0 if abs(clv) <= 1 else clv / 5.0)
-    elif clv is not None and clv < 0:
-        conflicts.append("negative_clv_or_history")
-        score -= 8.0
-
+    # A closing quote is only observed after the decision. Historical CLV
+    # without an availability timestamp cannot stand in for a live feature.
     market_support = _float(_first(row, MARKET_SUPPORT_COLUMNS))
     if market_support is not None and market_support >= 60:
         agreements.append("market_support")
@@ -161,7 +148,10 @@ def score_ensemble_row(row: Mapping[str, Any], policy: EnsemblePolicy = Ensemble
             score -= 10.0
 
     score = round(max(0.0, min(100.0, score)), 2)
-    if score >= policy.accept_score and len(agreements) >= policy.min_accept_agreements and len(conflicts) <= policy.max_accept_conflicts:
+    if (probability is not None and probability >= policy.min_probability
+            and edge is not None and edge >= policy.min_edge and edge > 0
+            and score >= policy.accept_score and len(agreements) >= policy.min_accept_agreements
+            and len(conflicts) <= policy.max_accept_conflicts):
         status = "ACCEPT"
     elif score >= policy.watch_score:
         status = "WATCH"
@@ -194,7 +184,7 @@ def summarize_ensemble(rows: list[Mapping[str, Any]], *, output_csv: str | None 
         average_ensemble_score=None if not scores else round(sum(scores) / len(scores), 4),
         output_csv=output_csv,
         notes=[
-            "Ensemble score rewards independent agreement across probability, edge, data quality, books, CLV and market support.",
+            "Heuristic ranking uses probability, edge, data quality, books and market support. Inputs may be dependent.",
             "Rows with signal conflicts are downgraded even when model probability is high.",
         ],
     )

@@ -18,6 +18,7 @@ CAPTURE_FIELDS = PREDICTION_FIELDS | {
     'line_point', 'prediction', 'model_probability', 'model_probability_clean',
     'learned_model_probability', 'market_probability', 'raw_market_probability',
     'market_implied_probability', 'decimal_price', 'odds_at_pick', 'best_price',
+    'price_timestamp', 'baseline_timestamp', 'calibrated_probability', 'feature_version',
     'average_price', 'worst_price', 'bookmaker', 'bookmaker_count', 'books',
     'market_overround', 'prediction_timestamp', 'model_probability_source',
     'configured_api_sources', 'api_sources_used', 'agent_decision', 'agent_score',

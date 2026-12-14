@@ -24,14 +24,8 @@ def install_proof_persistence_patch() -> None:
         return
 
     def github_token() -> str:
-        return store._secret_value(
-            'GITHUB_PROOF_TOKEN',
-            'PROOF_GITHUB_TOKEN',
-            'GH_TOKEN',
-            'GITHUB_TOKEN',
-            'GITHUB_PAT',
-            'PERSONAL_ACCESS_TOKEN',
-        )
+        from .storage_access import proof_token
+        return proof_token()
 
     def github_repo() -> str:
         return store._secret_value(

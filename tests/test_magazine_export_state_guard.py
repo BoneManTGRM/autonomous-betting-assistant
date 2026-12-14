@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 from PIL import Image
 
 from autonomous_betting_agent import magazine_export_state_guard
@@ -24,7 +25,9 @@ class FakeMagazineModule:
         return magazine_export_state_guard._png(image)
 
 
-def test_export_guard_recovers_preview_rows_instead_of_no_verified_fallback():
+def test_export_guard_recovers_preview_rows_instead_of_no_verified_fallback(monkeypatch):
+    state = {}
+    monkeypatch.setattr(magazine_export_state_guard, "_session_state", lambda: state)
     module = FakeMagazineModule()
     magazine_export_state_guard.install(module)
     good_rows = [
@@ -46,6 +49,20 @@ def test_export_guard_recovers_preview_rows_instead_of_no_verified_fallback():
     ]
 
     module.render_full_magazine_book_pages(good_rows, report_name="ABA Signal Pro", language="en")
+    # A zero-row decision cannot be replaced with an unrelated nonzero
+    # recommendation. Only this session's exact preview digest can be recovered.
+    with pytest.raises(ValueError):
+        module.render_full_magazine_book_pdf(fallback_rows, report_name="ABA Signal Pro", language="en")
+    fallback_rows[0]["preview_source_signature"] = state["magazine_report_source_signature"]
+    with pytest.raises(ValueError):
+        module.render_full_magazine_book_pdf(fallback_rows, report_name="Another report", language="en")
+    with pytest.raises(ValueError):
+        module.render_full_magazine_book_png(fallback_rows, report_name="ABA Signal Pro", language="es")
+    with monkeypatch.context() as other:
+        other.setattr(magazine_export_state_guard, "_session_state", lambda: {})
+        for export in [module.render_full_magazine_book_pdf, module.render_full_magazine_book_png]:
+            with pytest.raises(ValueError):
+                export(fallback_rows, report_name="ABA Signal Pro", language="en")
     module.render_full_magazine_book_pdf(fallback_rows, report_name="ABA Signal Pro", language="en")
 
     assert module.last_rows[0]["event"] == "Pittsburgh Pirates vs Washington Nationals"

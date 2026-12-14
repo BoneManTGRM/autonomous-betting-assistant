@@ -10,6 +10,8 @@ from .live_odds import LiveEventSummary, outcome_overround
 
 SNAPSHOT_COLUMNS = [
     "snapshot_time_utc",
+    "price_timestamp",
+    "baseline_timestamp",
     "event_id",
     "sport_key",
     "sport_title",
@@ -57,6 +59,8 @@ def event_snapshot_rows(summary: LiveEventSummary, snapshot_time_utc: str | None
     for outcome in summary.outcomes:
         rows.append({
             "snapshot_time_utc": taken_at,
+            "price_timestamp": getattr(outcome, "price_timestamp", ""),
+            "baseline_timestamp": getattr(outcome, "baseline_timestamp", ""),
             "event_id": summary.event_id,
             "sport_key": summary.sport_key,
             "sport_title": summary.sport_title,

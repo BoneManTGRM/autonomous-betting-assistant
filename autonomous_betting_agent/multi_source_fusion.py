@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from .accuracy_calibration import parse_probability
+
 PRICE_COLUMNS = ("best_price", "entry_odds", "price", "odds", "decimal_odds")
 MODEL_PROB_COLUMNS = ("model_probability", "probability", "confidence_probability", "prop_blended_probability", "prop_model_probability")
 STATS_PROB_COLUMNS = ("stats_probability", "team_probability", "form_probability", "ara_stats_probability")
@@ -64,17 +66,6 @@ def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
-def parse_probability(value: Any) -> float | None:
-    number = _float(value)
-    if number is None:
-        return None
-    if number > 1.0:
-        number /= 100.0
-    if number < 0 or number > 1:
-        return None
-    return number
-
-
 def parse_price(value: Any) -> float | None:
     price = _float(value)
     if price is None:
@@ -101,10 +92,11 @@ def market_probability_from_row(row: Mapping[str, Any]) -> float | None:
 def _direct_adjustment(row: Mapping[str, Any], columns: tuple[str, ...], cap: float) -> float | None:
     values: list[float] = []
     for column in columns:
-        value = _float(_first(row, (column,)))
+        raw = _first(row, (column,))
+        value = _float(raw)
         if value is None:
             continue
-        if abs(value) > 1.0:
+        if str(raw).strip().endswith("%") or abs(value) > 1.0:
             value /= 100.0
         values.append(_clamp(value, -cap, cap))
     if not values:

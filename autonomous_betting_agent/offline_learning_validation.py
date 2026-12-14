@@ -48,7 +48,10 @@ def _time(value: Any, field: str) -> datetime:
         raise ValueError(f"{field}: invalid ISO timestamp") from exc
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise ValueError(f"{field}: explicit timezone required")
-    return parsed.astimezone(timezone.utc)
+    try:
+        return parsed.astimezone(timezone.utc)
+    except OverflowError as exc:
+        raise ValueError(f"{field}: timestamp out of range") from exc
 
 
 def _probability(value: Any, field: str) -> float:
@@ -74,9 +77,17 @@ def devig_market(snapshot: Mapping[str, Any], *, event_id: str, market_id: str,
         "moneyline_2way": {"home", "away"},
         "moneyline_3way": {"home", "draw", "away"},
         "total_2way": {"over", "under"},
+        "spread_2way": {"home", "away"},
     }.get(snapshot.get("market_type"))
     if expected is None:
         raise ValueError("unsupported market type")
+    kind = snapshot["market_type"]
+    if kind in {"total_2way", "spread_2way"}:
+        line = snapshot.get("line")
+        if type(line) not in (int, float) or not -1e100 < line < 1e100:
+            raise ValueError("explicit market line required")
+        if kind == "total_2way" and line <= 0:
+            raise ValueError("positive total required")
     book = _text(snapshot.get("bookmaker"), "bookmaker")
     snapshot_id = _text(snapshot.get("snapshot_id"), "snapshot_id")
     available = _time(snapshot.get("available_at"), "market available_at")
@@ -99,6 +110,10 @@ def devig_market(snapshot: Mapping[str, Any], *, event_id: str, market_id: str,
         side = quote.get("selection_id")
         if side not in expected or side in implied:
             raise ValueError("duplicate or unexpected market outcome")
+        if kind in {"total_2way", "spread_2way"}:
+            signed = -line if kind == "spread_2way" and side == "away" else line
+            if type(quote.get("line")) not in (int, float) or quote.get("line") != signed:
+                raise ValueError("mismatched outcome line")
         price = quote.get("decimal_odds")
         if isinstance(price, bool):
             raise ValueError("invalid decimal odds")
@@ -133,10 +148,33 @@ class Observation:
     provenance: tuple[str, str, str]
     market_probability: float | None
     market_baseline_reason: str
+    market_digest: str | None
+    league: str
+    recommended: bool | None
+    entry: float | None
+    close: float | None
+    recorded: datetime
+    prediction_sources_available: tuple[datetime, datetime]
 
     @property
     def key(self) -> tuple[str, str, str]:
         return self.event_id, self.market_id, self.selection_id
+
+
+def _closing_price(quote, row, decision, start) -> float | None:
+    """Post-decision price for economic evaluation only. Never a decision feature."""
+    if any(quote.get(k) != row.get(k) for k in ("event_id", "market_id", "selection_id", "bookmaker", "line")):
+        return None
+    try:
+        timestamp = _time(quote.get("available_at"), "closing available_at")
+        price = quote.get("decimal_odds")
+        if (quote.get("is_close") is True and decision < timestamp < start
+                and (start - timestamp).total_seconds() <= 300
+                and type(price) in (float, int) and math.isfinite(price) and price > 1):
+            return float(price)
+    except (ValueError, OverflowError):
+        pass
+    return None
 
 
 def validate_observation(row: Mapping[str, Any]) -> Observation:
@@ -148,16 +186,35 @@ def validate_observation(row: Mapping[str, Any]) -> Observation:
     start = _time(row.get("event_start"), "event_start")
     available = _time(row.get("result_available_at"), "result_available_at")
     verified = _time(row.get("verified_at"), "verified_at")
-    if not recorded <= decision < start <= available <= verified:
+    if not recorded <= decision < start < available <= verified:
         raise ValueError("recorded/decision/start/result/verification chronology invalid")
-    if row.get("outcome_verified") is not True:
+    if row.get("outcome_verified") is not True or row.get("independently_verified", True) is not True:
         raise ValueError("outcome_verified must be true with source evidence")
+    if (any(str(k).strip().casefold().replace(" ", "_").replace("-", "_") == "manual_grade" and v not in (None, "")
+            for k, v in row.items())
+            or any("manual" in str(row.get(k, "")).casefold() for k in ("grade_source", "result_source"))):
+        raise ValueError("manual grades are ineligible for independent comparison")
+    if any(row.get(k, "straight") != "straight" for k in ("ticket_type", "kind")):
+        raise ValueError("a separate protocol is required for chains and parlays")
+    for key, value in (("event_id", event), ("market_id", market), ("selection_id", selection)):
+        if any(row.get(prefix + key, value) != value
+               for prefix in ("verified_", "result_", "matched_", "matched_result_")):
+            raise ValueError(f"result {key} identity mismatch")
+    if (row.get("grading_match_status") not in (None, "", "matched", "verified")
+            or row.get("review_reason") or row.get("training_allowed", True) is not True):
+        raise ValueError("result match needs independent verification or source prohibits training")
+    if row.get("sports_analysis_supported", True) is not True:
+        raise ValueError("independent analysis unavailable")
+    for source in ("model_probability_source", "raw_model_probability_source", "probability_source"):
+        provenance = str(row.get(source, "")).casefold().replace(" ", "_")
+        if any(label in provenance for label in ("fallback", "price_implied", "confidence", "market_baseline", "market_consensus")):
+            raise ValueError("independent raw model estimate required")
     grade = result_from_row(row)
     if grade not in {"win", "loss"}:
         raise ValueError("exact, unambiguous verified binary final grade required")
-    for key in ("raw_probability_available_at", "baseline_probability_available_at"):
-        if _time(row.get(key), key) > decision:
-            raise ValueError(f"{key}: probability unavailable at decision time")
+    sources = tuple(_time(row.get(key), key) for key in ("raw_probability_available_at", "baseline_probability_available_at"))
+    if max(sources) > recorded:
+        raise ValueError("probability unavailable at prediction recording time")
     features = row.get("features", {})
     if not isinstance(features, Mapping):
         raise ValueError("features must be an availability-stamped object")
@@ -167,23 +224,48 @@ def validate_observation(row: Mapping[str, Any]) -> Observation:
             raise ValueError(f"feature not allowlisted: {name}")
         when = _time(feature.get("available_at"), f"{name}.available_at")
         age = (decision - when).total_seconds()
-        if age < 0 or age > FEATURE_MAX_AGE_SECONDS[name]:
+        if when > recorded or age > FEATURE_MAX_AGE_SECONDS[name]:
             raise ValueError(f"feature future or stale: {name}")
         value = feature.get("value")
         if not isinstance(value, (str, int, float, bool)) or (isinstance(value, float) and not math.isfinite(value)):
             raise ValueError(f"feature value missing or invalid: {name}")
         checked.append((name, value, when, _text(feature.get("source"), f"{name}.source")))
-    market_probability = None
+    recommended = row.get("recommended")
+    if recommended is not None and type(recommended) is not bool:
+        raise ValueError("recommended must be a recorded boolean decision")
+    entry = close = None
+    market_probability = market_digest = None
     market_reason = "not supplied"
     if isinstance(row.get("market_snapshot"), Mapping):
         try:
             if row["market_snapshot"].get("market_type") != row.get("market_type"):
                 raise ValueError("market type mismatch")
+            snapshot = row["market_snapshot"]
+            if snapshot.get("market_type") in {"spread_2way", "total_2way"} and (
+                    type(row.get("line")) not in (int, float) or snapshot.get("line") != row["line"]):
+                raise ValueError("market line differs from frozen selection")
+            if _time(snapshot.get("available_at"), "market available_at") > recorded:
+                raise ValueError("snapshot unavailable at prediction recording time")
             market_probability = devig_market(row["market_snapshot"], event_id=event, market_id=market,
                                              selection_id=selection, decision_time=decision)
+            # Retain the exact market in the experiment digest. A matching
+            # de-vig percentage cannot mask a conflicting bookmaker or price.
+            evidence = {**snapshot, "outcomes": sorted(snapshot["outcomes"], key=lambda q: q["selection_id"])}
+            market_digest = hashlib.sha256(json.dumps(evidence, sort_keys=True, allow_nan=False).encode()).hexdigest()
             market_reason = "complete same-book proportional de-vig"
-        except ValueError as exc:
+        except (ValueError, TypeError, OverflowError) as exc:
+            market_probability = None
             market_reason = str(exc)
+        if market_probability is not None:
+            # A benchmark book is not necessarily the recorded entry book.
+            selected = next(q for q in snapshot["outcomes"] if q["selection_id"] == selection)
+            if (type(row.get("decimal_odds")) in (int, float)
+                    and row["decimal_odds"] == float(selected["decimal_odds"])
+                    and row.get("bookmaker") == snapshot["bookmaker"]):
+                entry = float(row["decimal_odds"])
+                closing = row.get("closing_quote")
+                if isinstance(closing, Mapping):
+                    close = _closing_price(closing, row, decision, start)
     elif row.get("market_snapshot") is not None:
         market_reason = "market snapshot must be an object"
     return Observation(
@@ -194,7 +276,8 @@ def validate_observation(row: Mapping[str, Any]) -> Observation:
         _text(row.get("raw_model_version"), "raw_model_version"),
         _text(row.get("baseline_model_version"), "baseline_model_version"), int(grade == "win"),
         tuple(checked), tuple(_text(row.get(name), name) for name in ("event_source", "prediction_source", "result_source")),
-        market_probability, market_reason,
+        market_probability, market_reason, market_digest, _text(row["league"], "league") if row.get("league") else "",
+        recommended, entry, close, recorded, sources,
     )
 
 
@@ -257,6 +340,7 @@ def _metrics(rows: Sequence[Observation], probabilities: Sequence[float]) -> dic
     return {"rows": len(rows), "unique_events": event_count, "brier": brier / event_count,
             "log_loss": logloss / event_count, "ece_10_bins": ece,
             "calibration_bias": bias / event_count,
+            "event_weighted_win_rate": sum(v[2] for v in bins.values()) / event_count,
             "reliability_bins": [{"lower": index / 10, "event_weight": values[0],
                                   "mean_probability": values[1] / values[0], "observed_rate": values[2] / values[0]}
                                  for index, values in sorted(bins.items())]}
@@ -297,10 +381,14 @@ def _comparison(rows: Sequence[Observation], intercept: float) -> dict[str, Any]
     after = _metrics(rows, candidate)
     market_rows = [row for row in rows if row.market_probability is not None]
     market_metrics = _metrics(market_rows, [row.market_probability for row in market_rows])
-    return {"baseline": before, "candidate": after,
+    from .shadow_sport_validation import economic_summary
+    return {"baseline": before, "candidate": after, "raw": _metrics(rows, [r.raw_probability for r in rows]),
+            "straight_economics": economic_summary(rows),
             "delta": None if not before else {key: after[key] - before[key] for key in ("brier", "log_loss", "ece_10_bins")},
             "uncertainty": _paired_uncertainty(rows, candidate, baseline),
             "market_baseline": {"coverage_rows": len(market_rows), "total_rows": len(rows), "metrics": market_metrics,
+                                "baseline_on_same_rows": _metrics(market_rows, [r.baseline_probability for r in market_rows]),
+                                "raw_on_same_rows": _metrics(market_rows, [r.raw_probability for r in market_rows]),
                                 "candidate_on_same_rows": _metrics(market_rows, [_predict(row.raw_probability, intercept) for row in market_rows]),
                                 "missing_reasons": dict(Counter(row.market_baseline_reason for row in rows if row.market_probability is None))},
             "predictions": [{"event_id": row.event_id, "market_id": row.market_id, "selection_id": row.selection_id,
@@ -336,7 +424,7 @@ def run_offline_validation(rows: Sequence[Mapping[str, Any]], *, train_before: s
             if row.decision_time >= as_of or row.label_available > as_of:
                 raise ValueError("decision or verified result unavailable at evaluation cutoff")
             grouped[row.event_id].append((index, row))
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, OverflowError) as exc:
             rejected.append({"row": index, "reason": str(exc)})
             if isinstance(source, Mapping) and isinstance(source.get("event_id"), str):
                 invalid_events.add(source["event_id"].strip())
@@ -405,7 +493,11 @@ def run_offline_validation(rows: Sequence[Mapping[str, Any]], *, train_before: s
                                     "status": "NO_DETECTED_REGRESSION" if acceptable else "INSUFFICIENT_OR_REGRESSED"}
         if not acceptable:
             actions.append(f"Subgroup {key[0]} / {key[1]} needs 50 diverse events and non-worsening Brier/log loss.")
+    from .shadow_sport_validation import sport_challenger, monitoring
     return {
+        "report_version": "offline-comparison-v2",
+        "sport_challenger": sport_challenger(train, development, holdout, fitted=fitted, clean=not rejected),
+        "monitoring": monitoring(train, holdout),
         "schema_version": SCHEMA_VERSION, "mode": "OFFLINE_OBSERVATION_ONLY",
         "status": "INSUFFICIENT_EVIDENCE" if actions else "REVIEW_CANDIDATE",
         "live_mutation_allowed": False, "promotion_allowed": False, "predictive_gain_proven": False,
@@ -423,5 +515,5 @@ def run_offline_validation(rows: Sequence[Mapping[str, Any]], *, train_before: s
                         "Provenance references and an untouched holdout require independent verification; assertions are not proof.",
                         "Do not reuse this holdout for model selection; register all attempted variants and reserve a fresh final test.",
                         "Legacy learning.py and compact learning-memory rows are not accepted temporal-validation pipelines.",
-                        "Context features are availability-audited only; the v1 calibrator does not learn sport-specific effects.",
+                        "Only the shadow sport challenger uses context. Replicate on fresh data before considering any change.",
                         "Existing Phase 3 observation-only and readiness gates remain unchanged."]}
