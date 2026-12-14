@@ -87,7 +87,8 @@ def reviews(profile, markets, *, tickets=(), joints=()):
             for leg in legs:
                 for es in descriptions:
                     descriptions[es].append(
-                        f'{leg["event"]} · {leg["event_start_utc"]} · {selection_label(leg, es)} '
+                        f'{leg["event"]} · {utc_time(leg["event_start_utc"]):%Y-%m-%d %H:%M:%S} UTC · '
+                        f'{selection_label(leg, es)} '
                         f'@ {leg["decimal_odds"]} ({leg["calibrated_probability"]:.2%})')
             quote.update(
                 market_type="parlay", event_id="ticket:" + ":".join(sorted(event_token(e) for e in events)), leg_event_ids=events,

@@ -221,16 +221,66 @@ def _ticket_notes(rows, es):
                 continue
             yield ("Parlay · Solo análisis. Falta una cuota exacta vigente o un modelo conjunto validado."
                    if es else "Parlay · Research only. A current exact price or validated joint model is missing.")
-            yield selection_label(row, es)
+            yield f'{row["sportsbook"]} · {row["league"] or row["sport"]}'
+            for i, leg in enumerate(row["selection_es" if es else "selection"].split(" | "), 1):
+                yield f"{i}. {leg}"
             yield (("Escenario de independencia · Cuota" if es else "Independence scenario · Odds")
                    + f' {row["decimal_odds"]:.4f} · P {row["confidence"]:.2%} · '
                    + ("VE" if es else "EV") + f' {row["ev"]:+.2%}')
+            yield (("Cuota justa" if es else "Fair odds") + f' {1 / row["confidence"]:.4f} · '
+                   + ("Prob. implícita" if es else "Implied probability") + f' {row["implied_probability"]:.2%}')
+            yield ("Si hay dependencia, el cálculo deja de ser válido. Vuelve a verificar todas las cuotas."
+                   if es else "Dependence invalidates this scenario. Recheck all prices.")
         if row.get("weakest_leg") is not None:
             basis = ("por VE al retirarla" if es else "by removal EV") if row.get("weakest_basis") == "removal" else (
                 "por VE individual" if es else "by single EV")
             yield ("Selección más débil" if es else "Weakest leg") + f' {basis} · #{row["weakest_leg"]+1}'
             if row.get("without_ev") is not None:
                 yield ("VE estimado sin esa selección" if es else "Estimated EV without that leg") + f' {row["without_ev"]:+.2%}'
+
+
+def _verdict(row, es):
+    if row["market_type"] == "parlay":
+        return ("Parlay apto · El valor esperado sigue siendo positivo con el límite inferior del modelo conjunto."
+                if es else "Qualified parlay · Expected value remains positive at the joint model’s lower bound.")
+    return ("Selección apta · La estimación supera la probabilidad implícita y la cuota cumple el mínimo. "
+            "Falta un intervalo de incertidumbre para esta selección."
+            if es else "Qualified selection · The forecast exceeds the implied probability and the price meets the minimum. "
+            "An uncertainty interval is unavailable for this selection.")
+
+
+def recipient_csv(rows, es):
+    """Expose the same current contracts as the print view. Summarize other rows without identifying them."""
+    from .subscriber_intelligence import csv_from_rows
+    picks, exclusions = _review(rows, es)
+    output = []
+    for row in picks:
+        used = row.get("calibrated_probability") or row["model_probability"]
+        output.append({
+            "Decisión" if es else "Decision": "APTA" if es else BET,
+            "Evento" if es else "Event": row["event"],
+            "Competencia" if es else "Competition": row.get("league"),
+            "Selección" if es else "Selection": selection_label(row, es),
+            "Fuente" if es else "Source": _source(row, es),
+            **dict(_times(row, es)),
+            "Cuota" if es else "Odds": row["decimal_odds"],
+            "Mínimo" if es else "Minimum": row["minimum_playable_odds"],
+            "Modelo" if es else "Model": row["model_probability"],
+            "Probabilidad usada" if es else "Probability used": used,
+            "Implícita" if es else "Implied": row["implied_probability"],
+            "Cuota justa" if es else "Fair odds": 1 / used,
+            "Ventaja" if es else "Edge": row["edge"],
+            "VE" if es else "EV": row["ev"],
+            "Riesgo" if es else "Risk": risk_label(row, es),
+            "Monto" if es else "Stake": row["recommended_stake"],
+            "Motivo" if es else "Reason": _verdict(row, es),
+        })
+    if not output:
+        output.append({"Decisión" if es else "Decision": "SIN APUESTA" if es else "NO BET",
+                       "Monto" if es else "Stake": 0})
+    output[0]["Ofertas excluidas" if es else "Excluded offers"] = " | ".join(exclusions)
+    output[0]["Análisis de parlay" if es else "Parlay analysis"] = " | ".join(_ticket_notes(rows, es))
+    return csv_from_rows(output)
 
 
 def render_text(name: str, subscriber_id: str, generated: str, rows: Sequence[Mapping[str, Any]], es: bool) -> str:
@@ -249,7 +299,7 @@ def render_text(name: str, subscriber_id: str, generated: str, rows: Sequence[Ma
         for i in range(0, len(fields), 2):
             lines.append("  ·  ".join(f"{label} {value}" for label, value in fields[i:i+2]))
         lines.extend(f"{label} {stamp}" for label, stamp in _times(row, es))
-        lines.append("")
+        lines.extend([_verdict(row, es), ""])
     lines.extend(_ticket_notes(rows, es))
     if excluded:
         lines.extend(["Ofertas excluidas" if es else "Excluded offers", *excluded, ""])
@@ -280,6 +330,10 @@ dl { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:.95rem .75
 dd { font-weight:650; font-size:1.1rem }
 .row { padding:.55rem 0; font-size:.875rem; border-top:1px solid #d5dfe3 }
 .expiry { font-weight:700; color:#8b3c02; padding-bottom:0 }
+.verdict { margin-top:.9rem; color:#455e6b; font-size:.925rem }
+.ticket h2 { color:#006756; margin-bottom:.6rem }
+.ticket p { font-size:.95rem; line-height:1.5 }
+.ticket p:nth-child(4), .ticket p:nth-child(5) { border-top:1px solid #d5dfe3; padding-top:.45rem }
 aside { margin:1rem 0; break-inside:avoid }
 aside ul { margin:.4rem 0; padding-left:1rem }
 footer { border-top:1px solid #c2d0d6; padding-top:1rem; break-inside:avoid }
@@ -314,6 +368,7 @@ def _card(row: Mapping[str, Any], index: int, es: bool) -> str:
 <p class="selection"><bdi>{escape(selection_label(row, es))}</bdi></p>
 <dl>{metrics}</dl>
 {times}
+<p class="verdict">{escape(_verdict(row, es))}</p>
 </article>"""
 
 
@@ -324,7 +379,10 @@ def render_html(name: str, subscriber_id: str, generated: str, rows: Sequence[Ma
     if not picks:
         cards = ("<article><h2>SIN APUESTA</h2><p>Ninguna selección cumple todos los criterios actuales.</p></article>"
                  if es else "<article><h2>NO BET</h2><p>No selection meets all current criteria.</p></article>")
-    cards += "".join(f"<p>{escape(line)}</p>" for line in _ticket_notes(rows, es))
+    ticket = list(_ticket_notes(rows, es))
+    if ticket:
+        details = "".join(f"<p>{escape(line)}</p>" for line in ticket)
+        cards += f'<article class="ticket"><h2>{"Análisis de parlay" if es else "Parlay analysis"}</h2>{details}</article>'
     if excluded:
         items = "".join(f"<li>{escape(item)}</li>" for item in excluded)
         cards += f'<aside><strong>{"Ofertas excluidas" if es else "Excluded offers"}</strong><ul>{items}</ul></aside>'

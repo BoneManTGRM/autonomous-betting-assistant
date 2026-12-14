@@ -54,3 +54,15 @@ def test_ticket_controls(opts):
     assert "NO BET" in text
     if "exact" in opts or "bound" in opts:
         assert "Research only" in text and "North" in text and "East" in text
+
+
+@pytest.mark.parametrize("es", [True, False])
+def test_recipient_csv_isolates_research_and_blocked_contracts(es):
+    from autonomous_betting_agent.subscriber_report import recipient_csv
+    report = exports.build_subscriber_export_center("demo", snapshot(exact=False))
+    first = recipient_csv(exports.subscriber_package(report, "one")["client_safe_rows"], es)
+    blocked = recipient_csv(exports.subscriber_package(report, "two")["client_safe_rows"], es)
+    assert ("SIN APUESTA" if es else "NO BET") in first and "36.00%" in first
+    assert ("Ganador" if es else "Moneyline") in first
+    assert "North" in first and "North" not in blocked and "East" not in blocked
+    assert "ticket_seal" not in first and "ticket_profile" not in first
