@@ -135,7 +135,7 @@ with tabs[0]:
         st.info(tr(LANG, "No local audit events found yet.", "Todavia no hay eventos locales de auditoria."))
 
 with tabs[1]:
-    render_calibration(rows, LANG)
+    render_calibration(rows, LANG, store=store)
 
 with tabs[2]:
     st.subheader(tr(LANG, "Bankroll risk", "Riesgo de bankroll"))

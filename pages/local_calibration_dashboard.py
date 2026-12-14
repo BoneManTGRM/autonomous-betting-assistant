@@ -12,4 +12,5 @@ LANG = render_app_sidebar("local_calibration_dashboard", language_key="local_cal
 require_streamlit_access(st, allow_roles={"admin"})
 
 st.title("Precisión de pronósticos" if LANG == "es" else "Forecast Accuracy")
-render_calibration(LocalStorage().load_rows(), LANG)
+store = LocalStorage()
+render_calibration(store.load_rows(), LANG, store=store)
