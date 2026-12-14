@@ -24,7 +24,7 @@ def no_provider_requests(monkeypatch):
 @pytest.mark.parametrize('language', ['en', 'es'])
 @pytest.mark.parametrize('configured', [False, True])
 def test_home_has_one_start_action_and_explains_local_provider_status(language, configured, monkeypatch):
-    monkeypatch.setattr(builtins, 'get_secret', lambda *names: 'SYNTHETIC_ONLY' if configured else '', raising=False)
+    monkeypatch.setattr(builtins, 'get_secret', lambda *names: 'SYNTHETIC_ONLY_1234567' if configured else '', raising=False)
     app = AppTest.from_file(str(ROOT / 'streamlit_app.py')).run(timeout=60)
     if language == 'es':
         app.radio(key='aba_radio_global_language').set_value('Español').run(timeout=60)
@@ -152,3 +152,15 @@ def test_native_theme_matches_website_and_custom_css_is_screen_scoped():
     assert 'background: #b9efc9; color: #082017;' in APP_THEME_CSS
     assert 'box-shadow: 0 0 0 6px #b9efc9' in APP_THEME_CSS
     assert '@media (max-width: 760px)' in APP_THEME_CSS
+
+
+def test_sidebar_checks_streamlit_keys_before_optional_startup_hooks(monkeypatch):
+    import streamlit as st
+
+    monkeypatch.delattr(builtins, 'get_secret', raising=False)
+    for name in ('BALLDONTLIE_API_KEY', 'BDL_API_KEY', 'BALLDONTLIE_KEY'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(st, 'secrets', {'BDL_API_KEY': 'SYNTHETIC_ONLY_1234567'})
+    assert sidebar_nav._bdl_ready()
+    monkeypatch.setattr(st, 'secrets', {'BDL_API_KEY': 'your_placeholder_key'})
+    assert not sidebar_nav._bdl_ready()

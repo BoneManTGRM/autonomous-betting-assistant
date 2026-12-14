@@ -2,11 +2,21 @@ from __future__ import annotations
 
 import streamlit as st
 
-from autonomous_betting_agent.pick_hold_store import clear_all_held_rows, normalize_workspace_id, store_snapshot
+from autonomous_betting_agent.local_access import authenticated_admin, require_streamlit_access
+from autonomous_betting_agent.pick_hold_store import clear_all_held_rows, github_store_enabled, normalize_workspace_id, store_snapshot
 from autonomous_betting_agent.sidebar_nav import render_app_sidebar
 
 st.set_page_config(page_title='Reset Storage', layout='wide')
+require_streamlit_access(st, allow_roles={"admin"})
 LANG = render_app_sidebar('reset_storage', language_key='reset_storage_language')
+
+# A workspace name and a confirmation checkbox cannot authorize a remote wipe.
+if github_store_enabled() and not authenticated_admin(st):
+    st.warning(
+        'Para reiniciar datos guardados en GitHub, inicia sesión como administrador.'
+        if LANG == 'es' else 'Sign in as an administrator to reset storage connected to GitHub.'
+    )
+    st.stop()
 
 TEXT = {
     'en': {
@@ -60,7 +70,7 @@ st.session_state['aba_test_window_id'] = workspace_id
 st.warning(t('warning'))
 confirm = st.checkbox(t('confirm'))
 
-if st.button(t('button'), type='primary', disabled=not confirm, use_container_width=True):
+if st.button(t('button'), type='primary', disabled=not confirm, use_container_width=True) and confirm:
     result = reset_workspace(workspace_id)
     st.success(t('done'))
     st.json(result)

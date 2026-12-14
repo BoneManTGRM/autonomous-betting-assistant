@@ -18,8 +18,24 @@ class LocalAccessSession:
     active: bool = True
 
 
-def local_access_required() -> bool:
-    return os.getenv("ABA_REQUIRE_LOGIN", "false").strip().lower() in {"1", "true", "yes", "on"}
+def local_access_required(secrets: Mapping[str, Any] | None = None) -> bool:
+    """Honor a login requirement on the first render, before any provider reads."""
+    enabled = {"1", "true", "yes", "on"}
+    if os.getenv("ABA_REQUIRE_LOGIN", "").strip().lower() in enabled:
+        return True
+    try:
+        return secrets is not None and str(secrets.get("ABA_REQUIRE_LOGIN", "")).strip().lower() in enabled
+    except FileNotFoundError:
+        return False
+
+
+def authenticated_admin(st: Any) -> bool:
+    """Require an actual login for permanent writes, even in an open local profile."""
+    if local_access_required(getattr(st, "secrets", None)):
+        session = st.session_state.get("aba_local_access_session")
+        return isinstance(session, dict) and session.get("active") is True and session.get("role") == "admin"
+    from owner_auth import SESSION_COOKIE, owner_session_active
+    return owner_session_active(st.context.cookies.get(SESSION_COOKIE, ""))
 
 
 def open_session() -> LocalAccessSession:
@@ -73,7 +89,7 @@ def require_streamlit_access(st: Any, *, allow_roles: set[str] | None = None) ->
     When `ABA_REQUIRE_LOGIN` is not enabled, this returns an admin local session
     and does not interrupt the existing no-password workflow.
     """
-    if not local_access_required():
+    if not local_access_required(getattr(st, "secrets", None)):
         return LocalAccessSession()
 
     allow_roles = allow_roles or {"admin", "client", "demo"}

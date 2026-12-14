@@ -11,7 +11,7 @@ from autonomous_betting_agent.auto_result_grading_tools import (
 )
 from autonomous_betting_agent.commercial_platform_tools import demo_ledger
 from autonomous_betting_agent.daily_workflow_tools import daily_workflow_preview, run_daily_workflow, workflow_stage_frame
-from autonomous_betting_agent.deployment_health_tools import deployment_summary, file_status_frame, secret_status
+from autonomous_betting_agent.deployment_health_tools import CORE_PAGES, deployment_summary, file_status_frame, secret_status
 
 
 class OperationalToolsTests(unittest.TestCase):
@@ -23,8 +23,8 @@ class OperationalToolsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'pages').mkdir()
-            for path in ['scanner_pro.py', 'pro_predictor.py', 'what_are_the_odds.py', 'odds_lock_pro.py', 'public_proof_dashboard.py', 'learn_memory.py']:
-                (root / 'pages' / path).write_text('# test\n', encoding='utf-8')
+            for path in CORE_PAGES:
+                (root / path).write_text('# test\n', encoding='utf-8')
             frame = file_status_frame(root)
             summary = deployment_summary(lambda name: 'abcd1234abcd1234abcd1234' if name == 'THE_ODDS_API_KEY' else '', root=root, ledger_path=root / 'ledger.csv')
         self.assertTrue(frame[frame['core'] == True]['status'].eq('present').all())

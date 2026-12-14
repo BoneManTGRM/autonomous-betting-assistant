@@ -1,9 +1,9 @@
-import os
 import unicodedata
 from difflib import SequenceMatcher
 
 import streamlit as st
 
+from autonomous_betting_agent.learning import get_secret
 from autonomous_betting_agent.live_odds import list_sports, scan_market
 from autonomous_betting_agent.scorelines import estimate_scorelines, expected_goals_from_probability
 
@@ -305,10 +305,8 @@ def scan_sport_resilient(key, sport_key, selected_regions, max_events):
 st.title(t("title"))
 st.caption(t("caption"))
 
-try:
-    saved_token = str(st.secrets.get("THE_ODDS_API_KEY", ""))
-except Exception:
-    saved_token = os.getenv("THE_ODDS_API_KEY", "")
+# Resolve the same Streamlit settings as Pro Predictor and Deployment Health.
+saved_token = get_secret("ODDS_API_KEY", "THE_ODDS_API_KEY")
 
 entry_token = st.text_input(t("token"), value="", type="password")
 key = entry_token.strip() or saved_token
@@ -333,6 +331,16 @@ try:
 except Exception as exc:
     st.error(safe_error(exc))
     st.stop()
+
+if not sports:
+    st.warning("No se encontraron deportes compatibles." if IS_ES else "No supported sports were returned.")
+    st.stop()
+
+st.caption(
+    f"Fuentes deportivas compatibles · {len(sports)}. Consultar cuotas puede consumir créditos."
+    if IS_ES else
+    f"Supported sports feeds loaded · {len(sports)}. Scanning prices may use provider credits."
+)
 
 ranked_sports = sorted(sports, key=lambda item: sport_relevance(item, search_text, team_filter), reverse=True)
 ranked_sports = [sport for sport in ranked_sports if not is_outright_feed(sport)] + [sport for sport in ranked_sports if is_outright_feed(sport)]

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import base64
 import html
-import builtins
 from typing import Any
 
 from .ui_theme import APP_THEME_CSS
@@ -138,13 +137,9 @@ def _section_label(text_en: str, text_es: str, language: str) -> str:
 
 
 def _bdl_ready() -> bool:
-    getter = getattr(builtins, 'get_secret', None)
-    if not callable(getter):
-        return False
-    try:
-        return bool(getter('BALLDONTLIE_API_KEY', 'BDL_API_KEY', 'BALLDONTLIE_KEY'))
-    except Exception:
-        return False
+    # Streamlit Cloud can load the sidebar before the optional runtime bridge.
+    from .deployment_health_tools import balldontlie_key_status
+    return balldontlie_key_status() == 'configured'
 
 
 def _bdl_status(language: str, configured: bool) -> str:
