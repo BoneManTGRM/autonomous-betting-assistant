@@ -208,3 +208,34 @@ def test_duplicate_provider_fixture_evidence_not_counted_twice(monkeypatch):
     assert len(live_odds.scan_market("fixture", "test", now=NOW)) == 1
     payload.append(dict(event, away_team="Wrong participant"))
     assert live_odds.scan_market("fixture", "test", now=NOW) == []
+
+
+@pytest.mark.parametrize("language", ["English", "Español"])
+def test_scanner_renders_actual_market_and_does_not_retry_price_calls(monkeypatch, language):
+    from streamlit.testing.v1 import AppTest
+    from unittest.mock import Mock
+
+    catalog = [live_odds.SportInfo("test", "Test", "Test", "", True, False)]
+    event = live_odds.summarize_event({
+        "id": "fixture", "sport_key": "test", "home_team": "Home", "away_team": "Away",
+        "commence_time": "2099-01-01T12:00:00Z",
+        "bookmakers": [book("A", 1.5, NOW.isoformat()), book("B", 1.6, NOW.isoformat())],
+    })
+    scan = Mock(return_value=[event])
+    monkeypatch.setattr(live_odds, "list_sports", lambda *args, **kw: catalog)
+    monkeypatch.setattr(live_odds, "scan_market", scan)
+    app = AppTest.from_file("../pages/live_scanner.py")
+    app.secrets["ODDS_API_KEY"] = "synthetic_for_tests_only"
+    app.run(timeout=30)
+    app.selectbox[0].select(language).run(timeout=30)
+    assert not app.exception
+    app.button[0].click().run(timeout=30)
+    assert not app.exception
+    assert NOW.isoformat() in app.dataframe[0].value.to_string()
+    assert app.dataframe[0].value.shape[0] == 2
+    scan.assert_called_once()
+    scan.reset_mock()
+    scan.return_value = []
+    app.button[0].click().run(timeout=30)
+    assert not app.exception
+    scan.assert_called_once()
