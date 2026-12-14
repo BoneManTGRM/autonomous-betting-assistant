@@ -583,9 +583,12 @@ def apply_fuzzy_updates(ledger: pd.DataFrame | list[dict[str, Any]], results: pd
         marker += '_'
     raw[marker] = range(len(raw))
     locked = filter_locked_proof_rows(raw)
+    if len(locked) != len(raw):
+        return raw.drop(columns=[marker]), {
+            'updated_rows': 0, 'matched_rows': 0, 'unmatched_pending_rows': 0,
+            'reason': 'incomplete_proof_identity_needs_review',
+        }
     result_frame = normalize_results(results)
-    if locked.empty:
-        return pd.DataFrame(), {'updated_rows': 0, 'matched_rows': 0, 'unmatched_pending_rows': 0, 'reason': 'empty_ledger'}
     result_rows = result_frame.to_dict(orient='records')
     rows = []
     retained: dict[int, tuple[dict[str, Any], str]] = {}

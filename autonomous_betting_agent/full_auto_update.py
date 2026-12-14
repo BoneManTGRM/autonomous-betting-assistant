@@ -243,11 +243,11 @@ def _original_row_lookup(frame: pd.DataFrame):
 
 
 def _protect_existing_wins(original: pd.DataFrame, proposed: pd.DataFrame) -> tuple[pd.DataFrame, int]:
-    if original.empty or proposed.empty:
+    if original.empty:
         return proposed, 0
     original_by_key, originals_without_id, ambiguous = _original_row_lookup(original)
-    if ambiguous:
-        # A batch with colliding raw identities cannot safely transfer any receipt.
+    if ambiguous or originals_without_id or len(proposed) != len(original):
+        # A missing or colliding identity cannot safely transfer a receipt.
         return original.copy(), sum(result_status(row) == 'win' for row in original.to_dict(orient='records'))
     rows = []
     protected = 0
@@ -314,13 +314,18 @@ def _should_sync_dashboard(*, actual_changed: int, stats: dict[str, Any], before
 def full_update_and_sync(*, workspace_id: Any = '', api_key_override: str = '', days_from: int = 7, sport_key: str = '') -> tuple[pd.DataFrame, dict[str, Any]]:
     ledger_all = load_persistent_ledger(workspace_id=workspace_id, active_only=False)
     locked = latest_active_list(ledger_all)
-    if locked.empty:
+    if ledger_all.empty:
         return pd.DataFrame(), {'updated_rows': 0, 'actual_changed_rows': 0, 'reason': 'empty_ledger', 'locked_rows': 0}
     _, _, ambiguous = _original_row_lookup(ledger_all)
     if ambiguous:
         return ledger_all.copy(), {
             'updated_rows': 0, 'actual_changed_rows': 0, 'dashboard_synced': False,
             'reason': 'ambiguous_original_identity_needs_review', 'locked_rows': int(len(locked)),
+        }
+    if len(locked) != len(ledger_all):
+        return ledger_all.copy(), {
+            'updated_rows': 0, 'actual_changed_rows': 0, 'dashboard_synced': False,
+            'reason': 'incomplete_proof_identity_needs_review', 'locked_rows': int(len(locked)),
         }
     before_counts = _status_counts(locked)
     results, sport_stats = fetch_completed_scores_for_ledger(locked, api_key=get_api_key(api_key_override), days_from=days_from, sport_key=sport_key)

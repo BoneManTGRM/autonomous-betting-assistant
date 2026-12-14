@@ -1,6 +1,8 @@
 """Small bilingual download panel; never scans, persists, trains or places bets."""
 import json
 from .prediction_capture import capture_predictions
+from .prediction_stage_evidence import read_stage_evidence
+from .pick_hold_store import normalize_workspace_id
 
 TEXT = {
  'en': {
@@ -28,12 +30,16 @@ TEXT = {
 }
 
 
+def _matches_workspace(state, origin_key):
+    return normalize_workspace_id(state.get(origin_key)) == normalize_workspace_id(state.get('aba_test_window_id'))
+
+
 def render_prediction_capture(rows, language='en'):
     import streamlit as st
     t = TEXT.get(language, TEXT['en'])
     st.subheader(t['title'])
     st.caption(t['note'])
-    if rows is None or (isinstance(rows, list) and not rows):
+    if rows is None or (isinstance(rows, list) and not rows) or not _matches_workspace(st.session_state, 'pro_predictor_latest_workspace_id'):
         st.info(t['empty'])
         return
     try:
@@ -56,7 +62,7 @@ def render_prediction_capture(rows, language='en'):
     st.page_link('pages/forward_test_tracker.py', label=t['next'])
 
 
-def render_stage_evidence(snapshot_json, language='en', *, status=None):
+def render_stage_evidence(snapshot_json, language='en', *, status=None, show_rows=False):
     """Display already-captured session bytes; no new clock, scan or history load."""
     import streamlit as st
     es = language == 'es'
@@ -64,24 +70,31 @@ def render_stage_evidence(snapshot_json, language='en', *, status=None):
     st.caption(
         'Instantánea local de todas las filas construidas antes del ranking, después de los filtros de origen. Puede incluir calibración previa. No es toda la población escaneada ni una predicción original autenticada. No cambia el modelo ni el historial.' if es else
         'Local snapshot of all built rows before ranking, after source/build filters. Values may already include calibration. Not the full scanned population or authenticated original predictions. No model or history changes.')
-    if not snapshot_json:
+    if not snapshot_json or not _matches_workspace(st.session_state, 'aba_pre_ranking_workspace_id'):
         if status == 'capture_failed':
             st.warning('La captura completa no fue posible; no hay descarga parcial.' if es else 'Whole-stage capture failed; no partial download is available.')
         else:
             st.info('No hay evidencia de etapa en esta sesión. Este panel no inicia escaneos.' if es else 'No stage evidence in this session. This panel does not start scans.')
         return
     try:
-        snapshot = json.loads(snapshot_json)
-        if snapshot.get('schema') != 'aba-pre-ranking-stage-evidence-v1':
-            raise ValueError('Unknown stage schema')
+        snapshot = read_stage_evidence(snapshot_json)
         route = snapshot['origin_route']
         stamp = snapshot['stage_captured_at']
         count = snapshot['row_count']
         digest = snapshot['content_sha256']
-    except (TypeError, ValueError, KeyError, AttributeError):
+    except (TypeError, ValueError, KeyError, OverflowError, RecursionError):
         st.warning('Evidencia de etapa no disponible.' if es else 'Stage evidence unavailable.')
         return
     st.caption(f'{route} · {stamp} · {count}')
+    if show_rows:
+        ids = [row['fields'].get('provider_event_id') for row in snapshot['rows']]
+        supplied = [value for value in ids if isinstance(value, str) and value.strip()]
+        cols = st.columns(3)
+        cols[0].metric('Filas construidas' if es else 'Built rows', count)
+        cols[1].metric('IDs de evento distintos' if es else 'Distinct event IDs', len(set(supplied)))
+        cols[2].metric('Filas sin ID de texto' if es else 'Rows without text IDs', count - len(supplied))
+        with st.expander('Revisar las filas capturadas' if es else 'Inspect all captured rows'):
+            st.json(snapshot['rows'], expanded=False)
     st.warning(
         'La hora de captura no es la hora de predicción ni de observación de cuotas. Faltan procedencia original, versiones congeladas y reglas/identidades de liquidación. No permite entrenamiento, promoción ni afirmar mejoras.' if es else
         'Capture time is not prediction time or odds-observation time. Original provenance, frozen versions and settlement rules/identities remain missing. No training, promotion or improvement claim is enabled.')

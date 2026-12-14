@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import math
 from typing import Any, Iterable, Mapping, Sequence
 
 BAD_SOURCE_TOKENS = (
     'unavailable', 'missing', 'no odds', 'no_odds', 'api limit', 'limit reached',
     'quota', 'maxed', 'rate limit', 'offline', 'simulated', 'model_only', 'stale',
+    'consensus_average', 'market_average',
 )
 OK_AUDIT_TOKENS = {'', 'pass', 'ok', 'verified', 'live', 'fresh', 'recent', 'nan'}
 
@@ -40,7 +42,7 @@ def safe_float(value: Any) -> float | None:
         parsed = float(text)
     except (TypeError, ValueError):
         return None
-    if parsed != parsed:
+    if not math.isfinite(parsed):
         return None
     return parsed
 
@@ -104,8 +106,18 @@ def fair_odds(model_probability: float | None) -> float | None:
     return 1.0 / model_probability
 
 
+def lacks_sports_support(row: Mapping[str, Any]) -> bool:
+    """Preserve explicit research-only provenance across record and CSV handoffs."""
+    return (
+        str(row.get('sports_analysis_supported', '')).strip().lower() in {'false', 'no', '0', '0.0'}
+        or str(row.get('model_probability_source', '')).strip().lower().startswith('market_baseline')
+    )
+
+
 def odds_source_verified(row: Mapping[str, Any], odds: float | None) -> bool:
-    if odds is None or odds <= 1.0:
+    if odds is None or not math.isfinite(odds) or odds <= 1.0:
+        return False
+    if str(row.get('odds_verified', '')).strip().lower() in {'false', 'no', '0', '0.0'}:
         return False
     source = ' '.join(str(row.get(key, '') or '') for key in ('odds_source', 'bookmaker', 'sportsbook', 'book', 'data_source')).lower()
     if any(token in source for token in BAD_SOURCE_TOKENS):
@@ -127,11 +139,11 @@ def odds_market_fresh(row: Mapping[str, Any], *, max_age_minutes: int = 180) -> 
     try:
         parsed = datetime.fromisoformat(text.replace('Z', '+00:00'))
     except ValueError:
-        return True
+        return False
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
+        return False
     age_seconds = (datetime.now(timezone.utc) - parsed.astimezone(timezone.utc)).total_seconds()
-    return age_seconds <= max_age_minutes * 60
+    return 0 <= age_seconds <= max_age_minutes * 60
 
 
 def assess_value_pick(
@@ -155,7 +167,16 @@ def assess_value_pick(
     verified = odds_source_verified(row, odds)
     fresh = odds_market_fresh(row, max_age_minutes=max_age_minutes)
 
-    if odds is None or not verified:
+    if lacks_sports_support(row):
+        # A quote and its own implied probability are one market observation.
+        # Keep plausible prices in research rankings without endorsing a play.
+        color = 'YELLOW' if (fresh and edge is not None and ev is not None
+                             and model_prob >= min_confidence and (edge > -0.025 or ev > -0.025)) else 'DATA WARNING'
+        recommendation = 'WATCHLIST'
+        reason = 'independent_sports_analysis_required'
+        verified = False
+        fresh = False
+    elif odds is None or not verified:
         color = 'DATA WARNING'
         recommendation = 'DATA WARNING'
         reason = 'missing_or_unverified_odds'
@@ -226,6 +247,8 @@ def all_red_diagnostic(assessments: Iterable[ValueAssessment]) -> str:
         return 'market_data_missing'
     if any(item.color == 'GREEN' for item in items):
         return 'positive_ev_available'
+    if all(item.reason == 'independent_sports_analysis_required' for item in items):
+        return 'independent_sports_analysis_required'
     if all(item.color == 'DATA WARNING' for item in items):
         return 'market_data_missing_or_stale'
     if any(item.reason == 'likely_but_price_not_good_enough' for item in items):

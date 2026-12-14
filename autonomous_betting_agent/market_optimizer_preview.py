@@ -5,11 +5,15 @@ import hashlib
 import io
 import itertools
 import json
+import math
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
 from autonomous_betting_agent.row_normalizer import safe_text
+from .market_quote import SUPPORTED_MARKETS, TRUE, market_name, number, probability, review_quote, selection_key, utc_time
+from .report_public_quality import first_value
+from .security import escape_csv_formula_value
 
 SCHEMA_VERSION = "market_optimizer_preview_v1"
 PREVIEW_ONLY = "PREVIEW ONLY"
@@ -23,21 +27,7 @@ HIGH = "HIGH"
 DO_NOT_USE = "DO NOT USE"
 FORBIDDEN = "FORBIDDEN"
 
-SUPPORTED_MARKETS = {
-    "moneyline",
-    "ganador",
-    "spread",
-    "handicap",
-    "total",
-    "over_under",
-    "team_total",
-    "both_teams_to_score",
-    "double_chance",
-    "draw_no_bet",
-    "first_half",
-    "second_half",
-    "player_prop",
-}
+CHAIN_EVENT_LIMIT = 24
 
 
 def _now() -> str:
@@ -94,44 +84,23 @@ def csv_from_rows(rows: Sequence[Mapping[str, Any]]) -> str:
 
 
 def safe_float(value: Any) -> float | None:
-    if value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    text = _text(value).replace("%", "").replace(",", "")
-    if not text:
-        return None
-    try:
-        number = float(text)
-    except ValueError:
-        return None
-    if "%" in _text(value) or number > 1.0 and any(key in _text(value).lower() for key in ("prob", "confidence", "edge")):
-        return number / 100.0
-    return number
-
-
-def probability(value: Any) -> float | None:
-    raw = safe_float(value)
-    if raw is None:
-        return None
-    if raw > 1.0:
-        raw = raw / 100.0
-    if raw < 0 or raw > 1:
-        return None
-    return raw
+    text = _text(value).replace(",", "")
+    parsed = number(text.removesuffix("%"))
+    return parsed / 100 if text.endswith("%") and parsed is not None else parsed
 
 
 def decimal_odds(row: Mapping[str, Any]) -> float | None:
-    for key in ("decimal_odds", "odds_decimal", "best_decimal_odds", "odds"):
-        value = safe_float(row.get(key))
-        if value and value > 1.0:
-            return value
-    american = safe_float(row.get("american_odds") or row.get("odds_american"))
-    if american is None or american == 0:
+    prices = [number(row[k]) for k in ("decimal_odds", "decimal_price", "odds_decimal", "odds_at_pick",
+              "current_price", "verified_price", "quote_price", "odds") if _text(row.get(k))]
+    if prices:
+        price = prices[0]
+        if price is None or price <= 1 or any(other != price for other in prices):
+            return None
+        return price
+    american = number(first_value(row, "american_odds", "odds_american"))
+    if american is None or abs(american) < 100:
         return None
-    if american > 0:
-        return round(1.0 + american / 100.0, 6)
-    return round(1.0 + 100.0 / abs(american), 6)
+    return round(1.0 + (american / 100.0 if american > 0 else 100.0 / abs(american)), 6)
 
 
 def implied_probability(dec_odds: float | None) -> float | None:
@@ -141,54 +110,41 @@ def implied_probability(dec_odds: float | None) -> float | None:
 
 
 def market_type(row: Mapping[str, Any]) -> str:
-    text = _text(row.get("market_type") or row.get("market") or row.get("bet_type") or row.get("type")).lower().replace(" ", "_").replace("-", "_")
-    return text or "unknown"
+    return market_name(first_value(row, "market_type", "market", "bet_type", "selected_market", "type"))
 
 
 def event_key(row: Mapping[str, Any]) -> str:
-    for key in ("event_id", "event_key", "game_id", "match_id"):
-        value = _text(row.get(key))
-        if value:
-            return value
-    event = _text(row.get("event") or row.get("matchup") or row.get("game") or row.get("teams"))
-    start = _text(row.get("start_time") or row.get("commence_time") or row.get("date"))
-    return stable_hash("event", {"event": event, "start": start}, 16)
+    # A generated ID from a display label cannot verify an observed price.
+    return first_value(row, "event_id", "manual_event_id", "provider_event_id", "game_id", "match_id")
 
 
 def selection(row: Mapping[str, Any]) -> str:
-    return _text(row.get("selection") or row.get("pick") or row.get("team") or row.get("outcome"))
+    return first_value(row, "selection", "pick", "prediction", "selected_pick", "outcome")
 
 
 def sportsbook(row: Mapping[str, Any]) -> str:
-    return _text(row.get("sportsbook") or row.get("book") or row.get("bookmaker") or row.get("site")) or "unknown"
+    return first_value(row, "sportsbook", "book", "bookmaker", "site") or "unknown"
 
 
 def calibrated_probability(row: Mapping[str, Any]) -> float | None:
-    for key in ("calibrated_probability", "calibrated_prob", "model_probability", "model_prob", "confidence", "probability"):
-        value = probability(row.get(key))
-        if value is not None:
-            return value
-    return None
+    return probability(first_value(row, "calibrated_probability", "calibrated_prob", "model_probability", "model_prob"))
 
 
 def raw_model_probability(row: Mapping[str, Any]) -> float | None:
-    for key in ("model_probability", "model_prob", "confidence", "probability"):
-        value = probability(row.get(key))
-        if value is not None:
-            return value
-    return None
+    return probability(first_value(row, "model_probability", "model_prob"))
 
 
 def fair_odds(prob: float | None) -> float | None:
     if prob is None or prob <= 0:
         return None
-    return round(1.0 / prob, 6)
+    return round(1.0 / prob, 6) if math.isfinite(1.0 / prob) else None
 
 
 def min_playable_odds(prob: float | None, margin: float = 0.02) -> float | None:
     if prob is None or prob <= margin:
         return None
-    return round(1.0 / (prob - margin), 6)
+    # A playable price also needs the optimizer's 5% EV threshold.
+    return math.ceil(max(1.0 / (prob - margin), 1.05 / prob) * 1_000_000) / 1_000_000
 
 
 def ev(prob: float | None, dec_odds: float | None) -> float | None:
@@ -211,7 +167,9 @@ def odds_band(dec_odds: float | None) -> str:
 
 def is_stale(row: Mapping[str, Any]) -> bool:
     text = " ".join(_text(row.get(key)).lower() for key in ("stale", "line_status", "market_status", "status", "notes"))
-    return "stale" in text or "closed" in text or "suspended" in text
+    return any(_text(row.get(k)).lower() in TRUE for k in ("stale", "stale_line")) or any(
+        token in text for token in ("stale", "closed", "suspended")
+    )
 
 
 def historical_segment_risk(row: Mapping[str, Any], history_rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -254,23 +212,64 @@ def historical_segment_risk(row: Mapping[str, Any], history_rows: Sequence[Mappi
     return {"sample_size": sample, "win_rate": round(win_rate, 6) if win_rate is not None else None, "avg_clv": round(avg_clv, 6) if avg_clv is not None else None, "profit_sum": round(profit_sum, 6) if profit_sum is not None else None, "segment_risk_score": round(risk_score, 6), "segment_risk_reasons": reasons}
 
 
-def score_market_row(row: Mapping[str, Any], history_rows: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
+def score_market_row(row: Mapping[str, Any], history_rows: Sequence[Mapping[str, Any]] | None = None, *, now: datetime | None = None) -> dict[str, Any]:
     dec = decimal_odds(row)
     implied = implied_probability(dec)
     model_prob = raw_model_probability(row)
-    cal_prob = calibrated_probability(row)
-    selected_prob = cal_prob if cal_prob is not None else model_prob
+    selected_prob = calibrated_probability(row)
     raw_edge = round(model_prob - implied, 6) if model_prob is not None and implied is not None else None
     cal_edge = round(selected_prob - implied, 6) if selected_prob is not None and implied is not None else None
     row_ev = ev(selected_prob, dec)
     fair = fair_odds(selected_prob)
     target = min_playable_odds(selected_prob)
+    if target and model_prob and model_prob < selected_prob:
+        # Both the raw model and any calibrated estimate must support this price.
+        raw_threshold = 1_000_000 / model_prob
+        if math.isfinite(raw_threshold):
+            target = max(target, (math.floor(raw_threshold) + 1) / 1_000_000)
     mtype = market_type(row)
     stale = is_stale(row)
     unsupported = mtype not in SUPPORTED_MARKETS
     missing_context = selected_prob is None or dec is None or not selection(row)
     segment = historical_segment_risk(row, history_rows or [])
-    blockers: list[str] = []
+    scored = {
+        "event_id": event_key(row), "event": first_value(row, "event", "matchup", "game"),
+        "sport": _text(row.get("sport")), "league": _text(row.get("league")),
+        "sportsbook": sportsbook(row), "market_type": mtype, "selection": selection(row),
+        "decimal_odds": dec, "model_probability": model_prob, "calibrated_probability": selected_prob,
+        "calibrated_edge": cal_edge, "ev": row_ev,
+    }
+    evidence, blockers = review_quote(row, scored, now or datetime.now(timezone.utc))
+    stale |= any("fresh price" in reason for reason in blockers)
+    supplied_minimum = _text(row.get("minimum_playable_odds"))
+    if supplied_minimum:
+        minimum = number(supplied_minimum)
+        if minimum is None or minimum <= 1:
+            blockers.append("invalid minimum price")
+        elif target is not None:
+            target = max(target, minimum)
+    # Never upgrade a declined or watch-only source when rescoring an import.
+    source_action = first_value(row, "final_action", "source_action", "final_recommendation").upper()
+    for key in ("final_action", "source_action", "final_recommendation", "personal_action"):
+        supplied = _text(row.get(key)).upper()
+        if supplied and supplied not in {PLAYABLE_VALUE, "BET"}:
+            source_action = supplied
+            if supplied not in {WATCH_ONLY, "WATCH", WAIT_FOR_BETTER_ODDS}:
+                break
+    if source_action and source_action not in {PLAYABLE_VALUE, "BET", WATCH_ONLY, "WATCH", WAIT_FOR_BETTER_ODDS}:
+        blockers.append("source declined this selection")
+    duplicate = _text(row.get("duplicate_quote")).lower() in TRUE
+    if duplicate:
+        blockers.append("duplicate sportsbook quote")
+    if _text(row.get("unsupported_market")).lower() in TRUE:
+        blockers.append("source rejected market")
+    if model_prob is not None and implied is not None and model_prob <= implied:
+        blockers.append("raw model does not support price")
+    if any(_text(row.get(key)).upper() == DO_NOT_USE for key in ("risk_level", "risk_class", "risk_label")):
+        blockers.append("source risk exclusion")
+    if _text(row.get("blockers")) not in {"", "[]", "()"} and source_action != WAIT_FOR_BETTER_ODDS:
+        blockers.append("unresolved source blockers")
+    has_hard_block = bool(blockers or missing_context or unsupported or stale or segment["segment_risk_score"] >= 0.4)
     if missing_context:
         blockers.append("missing probability, odds, or selection")
     if unsupported:
@@ -300,8 +299,12 @@ def score_market_row(row: Mapping[str, Any], history_rows: Sequence[Mapping[str,
         market_quality -= 0.4
     market_quality = round(market_quality, 6)
 
-    if blockers:
-        action = NO_PLAY if any("missing" in item or "unsupported" in item or "stale" in item or "historical" in item for item in blockers) else WAIT_FOR_BETTER_ODDS
+    if has_hard_block:
+        action = NO_PLAY
+    elif blockers or source_action == WAIT_FOR_BETTER_ODDS:
+        action = WAIT_FOR_BETTER_ODDS
+    elif source_action in {WATCH_ONLY, "WATCH"}:
+        action = WATCH_ONLY
     elif row_ev is not None and row_ev >= 0.05 and selected_prob is not None and selected_prob >= 0.52:
         action = PLAYABLE_VALUE
     elif row_ev is not None and row_ev > 0:
@@ -316,6 +319,12 @@ def score_market_row(row: Mapping[str, Any], history_rows: Sequence[Mapping[str,
     else:
         risk_level = HIGH
 
+    source_risk = first_value(row, "risk_level", "risk_class").upper()
+    if source_risk and source_risk not in {LOW, MEDIUM}:
+        risk_level = HIGH
+    elif source_risk == MEDIUM and risk_level == LOW:
+        risk_level = MEDIUM
+
     stake_fraction = 0.0
     if action == PLAYABLE_VALUE and row_ev is not None and dec is not None and dec > 1:
         kelly = row_ev / (dec - 1)
@@ -323,20 +332,11 @@ def score_market_row(row: Mapping[str, Any], history_rows: Sequence[Mapping[str,
 
     return {
         "market_id": stable_hash("market", row, 16),
-        "event_id": event_key(row),
-        "event": _text(row.get("event") or row.get("matchup") or row.get("game")),
-        "sport": _text(row.get("sport")),
-        "league": _text(row.get("league")),
-        "sportsbook": sportsbook(row),
-        "market_type": mtype,
-        "selection": selection(row),
-        "decimal_odds": dec,
+        "duplicate_quote": duplicate,
+        **scored,
+        **evidence,
         "implied_probability": round(implied, 6) if implied is not None else None,
-        "model_probability": model_prob,
-        "calibrated_probability": selected_prob,
         "raw_edge": raw_edge,
-        "calibrated_edge": cal_edge,
-        "ev": row_ev,
         "fair_odds": fair,
         "minimum_playable_odds": target,
         "needed_odds": target if action == WAIT_FOR_BETTER_ODDS else None,
@@ -378,16 +378,69 @@ def explain_failure(blockers: Sequence[str], risk_level: str, segment: Mapping[s
     return "; ".join(dict.fromkeys(parts)) or "Could fail if model probability is miscalibrated or market price moves against the pick."
 
 
+def contract_key(row: Mapping[str, Any]) -> tuple[str, ...]:
+    """Price comparisons require the same participant, side, stat and exact line."""
+    return tuple(_text(row.get(k)).casefold() for k in (
+        "event_id", "sport", "market_type", "line", "player", "prop_name", "team"
+    )) + (selection_key(row),)
+
+
+def _exclude(row: dict[str, Any], reason: str) -> None:
+    row["blockers"].append(reason)
+    row.update(final_action=NO_PLAY, chain_eligible=False, suggested_stake_fraction=0.0, why_fail=reason)
+
+
+def reconcile_quotes(rows: Sequence[dict[str, Any]]) -> None:
+    """Apply updates before ranking so an older price cannot survive a worse replacement."""
+    by_book = defaultdict(list)
+    for row in rows:
+        if not row["duplicate_quote"]:
+            by_book[contract_key(row), sportsbook(row).casefold()].append(row)
+    current = defaultdict(list)
+    for (contract, _), offers in by_book.items():
+        timed = [(utc_time(r["price_timestamp"]), r) for r in offers if r["price_timestamp"]]
+        if not timed:
+            continue
+        latest = max(stamp for stamp, _ in timed)
+        newest = []
+        for timestamp, offer in timed:
+            if timestamp != latest:
+                _exclude(offer, "superseded sportsbook quote")
+            else:
+                newest.append(offer)
+        signature = {(r["decimal_odds"], r["model_probability"], r["calibrated_probability"],
+                      r["event_start_utc"], r["final_action"], r["risk_level"], r["minimum_playable_odds"])
+                     for r in newest}
+        if len(signature) > 1:
+            for offer in newest:
+                _exclude(offer, "conflicting simultaneous sportsbook quotes")
+            continue
+        for offer in newest[1:]:
+            offer["duplicate_quote"] = True
+            _exclude(offer, "duplicate sportsbook quote")
+        if newest[0]["final_action"] != NO_PLAY:
+            current[contract].append(newest[0])
+    for offers in current.values():
+        if len({(r["event_start_utc"], r["model_probability"], r["calibrated_probability"]) for r in offers}) > 1:
+            for offer in offers:
+                _exclude(offer, "inconsistent event start or model across books")
+
+
 def group_best_books(scored_rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
-    for row in scored_rows or []:
-        groups[(str(row.get("event_id")), str(row.get("market_type")), str(row.get("selection")))].append(dict(row))
+    groups = defaultdict(list)
+    for row in scored_rows:
+        if row["final_action"] != NO_PLAY:
+            groups[contract_key(row)].append(row)
     best = []
-    for (event_id, mtype, pick), rows in groups.items():
-        ranked = sorted(rows, key=lambda item: (float(item.get("decimal_odds") or 0), float(item.get("market_quality_score") or -999)), reverse=True)
-        top = ranked[0]
-        best.append({"event_id": event_id, "market_type": mtype, "selection": pick, "best_sportsbook": top.get("sportsbook"), "best_decimal_odds": top.get("decimal_odds"), "book_count": len({row.get("sportsbook") for row in rows}), "market_id": top.get("market_id")})
-    return sorted(best, key=lambda row: (str(row.get("event_id")), str(row.get("market_type")), str(row.get("selection"))))
+    for rows in groups.values():
+        top = max(rows, key=lambda item: (item["final_action"] == PLAYABLE_VALUE, item["decimal_odds"]))
+        best.append({
+            **{k: top.get(k) for k in ("event_id", "market_type", "selection", "line", "player", "prop_name",
+                                      "team", "market_id", "price_timestamp", "expires_at_utc", "final_action")},
+            "best_sportsbook": top["sportsbook"], "best_decimal_odds": top["decimal_odds"],
+            "book_count": len({sportsbook(r).casefold() for r in rows}),
+        })
+    return sorted(best, key=contract_key)
 
 
 def build_avoid_list(scored_rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -419,7 +472,15 @@ def build_avoid_list(scored_rows: Sequence[Mapping[str, Any]]) -> list[dict[str,
 
 
 def chain_preview(scored_rows: Sequence[Mapping[str, Any]], max_legs: int = 3) -> list[dict[str, Any]]:
-    eligible = [dict(row) for row in scored_rows or [] if row.get("chain_eligible")]
+    # O(n³) on an unbounded scan is prohibitive. Keep the highest-EV option
+    # per event and explicitly limit this non-actionable illustration.
+    best_by_event = {}
+    for row in scored_rows:
+        if row.get("chain_eligible") and row.get("final_action") == PLAYABLE_VALUE:
+            key = _text(row.get("event_id")).casefold()
+            if key and (key not in best_by_event or row["ev"] > best_by_event[key]["ev"]):
+                best_by_event[key] = row
+    eligible = sorted(best_by_event.values(), key=lambda row: row["ev"], reverse=True)[:CHAIN_EVENT_LIMIT]
     chains: list[dict[str, Any]] = []
     for leg_count in (2, 3):
         if leg_count > max_legs:
@@ -453,7 +514,10 @@ def chain_preview(scored_rows: Sequence[Mapping[str, Any]], max_legs: int = 3) -
             else:
                 risk_class = HIGH
             chains.append({
-                "chain_id": stable_hash("chain", combo, 16),
+                "chain_id": stable_hash("chain", [leg.get("market_id") for leg in combo], 16),
+                "pricing_source": "synthetic product, independent legs assumed",
+                "actionable": False,
+                "quote_status": "watch only; exact combined quote and joint model required",
                 "leg_count": leg_count,
                 "events": event_ids,
                 "markets": [row.get("market_type") for row in combo],
@@ -494,7 +558,8 @@ def sanitize_client_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, An
         "sportsbook",
         "market_type",
         "selection",
-        "decimal_odds",
+        "decimal_odds", "price_timestamp", "expires_at_utc", "event_start_utc",
+        "line", "team", "player", "prop_name", "verification_method",
         "calibrated_probability",
         "calibrated_edge",
         "ev",
@@ -507,6 +572,7 @@ def sanitize_client_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, An
         "why_value",
         "why_fail",
         "avoid_reasons",
+        "pricing_source", "actionable", "quote_status",
         "combined_decimal_odds",
         "combined_probability",
         "combined_ev",
@@ -524,7 +590,9 @@ def build_market_optimizer_preview(
 ) -> dict[str, Any]:
     markets = [dict(row) for row in market_rows or []]
     history = [dict(row) for row in history_rows or []]
-    scored = [score_market_row(row, history) for row in markets]
+    now = datetime.now(timezone.utc)
+    scored = [score_market_row(row, history, now=now) for row in markets]
+    reconcile_quotes(scored)
     scored = sorted(scored, key=lambda row: (row.get("final_action") == PLAYABLE_VALUE, float(row.get("ev") or -999), float(row.get("market_quality_score") or -999)), reverse=True)
     best_books = group_best_books(scored)
     avoid = build_avoid_list(scored)
@@ -554,6 +622,7 @@ def build_market_optimizer_preview(
         "best_book_rows": best_books,
         "avoid_list": avoid,
         "chain_builder_rows": chains,
+        "chain_event_limit": CHAIN_EVENT_LIMIT,
         "marco_mode": marco_mode(scored, avoid, chains),
         "safety_gates": {
             "live_wager_execution": FORBIDDEN,
@@ -581,20 +650,27 @@ def export_market_optimizer_json(report: Mapping[str, Any]) -> str:
     return json.dumps(_safe(report), sort_keys=True, indent=2)
 
 
+def _export_rows(rows: Sequence[Mapping[str, Any]]) -> str:
+    return csv_from_rows([
+        {key: escape_csv_formula_value(value) if isinstance(value, str) else value for key, value in row.items()}
+        for row in rows
+    ])
+
+
 def export_market_hunter_csv(report: Mapping[str, Any]) -> str:
-    return csv_from_rows(report.get("market_hunter_rows") or [])
+    return _export_rows(report.get("market_hunter_rows") or [])
 
 
 def export_best_books_csv(report: Mapping[str, Any]) -> str:
-    return csv_from_rows(report.get("best_book_rows") or [])
+    return _export_rows(report.get("best_book_rows") or [])
 
 
 def export_avoid_list_csv(report: Mapping[str, Any]) -> str:
-    return csv_from_rows(report.get("avoid_list") or [])
+    return _export_rows(report.get("avoid_list") or [])
 
 
 def export_chain_builder_csv(report: Mapping[str, Any]) -> str:
-    return csv_from_rows(report.get("chain_builder_rows") or [])
+    return _export_rows(report.get("chain_builder_rows") or [])
 
 
 def export_marco_mode_json(report: Mapping[str, Any]) -> str:

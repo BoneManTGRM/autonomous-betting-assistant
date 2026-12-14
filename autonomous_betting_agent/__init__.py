@@ -68,33 +68,6 @@ class AutonomousBettingAgent:
         )
 
 
-def _install_price_normalizer() -> None:
-    try:
-        from dataclasses import replace
-        from . import live_odds
-    except Exception:
-        return
-    if getattr(live_odds, '_aba_price_normalizer_v1', False):
-        return
-    original = live_odds.summarize_event
-
-    def normalized_summary(event):
-        summary = original(event)
-        if summary is None:
-            return None
-        rows = []
-        for outcome in summary.outcomes:
-            try:
-                avg = float(outcome.average_price)
-            except (TypeError, ValueError):
-                avg = None
-            rows.append(replace(outcome, best_price=avg, best_bookmaker='consensus_average') if avg is not None and avg > 1.0 else outcome)
-        return replace(summary, outcomes=rows)
-
-    live_odds.summarize_event = normalized_summary
-    live_odds._aba_price_normalizer_v1 = True
-
-
 def _install_adaptive_learning_area_key_normalizer() -> None:
     try:
         from . import adaptive_learning
@@ -259,18 +232,6 @@ def _install_result_grade_aliases() -> None:
     extra_aliases = ['verified_outcome', 'verified_result_status', 'grade', 'final_grade', 'proof_grade', 'pick_grade', 'row_grade', 'result_grade', 'manual_grade']
     rn.ALIASES['result_status'] = tuple(dict.fromkeys(extra_aliases + aliases))
     rn.RESULT_MAP.update({'ungraded': 'pending', 'not_graded': 'pending', 'not graded': 'pending'})
-    if getattr(rn, '_aba_pending_raw_proof_guard_v1', False):
-        return
-
-    def protected_needs_synthetic_proof(row):
-        if rn.safe_text(row.get('proof_id')) and rn.safe_text(row.get('locked_at_utc')):
-            return False
-        status = rn.result_status(row)
-        ready = rn.safe_text(row.get('lock_ready')).lower() in {'true', '1', 'yes', 'y', 'pass', 'ok'}
-        return ready or status in {'win', 'loss', 'void'}
-
-    rn._needs_synthetic_proof = protected_needs_synthetic_proof
-    rn._aba_pending_raw_proof_guard_v1 = True
 
 
 def _install_final_enriched_report_rows() -> None:
@@ -294,86 +255,6 @@ def _install_final_enriched_report_rows() -> None:
     live._aba_final_enriched_report_rows_v1 = True
 
 
-def _install_proof_ledger_source_priority_guard() -> None:
-    try:
-        import pandas as pd
-        from . import commercial_platform_tools as cpt
-        from .row_normalizer import result_status
-    except Exception:
-        return
-    if getattr(cpt, '_aba_proof_ledger_truth_source_v4', False):
-        return
-
-    def _as_frame(value):
-        if isinstance(value, pd.DataFrame):
-            return value.copy()
-        if value is None:
-            return pd.DataFrame()
-        try:
-            return pd.DataFrame(value)
-        except Exception:
-            return pd.DataFrame()
-
-    def _resolved_count(value) -> int:
-        frame = _as_frame(value)
-        if frame.empty:
-            return 0
-        count = 0
-        for row in frame.to_dict('records'):
-            if result_status(row) in {'win', 'loss', 'void'}:
-                count += 1
-        return count
-
-    def _read_disk(path=None, workspace_id=''):
-        disk = pd.DataFrame()
-        try:
-            p = cpt.persistent_ledger_path(workspace_id, path)
-            if p.exists():
-                disk = pd.read_csv(p)
-        except Exception:
-            pass
-        return disk
-
-    def protected_load_persistent_ledger(path=None, workspace_id='', active_only=True):
-        disk = _read_disk(path=path, workspace_id=workspace_id)
-        held_locked = cpt.load_held_rows(cpt.LOCKED_STORE_KEY, workspace_id)
-        held_refresh = cpt.load_held_rows(cpt.REFRESH_STORE_KEY, workspace_id)
-        session_locked = []
-        session_refresh = []
-        try:
-            import streamlit as st
-            session_locked = st.session_state.get(cpt.LOCKED_STORE_KEY, []) or []
-            session_refresh = st.session_state.get(cpt.REFRESH_STORE_KEY, []) or []
-        except Exception:
-            pass
-        return cpt.merge_ledgers(disk, held_locked, held_refresh, session_locked, session_refresh, active_only=active_only)
-
-    def protected_save_persistent_ledger(frame, path=None, workspace_id=''):
-        incoming = cpt.filter_locked_proof_rows(frame)
-        if incoming.empty:
-            return pd.DataFrame()
-        existing = protected_load_persistent_ledger(path=path, workspace_id=workspace_id, active_only=False)
-        if not existing.empty and _resolved_count(existing) > 0 and _resolved_count(incoming) == 0:
-            out = existing
-        else:
-            out = cpt.merge_ledgers(existing, incoming, active_only=False) if not existing.empty else incoming
-        rows = out.to_dict('records')
-        cpt.save_held_rows(cpt.LOCKED_STORE_KEY, rows, workspace_id)
-        cpt.save_held_rows(cpt.REFRESH_STORE_KEY, rows, workspace_id)
-        try:
-            p = cpt.persistent_ledger_path(workspace_id, path)
-            cpt.ensure_data_dir(p)
-            out.to_csv(p, index=False)
-        except Exception:
-            pass
-        return out
-
-    cpt.load_persistent_ledger = protected_load_persistent_ledger
-    cpt.save_persistent_ledger = protected_save_persistent_ledger
-    cpt._aba_proof_ledger_truth_source_v4 = True
-
-
-_install_price_normalizer()
 _install_adaptive_learning_area_key_normalizer()
 _install_magazine_renderer_patches()
 _install_mexico_spanish_terms()
@@ -382,4 +263,3 @@ _install_magazine_dynamic_sources_and_autosizer()
 _install_weather_compaction_patch()
 _install_result_grade_aliases()
 _install_final_enriched_report_rows()
-_install_proof_ledger_source_priority_guard()

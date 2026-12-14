@@ -71,6 +71,10 @@ def add_profit_guard(frame: pd.DataFrame) -> pd.DataFrame:
         if a.color in {'YELLOW', 'RED'} else 'Confidence, edge, and EV agree after safety checks.'
         for a in assessments
     ]
+    research = out['reason_for_color'].eq('independent_sports_analysis_required')
+    out.loc[research, 'better_price_needed'] = ''
+    out.loc[research, 'confidence_edge_explanation'] = 'Research only. An independent sports forecast is required.'
+    out.loc[research, 'market_freshness_status'] = 'observation_time_unavailable'
     out['all_red_diagnostic'] = diagnostic
 
     status = pd.Series('research_only', index=out.index, dtype='object')
@@ -83,6 +87,7 @@ def add_profit_guard(frame: pd.DataFrame) -> pd.DataFrame:
     price_safety = odds.between(1.05, 5.00, inclusive='both')
     status.loc[~price_safety & out['value_color'].ne('DATA WARNING')] = 'reject_price_safety'
 
+    status.loc[research] = 'research_only'
     out['profit_guard_status'] = status
     out['profit_green_ok'] = out['value_color'].eq('GREEN') & price_safety
     out['profit_watchlist_ok'] = out['value_color'].isin({'GREEN', 'YELLOW'}) & price_safety
@@ -108,10 +113,10 @@ def add_profit_guard(frame: pd.DataFrame) -> pd.DataFrame:
     lane.loc[out['profit_elite_ok'].astype(bool)] = 'elite_positive_ev'
     lane.loc[out['value_color'].eq('RED')] = 'blocked_negative_ev'
     lane.loc[out['value_color'].eq('DATA WARNING')] = 'blocked_data_warning'
+    lane.loc[research] = 'research_volume'
     out['profit_lane'] = lane
 
     stake = pd.Series(0.0, index=out.index, dtype='float64')
-    stake.loc[out['value_color'].eq('YELLOW')] = 0.05
     stake.loc[out['profit_official_ok'].astype(bool)] = 0.10
     stake.loc[out['profit_elite_ok'].astype(bool)] = 0.15
     out['suggested_stake_units'] = stake
@@ -140,7 +145,10 @@ def filter_profit_guard(frame: pd.DataFrame, mode: str) -> pd.DataFrame:
     if text.startswith('research'):
         return frame
     if text.startswith('volume'):
-        return frame[frame.get('profit_volume_safe', pd.Series(True, index=frame.index)).astype(bool)]
+        # Explicitly unsupported forecasts may be ranked here for observation
+        # without acquiring any verified, official or actionable flags.
+        research = frame['profit_guard_status'].eq('research_only') & _flag(frame, 'profit_watchlist_ok')
+        return frame[_flag(frame, 'profit_volume_safe') | research]
     if text.startswith('balanced'):
         return frame[frame.get('profit_balanced_ok', pd.Series(True, index=frame.index)).astype(bool)]
     if text.startswith('official'):

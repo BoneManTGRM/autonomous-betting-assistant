@@ -9,6 +9,7 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
+from autonomous_betting_agent.commercial_platform_tools import normalize_workspace_id, session_rows, workspace_rows
 from autonomous_betting_agent.fresh_odds_slate_builder import (
     build_slate_rows_from_payload,
     fetch_the_odds_api_payload,
@@ -174,18 +175,25 @@ def _ready_csv_rows(frame: pd.DataFrame) -> list[dict[str, Any]]:
     return out.to_dict("records")
 
 
+def scoped_slate(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    scoped = workspace_rows(rows, workspace)
+    if len(scoped) != len(rows):
+        st.error("El archivo pertenece a otro espacio." if LANG == "es" else "File belongs to another workspace.")
+        st.stop()
+    return scoped.assign(test_window_id=workspace).to_dict("records")
+
+
 def send_forward(rows: list[dict[str, Any]]) -> None:
-    for key in ["fresh_odds_slate_builder_rows", "pro_predictor_latest_rows", "pro_predictor_high_confidence_rows", "odds_lock_pro_candidate_rows", "ara_latest_predictions", "public_proof_dashboard_refresh_rows"]:
+    rows = scoped_slate(rows)
+    # New odds are candidates, never a refreshed proof ledger.
+    for key in ("fresh_odds_slate_builder_rows", "pro_predictor_latest_rows", "pro_predictor_high_confidence_rows",
+                "odds_lock_pro_candidate_rows", "ara_latest_predictions"):
         st.session_state[key] = rows
-    try:
-        workspace = str(st.session_state.get("aba_test_window_id") or "test_01")
-        for key in ["fresh_odds_slate_builder_rows", "pro_predictor_latest_rows", "pro_predictor_high_confidence_rows", "odds_lock_pro_candidate_rows", "ara_latest_predictions"]:
-            save_held_rows(key, rows, workspace)
-            save_held_rows(key, rows, "test_01")
-    except Exception:
-        pass
+        save_held_rows(key, rows, workspace)
+    st.session_state["ara_latest_predictions_source"] = "Fresh Odds Slate Builder"
 
 
+workspace = normalize_workspace_id(st.session_state.get("aba_test_window_id") or "test_01")
 st.title(t("title"))
 st.caption(t("caption"))
 st.info(t("quick_start"))
@@ -216,13 +224,13 @@ if st.button(t("fetch_button"), type="primary"):
             rows = []
             for market in [item.strip() for item in markets.split(",") if item.strip()]:
                 rows.extend(normalize_the_odds_api_events(payload, sport=sport_key, market=market, bookmaker_filter=bookmakers))
-            st.session_state["fresh_odds_slate_builder_rows"] = rows
+            st.session_state["fresh_odds_slate_builder_rows"] = scoped_slate(rows)
             st.success(f"Fetched rows: {len(rows)}") if rows else st.warning("API returned no usable rows for the selected settings.")
         except Exception as exc:
             st.error(f"Fresh odds fetch failed: {type(exc).__name__}: {str(exc)[:220]}")
 
 with st.expander(t("csv_import"), expanded=True):
-    csv_upload = st.file_uploader(t("csv_upload"), type=["csv"], key="fosb_predictor_csv_upload")
+    csv_upload = st.file_uploader(t("csv_upload"), type=["csv"], key=f"fosb_predictor_csv_upload_{workspace}")
     if csv_upload is not None:
         try:
             rows = _ready_csv_rows(pd.read_csv(csv_upload))
@@ -234,15 +242,15 @@ with st.expander(t("csv_import"), expanded=True):
 with st.expander(t("manual"), expanded=False):
     st.caption("Use this only when another tool already gave you a raw API response file.")
     api_name = st.selectbox(t("api_name"), ["The Odds API", "SportsDataIO"], index=0)
-    upload = st.file_uploader(t("upload"), type=["json"])
+    upload = st.file_uploader(t("upload"), type=["json"], key=f"fosb_upload_{workspace}")
     if upload is not None:
         try:
             rows = build_slate_rows_from_payload(api_name, _load_json_upload(upload), sport="", market="")
-            st.session_state["fresh_odds_slate_builder_rows"] = rows
+            st.session_state["fresh_odds_slate_builder_rows"] = scoped_slate(rows)
         except Exception as exc:
             st.error(f"JSON upload failed: {type(exc).__name__}: {str(exc)[:220]}")
 
-rows = rows or st.session_state.get("fresh_odds_slate_builder_rows", []) or []
+rows = rows or session_rows(st.session_state, "fresh_odds_slate_builder_rows", workspace).to_dict("records")
 frame = pd.DataFrame(rows)
 summary = slate_builder_summary(rows)
 show_table(t("summary"), summary)

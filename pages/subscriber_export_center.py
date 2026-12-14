@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import json
+from functools import partial
 
-import pandas as pd
 import streamlit as st
 
 from autonomous_betting_agent.commercial_platform_tools import normalize_workspace_id
-from autonomous_betting_agent.row_normalizer import safe_text
+from autonomous_betting_agent.security import sanitize_filename
 from autonomous_betting_agent.sidebar_nav import render_app_sidebar
+from autonomous_betting_agent.local_access import require_streamlit_access
 from autonomous_betting_agent.subscriber_export_center import (
+    BLOCKED, READY,
     build_subscriber_export_center_from_text,
+    csv_from_rows,
     export_admin_dashboard_json,
     export_client_safe_rows_csv,
     export_export_checks_csv,
@@ -19,75 +22,188 @@ from autonomous_betting_agent.subscriber_export_center import (
     export_plan_distribution_csv,
     export_risk_distribution_csv,
     export_subscriber_export_center_json,
+    export_subscriber_text,
+    stable_hash,
+    subscriber_package,
 )
 
 st.set_page_config(page_title="Subscriber Export Center", layout="wide")
 LANG = render_app_sidebar("subscriber_export_center", language_key="subscriber_export_center_language")
+require_streamlit_access(st, allow_roles={"admin"})
 REPORT_KEY = "subscriber_export_center_report"
-PAGE_CONTRACT_FIELDS = ("schema_version", "workspace_id", "export_run_id", "export_hash", "mode", "export_status", "package_count", "admin_dashboard_summary", "export_packages", "package_index_rows", "partner_summary_rows", "plan_distribution_rows", "risk_distribution_rows", "export_checks", "safety_gates", "preview_only", "files_written", "live_changes")
+PAGE_CONTRACT_FIELDS = (
+    "schema_version", "workspace_id", "export_run_id", "export_hash", "mode", "export_status",
+    "package_count", "admin_dashboard_summary", "export_packages", "package_index_rows",
+    "partner_summary_rows", "plan_distribution_rows", "risk_distribution_rows", "export_checks",
+    "safety_gates", "preview_only", "files_written", "live_changes",
+)
 
 TEXT = {
     "en": {
-        "title": "Subscriber Export Center", "caption": "Packages subscriber reports after Subscriber Intelligence and Subscriber Ledger are built.", "help": "Run Subscriber Intelligence and Subscriber Ledger first. Manual JSON boxes are under Advanced.",
-        "workspace_id": "Workspace ID", "source": "Source check", "run": "Build export package", "advanced": "Advanced manual input", "intelligence_json": "Manual Subscriber Intelligence JSON", "ledger_json": "Manual Subscriber Ledger JSON", "profiles_csv": "Optional manual profiles CSV",
-        "summary": "Export summary", "admin": "Admin dashboard", "packages": "Export packages", "index": "Package index", "partners": "Partner summary", "plans": "Plan distribution", "risks": "Risk distribution", "checks": "Checks", "safety": "Safety details", "download_json": "Download export JSON", "download_admin": "Download admin JSON", "download_index": "Download index CSV", "download_client": "Download client CSV", "download_partner": "Download partner CSV", "download_plan": "Download plan CSV", "download_risk": "Download risk CSV", "download_checks": "Download checks CSV", "download_manifest": "Download manifest JSON", "preview_only": "Preview only", "no_files": "No files written.", "no_live": "No live changes.", "no_report": "Build the export package to view outputs.", "missing": "Run the missing subscriber pages first, or paste their JSON exports under Advanced.",
+        "title": "Subscriber Export Center",
+        "caption": "Choose a recipient and review their report before downloading. Nothing is sent automatically.",
+        "workspace_id": "Workspace ID", "run": "Build export package",
+        "advanced": "Use saved reports or narrow the recipient list",
+        "help": "Leave inputs blank to use this session. Paste complete JSON exports from the same workspace to replace them.",
+        "intelligence_json": "Subscriber Intelligence JSON", "ledger_json": "Subscriber Ledger JSON",
+        "profiles_csv": "Optional CSV of subscriber_id values, including the header",
+        "summary": "Export summary", "admin": "Admin only · All recipients",
+        "packages": "Recipient", "index": "Package index", "partners": "Partner summary",
+        "plans": "Plans", "risks": "Risk levels", "checks": "Checks", "safety": "Safety details",
+        "download_json": "All packages · JSON", "download_admin": "Admin summary · JSON",
+        "download_index": "Index · CSV", "download_client": "All recommendations · CSV",
+        "download_partner": "Partners · CSV", "download_plan": "Plans · CSV",
+        "download_risk": "Risk levels · CSV", "download_checks": "Checks · CSV",
+        "download_manifest": "Manifest · JSON", "preview_only": "Preview only",
+        "no_files": "No files written.", "no_live": "No live changes.",
+        "no_report": "Build a preview in Subscriber Intelligence or paste its JSON above.",
+        "ledger": "Include ledger history", "no_ledger": "No matching ledger. Historical results are unavailable.",
+        "report": "Download report · TXT", "rows": "Selections · CSV", "history": "Ledger · CSV",
+        "blocked": "No export. Check the workspace, active profiles and full source reports. Rebuild edited or blocked reports.",
+        "expired": "At least one price or selection no longer qualifies. Refresh the source before using it.",
+        "privacy": "These downloads combine all selected subscribers. Keep them private.",
+        "review": "Check these results before sharing. Missing values stay unavailable.",
+        "changed": "Sources changed. Rebuild to see current results.",
     },
     "es": {
-        "title": "Export Center de Subscribers", "caption": "Empaqueta reportes de subscriber después de Subscriber Intelligence y Subscriber Ledger.", "help": "Ejecuta Subscriber Intelligence y Subscriber Ledger primero. Los JSON manuales están en Avanzado.",
-        "workspace_id": "ID de workspace", "source": "Revisión de fuente", "run": "Construir paquete export", "advanced": "Entrada manual avanzada", "intelligence_json": "JSON manual Subscriber Intelligence", "ledger_json": "JSON manual Subscriber Ledger", "profiles_csv": "CSV perfiles manual opcional",
-        "summary": "Resumen export", "admin": "Dashboard admin", "packages": "Paquetes export", "index": "Índice paquetes", "partners": "Resumen partner", "plans": "Distribución planes", "risks": "Distribución riesgos", "checks": "Checks", "safety": "Detalles de seguridad", "download_json": "Descargar JSON export", "download_admin": "Descargar JSON admin", "download_index": "Descargar CSV índice", "download_client": "Descargar CSV cliente", "download_partner": "Descargar CSV partner", "download_plan": "Descargar CSV plan", "download_risk": "Descargar CSV riesgo", "download_checks": "Descargar CSV checks", "download_manifest": "Descargar JSON manifest", "preview_only": "Solo preview", "no_files": "No escribe archivos.", "no_live": "No hace cambios live.", "no_report": "Construye el paquete export para ver outputs.", "missing": "Ejecuta las páginas subscriber faltantes primero, o pega sus JSON exports en Avanzado.",
+        "title": "Exportación de informes",
+        "caption": "Elige a un suscriptor y revisa su informe antes de descargarlo. No hay envíos automáticos.",
+        "workspace_id": "ID del espacio de trabajo", "run": "Preparar informes",
+        "advanced": "Usar informes guardados o limitar la lista de destinatarios",
+        "help": "Deja las entradas vacías para usar esta sesión. Puedes pegar los archivos JSON completos del mismo espacio de trabajo.",
+        "intelligence_json": "JSON de análisis por suscriptor", "ledger_json": "JSON del historial de suscriptores",
+        "profiles_csv": "CSV opcional de identificadores con el encabezado subscriber_id",
+        "summary": "Resumen de exportación", "admin": "Solo administración · Todos los destinatarios",
+        "packages": "Destinatario", "index": "Índice", "partners": "Resumen de socios",
+        "plans": "Planes", "risks": "Niveles de riesgo", "checks": "Comprobaciones", "safety": "Seguridad",
+        "download_json": "Todos los paquetes · JSON", "download_admin": "Resumen administrativo · JSON",
+        "download_index": "Índice · CSV", "download_client": "Todas las recomendaciones · CSV",
+        "download_partner": "Socios · CSV", "download_plan": "Planes · CSV", "download_risk": "Niveles de riesgo · CSV",
+        "download_checks": "Comprobaciones · CSV", "download_manifest": "Manifiesto · JSON",
+        "preview_only": "Solo vista previa", "no_files": "No se guardaron archivos.", "no_live": "Sin cambios en vivo.",
+        "no_report": "Crea un análisis por suscriptor o pega su archivo JSON arriba.",
+        "ledger": "Incluir historial", "no_ledger": "Sin historial correspondiente. No hay resultados históricos disponibles.",
+        "report": "Descargar informe · TXT", "rows": "Selecciones · CSV", "history": "Historial · CSV",
+        "blocked": "No se puede exportar. Revisa el espacio, los perfiles activos y los informes completos. Vuelve a generar los informes modificados o bloqueados.",
+        "expired": "Al menos una cuota o selección ya no cumple los requisitos. Actualiza los datos antes de usarla.",
+        "privacy": "Estas descargas reúnen a todos los suscriptores seleccionados. Mantenlas privadas.",
+        "review": "Revisa los resultados antes de compartirlos. Los datos faltantes quedan sin valor.",
+        "changed": "Cambiaron los datos. Vuelve a preparar los informes.",
     },
 }
 
+
 def t(key: str) -> str:
-    return TEXT.get(LANG, TEXT["en"]).get(key, key)
+    return TEXT[LANG][key]
 
-def _fragment(value: str | None) -> str:
-    return safe_text(value).split("_")[-1][:12] or "export"
 
-def _session_json(key: str) -> tuple[str, int]:
+def _session_json(key: str, workspace: str) -> str:
     value = st.session_state.get(key) or {}
-    if not value:
-        return "", 0
-    try:
-        return json.dumps(value), 1
-    except Exception:
-        return "", 0
+    if not isinstance(value, dict) or value.get("workspace_id") != workspace:
+        return ""
+    return json.dumps(value)
 
-st.title(t("title")); st.caption(t("caption")); st.info(t("help"))
-workspace_id = normalize_workspace_id(st.text_input(t("workspace_id"), value=st.session_state.get("aba_test_window_id", "test_01"), key="subscriber_export_workspace_id"))
-auto_intelligence_json, intelligence_found = _session_json("subscriber_intelligence_report")
-auto_ledger_json, ledger_found = _session_json("subscriber_ledger_report")
-st.subheader(t("source")); cols = st.columns(3); cols[0].metric("Subscriber Intelligence", "found" if intelligence_found else "missing"); cols[1].metric("Subscriber Ledger", "found" if ledger_found else "missing"); cols[2].metric("workspace", workspace_id)
-if not (intelligence_found and ledger_found): st.warning(t("missing"))
-with st.expander(t("advanced"), expanded=False):
-    intelligence_json = st.text_area(t("intelligence_json"), value=auto_intelligence_json, key="subscriber_export_intelligence_json", height=160)
-    ledger_json = st.text_area(t("ledger_json"), value=auto_ledger_json, key="subscriber_export_ledger_json", height=160)
-    profiles_csv = st.text_area(t("profiles_csv"), value="", key="subscriber_export_profiles_csv", height=120)
-if st.button(t("run"), key="subscriber_export_run", type="primary"):
-    st.session_state[REPORT_KEY] = build_subscriber_export_center_from_text(workspace_id, intelligence_json or auto_intelligence_json, ledger_json or auto_ledger_json, profiles_csv)
-report = st.session_state.get(REPORT_KEY, {})
-if not report:
-    st.info(t("no_report")); st.stop()
-admin = report.get("admin_dashboard_summary") or {}
-metrics = st.columns(7); metrics[0].metric("status", report.get("export_status", "")); metrics[1].metric("packages", report.get("package_count", 0)); metrics[2].metric("ready", admin.get("ready_package_count", 0)); metrics[3].metric("review", admin.get("review_required_count", 0)); metrics[4].metric("items", admin.get("total_bet_count", 0)); metrics[5].metric("ROI", admin.get("portfolio_roi")); metrics[6].metric("fail", report.get("fail_count", 0))
-tabs = st.tabs([t("summary"), t("admin"), t("packages"), t("index"), t("partners"), t("plans"), t("risks"), t("checks")])
-with tabs[0]: st.json({field: report.get(field) for field in PAGE_CONTRACT_FIELDS})
-with tabs[1]: st.json(admin)
-with tabs[2]: st.json(report.get("export_packages") or [])
-with tabs[3]: st.dataframe(pd.DataFrame(report.get("package_index_rows") or []), use_container_width=True, hide_index=True)
-with tabs[4]: st.dataframe(pd.DataFrame(report.get("partner_summary_rows") or []), use_container_width=True, hide_index=True)
-with tabs[5]: st.dataframe(pd.DataFrame(report.get("plan_distribution_rows") or []), use_container_width=True, hide_index=True)
-with tabs[6]: st.dataframe(pd.DataFrame(report.get("risk_distribution_rows") or []), use_container_width=True, hide_index=True)
-with tabs[7]: st.dataframe(pd.DataFrame(report.get("export_checks") or []), use_container_width=True, hide_index=True)
-with st.expander(t("safety"), expanded=False): st.json(report.get("safety_gates") or {})
-suffix = f"{safe_text(report.get('workspace_id'))}_{_fragment(report.get('export_hash'))}"
-st.download_button(t("download_json"), export_subscriber_export_center_json(report).encode("utf-8"), file_name=f"aba_subscriber_export_center_{suffix}.json", mime="application/json", key=f"subscriber_export_json_{safe_text(report.get('export_hash'))}")
-st.download_button(t("download_admin"), export_admin_dashboard_json(report).encode("utf-8"), file_name=f"aba_subscriber_admin_dashboard_{suffix}.json", mime="application/json", key=f"subscriber_export_admin_{safe_text(report.get('export_hash'))}")
-st.download_button(t("download_index"), export_package_index_csv(report).encode("utf-8"), file_name=f"aba_subscriber_package_index_{suffix}.csv", mime="text/csv", key=f"subscriber_export_index_{safe_text(report.get('export_hash'))}")
-st.download_button(t("download_client"), export_client_safe_rows_csv(report).encode("utf-8"), file_name=f"aba_subscriber_client_safe_rows_{suffix}.csv", mime="text/csv", key=f"subscriber_export_client_{safe_text(report.get('export_hash'))}")
-st.download_button(t("download_partner"), export_partner_summary_csv(report).encode("utf-8"), file_name=f"aba_subscriber_partner_summary_{suffix}.csv", mime="text/csv", key=f"subscriber_export_partner_{safe_text(report.get('export_hash'))}")
-st.download_button(t("download_plan"), export_plan_distribution_csv(report).encode("utf-8"), file_name=f"aba_subscriber_plan_distribution_{suffix}.csv", mime="text/csv", key=f"subscriber_export_plan_{safe_text(report.get('export_hash'))}")
-st.download_button(t("download_risk"), export_risk_distribution_csv(report).encode("utf-8"), file_name=f"aba_subscriber_risk_distribution_{suffix}.csv", mime="text/csv", key=f"subscriber_export_risk_{safe_text(report.get('export_hash'))}")
-st.download_button(t("download_checks"), export_export_checks_csv(report).encode("utf-8"), file_name=f"aba_subscriber_export_checks_{suffix}.csv", mime="text/csv", key=f"subscriber_export_checks_{safe_text(report.get('export_hash'))}")
-st.download_button(t("download_manifest"), export_export_manifest_json(report).encode("utf-8"), file_name=f"aba_subscriber_export_manifest_{suffix}.json", mime="application/json", key=f"subscriber_export_manifest_{safe_text(report.get('export_hash'))}")
+
+def _clear_inputs():
+    for key in ("intelligence_json", "ledger_json", "profiles_csv", "include_ledger"):
+        st.session_state.pop("subscriber_export_" + key, None)
+    st.session_state.pop(REPORT_KEY, None)
+
+
+def _download(label, data, filename, mime):
+    # The pinned owner build can recheck quotes on click, even after an idle tab.
+    # Older Streamlit installations only accept bytes at render time.
+    if not hasattr(st, "App"):
+        data = data()
+    st.download_button(t(label), data, file_name=filename, mime=mime, key=f"{label}_{filename}")
+
+
+st.title(t("title"))
+st.caption(t("caption"))
+workspace_id = st.text_input(
+    t("workspace_id"),
+    value=st.session_state.get("aba_subscriber_workspace", st.session_state.get("aba_test_window_id", "test_01")),
+    key="subscriber_export_workspace_id", on_change=_clear_inputs,
+).strip()
+if workspace_id != normalize_workspace_id(workspace_id):
+    st.session_state.pop(REPORT_KEY, None)
+    st.error("Usa un ID válido en minúsculas." if LANG == "es" else "Use a valid lowercase workspace ID.")
+    st.stop()
+with st.expander(t("advanced")):
+    st.caption(t("help"))
+    intelligence_json = st.text_area(t("intelligence_json"), key="subscriber_export_intelligence_json")
+    ledger_json = st.text_area(t("ledger_json"), key="subscriber_export_ledger_json")
+    profiles_csv = st.text_area(t("profiles_csv"), key="subscriber_export_profiles_csv")
+
+intelligence = intelligence_json.strip() or _session_json("subscriber_intelligence_report", workspace_id)
+ledger = ledger_json.strip() or _session_json("subscriber_ledger_report", workspace_id)
+if ledger and not st.checkbox(t("ledger"), value=True, key="subscriber_export_include_ledger"):
+    ledger = ""
+saved = st.session_state.get("aba_subscriber_profiles", {}).get(workspace_id)
+sources = (workspace_id, intelligence, ledger, profiles_csv)
+source_hash = stable_hash("sources", [sources, saved])
+build = partial(build_subscriber_export_center_from_text, *sources, current_profiles=saved)
+if not intelligence:
+    st.info(t("no_report"))
+    st.page_link("pages/subscriber_intelligence.py", label="Análisis por suscriptor" if LANG == "es" else "Subscriber Intelligence")
+clicked = st.button(t("run"), key="subscriber_export_run", type="primary", disabled=not intelligence)
+if not clicked and st.session_state.get("subscriber_export_sources") != source_hash:
+    if st.session_state.pop(REPORT_KEY, None):
+        st.info(t("changed"))
+if not clicked and not st.session_state.get(REPORT_KEY):
+    st.stop()
+
+# Revalidate on every rerun, including language and recipient changes.
+report = build()
+st.session_state[REPORT_KEY] = report
+st.session_state["subscriber_export_sources"] = source_hash
+if report["export_status"] == BLOCKED:
+    st.error(t("blocked"))
+    st.json(report["errors"])
+    st.stop()
+
+names = {p["subscriber_id"]: p["subscriber_name"] for p in report["export_packages"]}
+recipient = st.selectbox(
+    t("packages"), list(names), format_func=lambda sid: f"{names[sid]} ({sid})",
+    key=f"subscriber_export_recipient_{source_hash}",
+)
+package = subscriber_package(report, recipient)
+if package["rejected_count"]:
+    st.warning(t("expired"))
+if not package["has_ledger"]:
+    st.caption(t("no_ledger"))
+elif report["export_status"] != READY:
+    st.caption(t("review"))
+
+with st.container(border=True):
+    st.text(export_subscriber_text(report, recipient, LANG))
+    suffix = f'{sanitize_filename(recipient)[:48]}_{package["package_id"][-10:]}'
+    _download("report", lambda: export_subscriber_text(build(), recipient, LANG),
+              f"aba_{suffix}_{LANG}.txt", "text/plain")
+    if package["client_safe_rows"]:
+        _download("rows", lambda: csv_from_rows(subscriber_package(build(), recipient)["client_safe_rows"]),
+                  f"aba_selections_{suffix}.csv", "text/csv")
+    if package["has_ledger"]:
+        _download("history", lambda: csv_from_rows(package["ledger_rows"]),
+                  f"aba_ledger_{suffix}.csv", "text/csv")
+
+with st.expander(t("admin")):
+    st.warning(t("privacy"))
+    st.dataframe(report["package_index_rows"], hide_index=True)
+    st.json(report["admin_dashboard_summary"])
+    st.caption(t("checks"))
+    st.json(report["export_checks"], expanded=False)
+    st.json(report["safety_gates"], expanded=False)
+    for label, exporter, extension in (
+        ("download_json", export_subscriber_export_center_json, "json"),
+        ("download_admin", export_admin_dashboard_json, "json"),
+        ("download_index", export_package_index_csv, "csv"),
+        ("download_client", export_client_safe_rows_csv, "csv"),
+        ("download_partner", export_partner_summary_csv, "csv"),
+        ("download_plan", export_plan_distribution_csv, "csv"),
+        ("download_risk", export_risk_distribution_csv, "csv"),
+        ("download_checks", export_export_checks_csv, "csv"),
+        ("download_manifest", export_export_manifest_json, "json"),
+    ):
+        _download(label, lambda fn=exporter: fn(build()), f'aba_admin_{label}_{report["export_hash"][-10:]}.{extension}',
+                  "text/csv" if extension == "csv" else "application/json")

@@ -84,8 +84,6 @@ def _legacy_performance_frame(workspace_id: str | None = None) -> pd.DataFrame:
 
     try:
         legacy = load_persistent_ledger(workspace_id=workspace, active_only=False)
-        if legacy.empty and workspace != "default":
-            legacy = load_persistent_ledger(active_only=False)
         locked = filter_locked_proof_rows(legacy)
     except Exception:
         return pd.DataFrame(columns=SCHEMA_FIELDS)

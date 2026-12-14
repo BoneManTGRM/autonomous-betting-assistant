@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import RLock
 from typing import Any, Mapping
 
 import pandas as pd
 
 from .event_exposure import exposure_metrics
+from .ledger_types import is_reconstructed_proof
 from .odds_lock_tools import (
     client_view,
     daily_report,
@@ -16,7 +19,7 @@ from .odds_lock_tools import (
     summarize_locked_picks,
     update_profit_columns,
 )
-from .pick_hold_store import load_held_rows, save_held_rows
+from .pick_hold_store import check_proof_copies, load_held_rows, save_held_rows
 from .row_normalizer import normalize_frame, result_status, safe_text
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +37,7 @@ PENDING_STATUSES = {'pending', 'unknown', 'scheduled', 'live', '', 'needs_review
 HIGH_CONFIDENCE_FIELDS = ['ledger_type', 'proof_type', 'row_type', 'confidence_bucket', 'confidence_tier', 'public_confidence', 'volume_tier', 'profit_lane']
 HIGH_CONFIDENCE_TERMS = ('high_confidence', 'high confidence', 'b_high_confidence_test', 'high_confidence_test', 'all_high_confidence', 'ultra', 'premium', 'elite', 'official', 'qualified')
 _LAST_LEDGER_SOURCE_DIAGNOSTICS: dict[str, Any] = {}
+_LEDGER_WRITE_LOCK = RLock()
 
 
 def normalize_workspace_id(v: Any) -> str:
@@ -42,9 +46,61 @@ def normalize_workspace_id(v: Any) -> str:
     return ('_'.join(p for p in c.split('_') if p) or 'default')[:48]
 
 
-def persistent_ledger_path(workspace_id: Any = '', path: Path = DEFAULT_LEDGER_PATH) -> Path:
+def workspace_rows(rows, workspace_id: Any, *, untagged_workspace: Any = None) -> pd.DataFrame:
+    """Check both workspace labels before deduplicating or stamping imported rows.
+
+    Untagged data may be used from a scoped file or explicit upload. Shared
+    stores and sessions must supply the legacy rows' originating workspace.
+    """
+    frame = rows.copy() if isinstance(rows, pd.DataFrame) else pd.DataFrame(rows)
+    if frame.empty:
+        return frame
+    workspace = normalize_workspace_id(workspace_id)
+    matches = pd.Series(True, index=frame.index)
+    tagged = pd.Series(False, index=frame.index)
+    for label in ('test_window_id', 'workspace_id', 'aba_test_window_id', 'workspace'):
+        if label in frame:
+            values = frame[label].map(safe_text)
+            tagged |= values.ne('')
+            matches &= values.eq('') | values.map(normalize_workspace_id).eq(workspace)
+    if untagged_workspace is not None and normalize_workspace_id(untagged_workspace) != workspace:
+        matches &= tagged
+    return frame.loc[matches].copy()
+
+
+def session_rows(state, key: str, workspace_id: str) -> pd.DataFrame:
+    """Legacy session rows belong to the workspace active when first loaded."""
+    owner = state.get('aba_test_window_id', workspace_id)
+    if key.startswith('pro_predictor_'):
+        owner = state.get('pro_predictor_latest_workspace_id', owner)
+    return workspace_rows(state.get(key), workspace_id, untagged_workspace=owner)
+
+
+def select_workspace(state, workspace_id: str) -> None:
+    """Retire legacy untagged handoffs before changing a session's workspace."""
+    if normalize_workspace_id(state.setdefault('aba_test_window_id', 'test_01')) != workspace_id:
+        for key in (LOCKED_STORE_KEY, REFRESH_STORE_KEY, 'pro_predictor_latest_rows',
+                    'pro_predictor_high_confidence_rows', 'ara_latest_predictions',
+                    'what_are_the_odds_latest_rows', 'fresh_odds_slate_builder_rows',
+                    'odds_lock_pro_candidate_rows', 'dashboard_saved_handoff_rows'):
+            if key in state:
+                rows = session_rows(state, key, workspace_id)
+                if rows.empty:
+                    state.pop(key, None)
+                else:
+                    state[key] = rows.to_dict('records')
+        for key in ('pro_predictor_all_rows', 'pro_predictor_latest_workspace_id',
+                    'aba_pre_ranking_evidence_json', 'aba_pre_ranking_evidence_status',
+                    'aba_pre_ranking_workspace_id', 'predictor_dashboard_sync_report',
+                    'ara_latest_predictions_source', 'ara_latest_predictions_saved_at'):
+            state.pop(key, None)
+    state['aba_test_window_id'] = workspace_id
+
+
+def persistent_ledger_path(workspace_id: Any = '', path: Path | None = None) -> Path:
+    path = DEFAULT_LEDGER_PATH if path is None else path
     w = normalize_workspace_id(workspace_id)
-    return path if w in {'default', 'shared', 'main'} else path.with_name(f'{path.stem}_{w}{path.suffix}')
+    return path if w == 'default' else path.with_name(f'{path.stem}_{w}{path.suffix}')
 
 
 def ensure_data_dir(path: Path = DEFAULT_LEDGER_PATH) -> None:
@@ -65,10 +121,6 @@ def _first_text(row: Mapping[str, Any], names: list[str]) -> str:
 
 def _event_start_text(row: Mapping[str, Any]) -> str:
     return _first_text(row, ['event_start_utc', 'event_start_time', 'known_start_utc', 'commence_time', 'start', 'game_start', 'match_start', 'scheduled_start'])
-
-
-def _locked_at_text(row: Mapping[str, Any]) -> str:
-    return _first_text(row, ['locked_at_utc', 'lock_time', 'prediction_timestamp', 'odds_timestamp', 'verified_updated_utc', 'created_at'])
 
 
 def _canonicalize_result_columns(frame: pd.DataFrame) -> pd.DataFrame:
@@ -99,75 +151,6 @@ def _row_high_confidence(row: Mapping[str, Any]) -> bool:
         if _truthy(row.get(field)):
             return True
     return False
-
-
-def _lock_ready_mask(frame: pd.DataFrame) -> pd.Series:
-    if frame.empty:
-        return pd.Series(dtype=bool)
-    mask = pd.Series(False, index=frame.index)
-    for field in ['lock_ready', 'official_lock_ready', 'research_lock_ready', 'profit_volume_safe']:
-        if field in frame.columns:
-            mask = mask | frame[field].map(_truthy).fillna(False)
-    if 'verified_grade' in frame.columns:
-        grade = frame['verified_grade'].map(safe_text).str.lower()
-        mask = mask | grade.isin(['win', 'loss', 'void', 'push', 'pending', 'needs_review'])
-    if 'result_status' in frame.columns:
-        status = frame['result_status'].map(safe_text).str.lower()
-        mask = mask | status.isin(['win', 'loss', 'void', 'push', 'pending', 'needs_review'])
-    return mask
-
-
-def _synthetic_proof_id(row: Mapping[str, Any]) -> str:
-    event_id = _first_text(row, ['event_id'])
-    key = '|'.join([
-        event_id,
-        safe_text(row.get('event')),
-        _event_start_text(row),
-        safe_text(row.get('sport')),
-        safe_text(row.get('market_type')),
-        safe_text(row.get('line_point')),
-        safe_text(row.get('prediction')),
-        safe_text(row.get('decimal_price')),
-    ])
-    import hashlib
-
-    return 'OLP-SYN-' + hashlib.sha256(key.encode('utf-8')).hexdigest()[:12].upper()
-
-
-def _ensure_lock_identity(frame: pd.DataFrame) -> pd.DataFrame:
-    if frame.empty:
-        return frame
-    out = _canonicalize_result_columns(frame)
-    for column in ['proof_id', 'locked_at_utc', 'proof_status', 'proof_hash', 'event_start_utc']:
-        if column not in out.columns:
-            out[column] = ''
-    rows = []
-    for raw in out.to_dict('records'):
-        item = dict(raw)
-        synthetic = False
-        if _event_start_text(item) and not safe_text(item.get('event_start_utc')):
-            item['event_start_utc'] = _event_start_text(item)
-        if not safe_text(item.get('proof_id')):
-            item['proof_id'] = _synthetic_proof_id(item)
-            synthetic = True
-        if not safe_text(item.get('locked_at_utc')):
-            item['locked_at_utc'] = _locked_at_text(item)
-            synthetic = True
-        if synthetic:
-            item['proof_source_type'] = 'lock_ready_verified_tracker'
-        if not safe_text(item.get('proof_status')):
-            status = lock_status(item)
-            if status in {'missing_lock_time', 'locked_without_verified_start'} and _truthy(item.get('lock_ready')):
-                status = 'locked_before_start'
-            item['proof_status'] = status
-        if not safe_text(item.get('proof_hash')):
-            try:
-                item['proof_hash'] = proof_hash(item)
-            except Exception:
-                item['proof_hash'] = ''
-        item['result_status'] = result_status(item)
-        rows.append(item)
-    return pd.DataFrame(rows)
 
 
 def _result_rank(row: Mapping[str, Any]) -> int:
@@ -218,32 +201,30 @@ def _sort_for_result_preservation(frame: pd.DataFrame) -> pd.DataFrame:
     else:
         out['_aba_locked_at_sort'] = pd.NaT
     return out.sort_values(
-        ['_aba_scope_rank', '_aba_result_rank', '_aba_valid_lock_rank', '_aba_graded_at_sort', '_aba_locked_at_sort'],
+        ['_aba_result_rank', '_aba_valid_lock_rank', '_aba_scope_rank', '_aba_graded_at_sort', '_aba_locked_at_sort'],
         ascending=[True, True, True, True, True],
         na_position='first',
     )
 
 
 def _drop_helper_columns(frame: pd.DataFrame) -> pd.DataFrame:
-    return frame.drop(columns=[col for col in ['_aba_scope_rank', '_aba_result_rank', '_aba_valid_lock_rank', '_aba_graded_at_sort', '_aba_locked_at_sort'] if col in frame.columns], errors='ignore')
+    return frame.drop(columns=[col for col in ['_aba_result_rank', '_aba_valid_lock_rank', '_aba_scope_rank', '_aba_graded_at_sort', '_aba_locked_at_sort'] if col in frame.columns], errors='ignore')
 
 
 def filter_locked_proof_rows(frame):
+    """Never manufacture a lock time, proof ID, or hash from a prediction."""
     raw = pd.DataFrame(frame) if isinstance(frame, list) else frame
-    out = _canonicalize_result_columns(raw) if raw is not None and not raw.empty else pd.DataFrame()
-    out = update_profit_columns(out) if not out.empty else pd.DataFrame()
-    if out.empty:
+    if raw is None or raw.empty or not PROOF_REQUIRED_COLUMNS.issubset(raw.columns):
         return pd.DataFrame()
-    if 'event_start_time' in out.columns and 'event_start_utc' not in out.columns:
-        out['event_start_utc'] = out['event_start_time']
-    if PROOF_REQUIRED_COLUMNS.issubset(out.columns):
-        proof = out[out['proof_id'].map(safe_text).ne('') & out['locked_at_utc'].map(safe_text).ne('')].copy()
-        if not proof.empty:
-            return _ensure_lock_identity(proof)
-    mask = _lock_ready_mask(out)
-    if mask.empty or not bool(mask.any()):
+    proof = raw.loc[raw['proof_id'].map(safe_text).ne('') & raw['locked_at_utc'].map(safe_text).ne('')]
+    if proof.empty:
         return pd.DataFrame()
-    return _ensure_lock_identity(out[mask].copy())
+    out = update_profit_columns(_canonicalize_result_columns(proof))
+    out['proof_status'] = [
+        'reconstructed' if is_reconstructed_proof(row) else lock_status(row)
+        for row in out.to_dict('records')
+    ]
+    return out
 
 
 def has_locked_proof_rows(frame) -> bool:
@@ -253,25 +234,6 @@ def has_locked_proof_rows(frame) -> bool:
 def latest_active_list(frame):
     out = filter_locked_proof_rows(frame)
     return out.copy() if not out.empty else pd.DataFrame()
-
-
-def _dedupe_on(frame: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
-    existing = [c for c in cols if c in frame.columns]
-    if not existing:
-        return frame
-    subset = frame[existing].fillna('').astype(str).apply(lambda s: s.str.strip().str.lower())
-    usable = subset.apply(lambda row: any(bool(v) for v in row), axis=1)
-    if not bool(usable.any()):
-        return frame
-    keep_part = frame[usable].drop_duplicates(subset=existing, keep='last')
-    untouched = frame[~usable]
-    return pd.concat([untouched, keep_part], ignore_index=True, sort=False)
-
-
-def _resolved_count(frame: pd.DataFrame) -> int:
-    if frame is None or frame.empty:
-        return 0
-    return int(sum(result_status(row) in RESOLVED_STATUSES for row in frame.to_dict('records')))
 
 
 def _status_counts(frame: pd.DataFrame) -> dict[str, int]:
@@ -299,10 +261,8 @@ def merge_ledgers(*frames, active_only: bool = False):
         return pd.DataFrame()
     out = pd.concat(parts, ignore_index=True, sort=False)
     out = _sort_for_result_preservation(out)
-    out = _dedupe_on(out, ['proof_id'])
-    out = _dedupe_on(out, ['event_id', 'market_type', 'line_point', 'prediction'])
-    out = _dedupe_on(out, ['event', 'prediction', 'event_start_utc', 'market_type', 'line_point'])
-    out = _dedupe_on(out, ['event', 'prediction', 'market_type', 'line_point'])
+    # A new game with the same teams and pick must not replace an earlier lock.
+    out = out.drop_duplicates(subset=['proof_id'], keep='last').reset_index(drop=True)
     out = _drop_helper_columns(out)
     out = filter_locked_proof_rows(out)
     return latest_active_list(out) if active_only else out
@@ -323,32 +283,6 @@ def _source_summary(label: str, frame: pd.DataFrame) -> dict[str, Any]:
         'pending': counts['pending'],
         'resolved': counts['resolved'],
     }
-
-
-def _load_local_storage_ledger() -> pd.DataFrame:
-    try:
-        from .storage import LocalStorage
-
-        rows = LocalStorage().load_rows()
-        return filter_locked_proof_rows(pd.DataFrame(rows)) if rows else pd.DataFrame()
-    except Exception:
-        return pd.DataFrame()
-
-
-def _load_session_ledger() -> pd.DataFrame:
-    try:
-        import streamlit as st
-    except Exception:
-        return pd.DataFrame()
-    frames = []
-    for key in [LOCKED_STORE_KEY, REFRESH_STORE_KEY]:
-        try:
-            value = st.session_state.get(key)
-            if value:
-                frames.append(pd.DataFrame(value))
-        except Exception:
-            pass
-    return merge_ledgers(*frames) if frames else pd.DataFrame()
 
 
 def _set_source_diagnostics(workspace_id: Any, sources: list[tuple[str, pd.DataFrame]], merged: pd.DataFrame) -> None:
@@ -372,72 +306,99 @@ def _set_source_diagnostics(workspace_id: Any, sources: list[tuple[str, pd.DataF
         'active_source_voids': counts['voids'],
         'active_source_pending': counts['pending'],
         'dropped_stale_ungraded_sources': int(dropped),
-        'proof_scope_used': 'high_confidence_lock_ready_first',
+        'proof_scope_used': 'explicit_proof_id_and_lock_time',
         'dashboard_synced': False,
         'source_summaries': summaries,
     }
 
 
 def ledger_source_diagnostics(workspace_id: Any = '') -> dict[str, Any]:
-    return dict(_LAST_LEDGER_SOURCE_DIAGNOSTICS or {'workspace_id': normalize_workspace_id(workspace_id)})
+    workspace = normalize_workspace_id(workspace_id)
+    if _LAST_LEDGER_SOURCE_DIAGNOSTICS.get('workspace_id') != workspace:
+        return {'workspace_id': workspace}
+    return dict(_LAST_LEDGER_SOURCE_DIAGNOSTICS)
 
 
-def load_persistent_ledger(path: Path = DEFAULT_LEDGER_PATH, workspace_id: Any = '', active_only: bool = False):
-    sources: list[tuple[str, pd.DataFrame]] = []
-    p = persistent_ledger_path(workspace_id, path)
+def _check_before_replacing(rows: pd.DataFrame, workspace: str) -> None:
+    """An unrecognized legacy record must remain intact for manual review."""
+    if not len(rows):
+        return
+    if len(workspace_rows(rows, workspace)) != len(rows):
+        raise ValueError("Ledger contains rows for another workspace")
+    if (not PROOF_REQUIRED_COLUMNS.issubset(rows)
+            or any(rows[key].map(safe_text).eq('').any() for key in PROOF_REQUIRED_COLUMNS)
+            or rows['proof_id'].map(safe_text).duplicated().any()):
+        raise ValueError("Review legacy ledger rows before saving")
+
+
+def _persistent_sources(path: Path | None, workspace: str, *, for_write: bool):
+    p = persistent_ledger_path(workspace, path)
+    if p.exists() and p.stat().st_size:
+        # Do not interpret a malformed file as an empty ledger.
+        disk = pd.read_csv(p, dtype=str, keep_default_na=False)
+        if for_write:
+            _check_before_replacing(disk, workspace)
+        yield 'disk_csv', workspace_rows(disk, workspace)
+    if path is not None:
+        # A caller-supplied file is a standalone ledger, never a shared cache.
+        return
+    for key in (LOCKED_STORE_KEY, REFRESH_STORE_KEY):
+        held = pd.DataFrame(load_held_rows(key, workspace))
+        if for_write:
+            _check_before_replacing(held, workspace)
+        if not held.empty:
+            yield key, workspace_rows(held, workspace)
     try:
-        if p.exists():
-            sources.append(('disk_csv', pd.read_csv(p)))
-    except Exception:
-        pass
-    held_locked = load_held_rows(LOCKED_STORE_KEY, workspace_id)
-    held_refresh = load_held_rows(REFRESH_STORE_KEY, workspace_id)
-    if held_locked:
-        sources.append((LOCKED_STORE_KEY, pd.DataFrame(held_locked)))
-    if held_refresh:
-        sources.append((REFRESH_STORE_KEY, pd.DataFrame(held_refresh)))
-    local = _load_local_storage_ledger()
-    if not local.empty:
-        sources.append(('local_sqlite_or_csv', local))
-    session = _load_session_ledger()
-    if not session.empty:
-        sources.append(('streamlit_session', session))
-    if not sources:
-        _set_source_diagnostics(workspace_id, [], pd.DataFrame())
+        import streamlit as st
+    except ImportError:
+        return
+    for key in (LOCKED_STORE_KEY, REFRESH_STORE_KEY):
+        frame = session_rows(st.session_state, key, workspace)
+        if not frame.empty:
+            yield 'streamlit_session', frame
+
+
+def load_persistent_ledger(path: Path | None = None, workspace_id: Any = '', active_only: bool = True):
+    """Read the workspace's disk, held and session rows or one explicit CSV."""
+    workspace = normalize_workspace_id(workspace_id)
+    sources = list(_persistent_sources(path, workspace, for_write=False))
+    merged = merge_ledgers(*[frame for _, frame in sources], active_only=active_only)
+    _set_source_diagnostics(workspace, sources, merged)
+    return merged
+
+
+def save_persistent_ledger(frame, path: Path | None = None, workspace_id: Any = ''):
+    workspace = normalize_workspace_id(workspace_id)
+    if frame is None or not len(frame):
         return pd.DataFrame()
-    merged = merge_ledgers(*[frame for _, frame in sources], active_only=False)
-    _set_source_diagnostics(workspace_id, sources, merged)
-    return latest_active_list(merged) if active_only else merged
-
-
-def _write_held_proof_rows(frame: pd.DataFrame, workspace_id: Any) -> None:
-    save_held_rows(LOCKED_STORE_KEY, frame, workspace_id)
-    save_held_rows(REFRESH_STORE_KEY, frame, workspace_id)
-
-
-def save_persistent_ledger(frame, path: Path = DEFAULT_LEDGER_PATH, workspace_id: Any = ''):
-    incoming = filter_locked_proof_rows(frame)
+    scoped = workspace_rows(frame, workspace)
+    if len(scoped) != len(frame):
+        raise ValueError("Proof rows belong to another workspace")
+    incoming = filter_locked_proof_rows(scoped)
     if incoming.empty:
         return pd.DataFrame()
-    existing = load_persistent_ledger(path=path, workspace_id=workspace_id, active_only=False)
-    if _resolved_count(existing) > 0 and _resolved_count(incoming) == 0:
-        _write_held_proof_rows(existing, workspace_id)
-        return existing
-    out = merge_ledgers(existing, incoming) if not existing.empty else incoming
-    _write_held_proof_rows(out, workspace_id)
-    try:
-        from .storage import LocalStorage
-
-        LocalStorage().save_rows(out.to_dict('records'))
-    except Exception:
-        pass
-    try:
-        p = persistent_ledger_path(workspace_id, path)
+    with _LEDGER_WRITE_LOCK:
+        sources = list(_persistent_sources(path, workspace, for_write=True))
+        # Preserve grades per proof ID while accepting unrelated pending locks.
+        out = merge_ledgers(*[rows for _, rows in sources], incoming)
+        out['test_window_id'] = workspace
+        if path is None:
+            expected_ids = set(out['proof_id'].map(safe_text))
+            for key in (LOCKED_STORE_KEY, REFRESH_STORE_KEY):
+                check_proof_copies(key, workspace, expected_ids)
+        p = persistent_ledger_path(workspace, path)
         ensure_data_dir(p)
-        out.to_csv(p, index=False)
-    except Exception:
-        pass
-    return out
+        temp = NamedTemporaryFile(dir=p.parent, mode='w', encoding='utf-8', newline='', delete=False)
+        try:
+            with temp:
+                out.to_csv(temp, index=False)
+            Path(temp.name).replace(p)
+        finally:
+            Path(temp.name).unlink(missing_ok=True)
+        if path is None:
+            for key in (LOCKED_STORE_KEY, REFRESH_STORE_KEY):
+                save_held_rows(key, out, workspace)
+        return out
 
 
 def _key_text(v: Any) -> str:
@@ -528,10 +489,8 @@ def proof_audit_frame(frame):
         except Exception:
             rh = ''
         hs = 'hash_match' if h and h == rh else 'hash_mismatch'
-        ls = safe_text(r.get('proof_status')) or lock_status(r)
-        if ls in {'missing_lock_time', 'locked_without_verified_start'} and _truthy(r.get('lock_ready')):
-            ls = 'locked_before_start'
-        au = 'pass' if (hs == 'hash_match' or safe_text(r.get('proof_source_type')) == 'lock_ready_verified_tracker') and ls == 'locked_before_start' else 'review'
+        ls = 'reconstructed' if is_reconstructed_proof(r) else lock_status(r)
+        au = 'pass' if hs == 'hash_match' and ls == 'locked_before_start' else 'review'
         rows.append({'proof_id': safe_text(r.get('proof_id')), 'event': safe_text(r.get('event')), 'prediction': safe_text(r.get('prediction')), 'locked_at_utc': safe_text(r.get('locked_at_utc')), 'event_start_utc': safe_text(r.get('event_start_utc')), 'hash_status': hs, 'lock_status': ls, 'audit_status': au, 'proof_source_type': safe_text(r.get('proof_source_type'))})
     return pd.DataFrame(rows) if rows else pd.DataFrame(columns=['proof_id', 'hash_status', 'lock_status', 'audit_status'])
 

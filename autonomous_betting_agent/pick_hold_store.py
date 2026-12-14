@@ -380,9 +380,6 @@ def clear_held_rows(key: str, workspace_id: Any = 'test_01') -> int:
     aliases = [(key, workspace)]
     if key in LATEST_ALIAS_KEYS:
         aliases.append((f'latest_{key}', workspace))
-    if workspace != 'test_01':
-        aliases.append((key, 'test_01'))
-        aliases.append((f'latest_{key}', 'test_01'))
     store = _memory_store()
     for alias_key, alias_workspace in aliases:
         store[_store_key(alias_key, alias_workspace)] = []
@@ -411,6 +408,30 @@ def _load_payload(path: Path) -> list[dict[str, Any]]:
         return dedupe_rows([dict(row) for row in rows if isinstance(row, dict)])
     except Exception:
         return []
+
+
+def check_proof_copies(key: str, workspace: str, expected_ids: set[str]) -> None:
+    """Reject a save if a local proof copy contains unreadable or unmerged records."""
+    for path in (_path_for(key, workspace), _backup_path_for(key, workspace)):
+        if not path.exists():
+            continue
+        payload = json.loads(path.read_text(encoding='utf-8'))
+        if (not isinstance(payload, dict) or not isinstance(payload.get('rows'), list)
+                or normalize_workspace_id(payload.get('workspace_id', workspace)) != workspace
+                or payload.get('key', key) != key):
+            raise ValueError('Unexpected proof copy metadata')
+        seen = set()
+        for row in payload['rows']:
+            if not isinstance(row, dict):
+                raise ValueError('Unreadable proof record')
+            proof_id = str(row.get('proof_id') or '').strip()
+            if (not proof_id or proof_id in seen or proof_id not in expected_ids
+                    or not str(row.get('locked_at_utc') or '').strip()
+                    or any(normalize_workspace_id(row[field]) != workspace
+                           for field in ('workspace_id', 'test_window_id')
+                           if row.get(field) and not pd.isna(row[field]))):
+                raise ValueError('Unmerged local proof record')
+            seen.add(proof_id)
 
 
 def _candidate_lookups(key: str, workspace: str) -> list[tuple[str, str]]:

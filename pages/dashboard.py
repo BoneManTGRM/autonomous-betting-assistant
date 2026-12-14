@@ -5,7 +5,7 @@ from typing import Any, Mapping
 import pandas as pd
 import streamlit as st
 
-from autonomous_betting_agent.commercial_platform_tools import normalize_workspace_id
+from autonomous_betting_agent.commercial_platform_tools import normalize_workspace_id, select_workspace, workspace_rows
 from autonomous_betting_agent.dashboard_data_service import build_dashboard_data
 from autonomous_betting_agent.dashboard_ledger_bridge import build_dashboard_from_ledger, dashboard_source_summary
 from autonomous_betting_agent.dashboard_ui import (
@@ -191,7 +191,7 @@ def _session_rows(keys: tuple[str, ...]) -> pd.DataFrame:
 def _load_saved_fallback_rows(workspace_id: str) -> pd.DataFrame:
     try:
         key, rows = load_first_available(HANDOFF_KEYS, workspace_id)
-        frame = pd.DataFrame(rows)
+        frame = workspace_rows(rows, workspace_id)
         if rows and not frame.empty:
             frame["source_key"] = f"saved:{key}"
             return frame
@@ -312,8 +312,8 @@ with remote_read_budget() as remote_reads:
     with st.expander(t("input"), expanded=True):
         workspace_input = st.text_input(t("workspace"), value=st.session_state.get("aba_test_window_id", "test_01"))
         workspace_id = normalize_workspace_id(workspace_input)
-        st.session_state["aba_test_window_id"] = workspace_id
-        dashboard_uploads = st.file_uploader(t("upload"), type=["csv"], accept_multiple_files=True, key="dashboard_rows_upload")
+        select_workspace(st.session_state, workspace_id)
+        dashboard_uploads = st.file_uploader(t("upload"), type=["csv"], accept_multiple_files=True, key=f"dashboard_rows_upload_{workspace_id}")
         uploaded_rows = _read_uploads(dashboard_uploads)
         saved_fallback_rows = _load_saved_fallback_rows(workspace_id)
         if not remote_reads.unavailable:
@@ -322,7 +322,7 @@ with remote_read_budget() as remote_reads:
             elif "dashboard_saved_handoff_rows" in st.session_state:
                 del st.session_state["dashboard_saved_handoff_rows"]
         uploaded_frames = [frame for frame in (uploaded_rows,) if frame is not None and not frame.empty]
-        learning_uploads = st.file_uploader(t("learning_upload"), type=["csv"], accept_multiple_files=True, key="dashboard_learning_upload")
+        learning_uploads = st.file_uploader(t("learning_upload"), type=["csv"], accept_multiple_files=True, key=f"dashboard_learning_upload_{workspace_id}")
         uploaded_learning_rows = _read_uploads(learning_uploads)
         learning_rows = _load_learning_rows(uploaded_learning_rows)
 

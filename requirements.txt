@@ -4,6 +4,7 @@ pandas<3.0
 python-dateutil
 requests
 pyyaml
-streamlit>=1.37
+# Recheck quote validity when a report is downloaded, including after an idle tab.
+streamlit>=1.66.1
 pytest
 pillow

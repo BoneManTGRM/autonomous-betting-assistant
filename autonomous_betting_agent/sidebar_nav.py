@@ -17,22 +17,22 @@ LANGUAGE_KEYS = [
 CORE_TOOLS: tuple[tuple[str, str, str], ...] = (
     ('Dashboard', 'Dashboard', 'pages/dashboard.py'),
     ('Pro Predictor', 'Predictor Pro', 'pages/pro_predictor_volume.py'),
-    ('Fresh Odds Slate Builder', 'Constructor de Slate de Odds Frescas', 'pages/fresh_odds_slate_builder.py'),
+    ('Fresh Odds Slate Builder', 'Generador de cuotas recientes', 'pages/fresh_odds_slate_builder.py'),
     ('Odds Lock Pro', 'Odds Lock Pro', 'pages/odds_lock_pro.py'),
     ('Report Studio', 'Report Studio', 'pages/report_studio.py'),
     ('Proof Center', 'Centro de Prueba', 'pages/proof_center.py'),
 )
 ADVANCED_TOOLS: tuple[tuple[str, str, str], ...] = (
     ('Signal Board', 'Panel de Señales', 'pages/signal_board.py'),
-    ('Market Optimizer', 'Market Optimizer', 'pages/market_optimizer.py'),
-    ('Pro Recommendation Cards', 'Pro Recommendation Cards', 'pages/pro_recommendation_cards.py'),
-    ('Subscriber Intelligence', 'Subscriber Intelligence', 'pages/subscriber_intelligence.py'),
-    ('Subscriber Ledger', 'Subscriber Ledger', 'pages/subscriber_ledger.py'),
-    ('Subscriber Export Center', 'Subscriber Export Center', 'pages/subscriber_export_center.py'),
-    ('Market Dashboard Bridge', 'Market Dashboard Bridge', 'pages/market_dashboard_bridge.py'),
-    ('Market Workflow Integration', 'Market Workflow Integration', 'pages/market_workflow_integration.py'),
-    ('Real Page Wiring Audit', 'Real Page Wiring Audit', 'pages/real_page_wiring_audit.py'),
-    ('Proof Hardening Closeout', 'Proof Hardening Closeout', 'pages/proof_hardening_closeout.py'),
+    ('Market Optimizer', 'Optimizador de mercados', 'pages/market_optimizer.py'),
+    ('Pro Recommendation Cards', 'Fichas de recomendaciones', 'pages/pro_recommendation_cards.py'),
+    ('Subscriber Intelligence', 'Análisis por suscriptor', 'pages/subscriber_intelligence.py'),
+    ('Subscriber Ledger', 'Historial de suscriptores', 'pages/subscriber_ledger.py'),
+    ('Subscriber Export Center', 'Exportar informes', 'pages/subscriber_export_center.py'),
+    ('Market Dashboard Bridge', 'Conexión con el panel de mercados', 'pages/market_dashboard_bridge.py'),
+    ('Market Workflow Integration', 'Integración de mercados', 'pages/market_workflow_integration.py'),
+    ('Real Page Wiring Audit', 'Auditoría de conexiones', 'pages/real_page_wiring_audit.py'),
+    ('Proof Hardening Closeout', 'Verificación final de pruebas', 'pages/proof_hardening_closeout.py'),
     ('Public Proof Share', 'Compartir Prueba Pública', 'pages/public_proof_share.py'),
     ('Client Proof Viewer', 'Visor de Prueba para Cliente', 'pages/client_proof_viewer.py'),
     ('Local Control Center', 'Centro de Control Local', 'pages/local_control_center.py'),
@@ -45,8 +45,8 @@ TOOLS: tuple[tuple[str, str, str], ...] = CORE_TOOLS + ADVANCED_TOOLS
 REPARODYNAMICS_PAGE = ('Reparodynamics', 'Reparodynamics', 'pages/reparodynamics.py')
 PRO_PREDICTOR_LARGE_LIST_70_DEFAULTS = {'baseline_accuracy_min_books': 1,'baseline_accuracy_min_model_prob': 0.58,'baseline_accuracy_min_edge': -0.03,'baseline_accuracy_strong_edge': 0.04,'baseline_accuracy_min_strength': 38.0,'baseline_accuracy_use_high_conf': True,'baseline_accuracy_max_high_conf': 700,'baseline_accuracy_min_high_prob': 0.58,'baseline_accuracy_min_high_edge': -0.03,'baseline_accuracy_min_high_strength': 38.0,'baseline_accuracy_min_high_agent': 35.0}
 SIDEBAR_CSS = '''<style>
-section[data-testid="stSidebar"] [data-testid="stSidebarContent"] { padding-top: 1.4rem; }
-section[data-testid="stSidebar"] [data-testid="stPageLink-NavLink"] { min-height: 44px; height: auto; padding: .62rem .82rem; border-radius: 7px; margin: .18rem 0; text-decoration: none !important; font-weight: 650; white-space: normal; }
+section[data-testid="stSidebar"] [data-testid="stSidebarContent"] { padding-top: 0; }
+section[data-testid="stSidebar"] [data-testid="stPageLink-NavLink"] { min-height: 44px; height: auto; padding: .42rem .82rem; border-radius: 7px; margin: .18rem 0; text-decoration: none !important; font-weight: 650; white-space: normal; }
 section[data-testid="stSidebar"] [data-testid="stPageLink-NavLink"] p { white-space: normal; overflow-wrap: anywhere; }
 section[data-testid="stSidebar"] [data-testid="stPageLink-NavLink"]:hover { background: rgba(185,239,201,.12); }
 section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] h3 { margin-top: .65rem; }
@@ -112,7 +112,7 @@ def _render_page_link(st: Any, item: tuple[str, str, str], language: str, curren
     label = _label(item, language)
     path = item[2]
     safe_label = html.escape(label)
-    if current_page and current_page in path:
+    if current_page == path.split('/')[-1].removesuffix('.py') or (current_page == 'pro_predictor' and path == 'pages/pro_predictor_volume.py'):
         st.markdown(f'**● {safe_label}**')
     else:
         st.page_link(path, label=label)
@@ -170,7 +170,6 @@ def render_app_sidebar(current_page: str, *, language_key: str = 'global_languag
         st.markdown(SIDEBAR_CSS, unsafe_allow_html=True)
         tagline = APP_TAGLINE if language == 'English' else APP_TAGLINE_ES
         st.markdown(f'<div class="aba-sidebar-brand"><div class="aba-sidebar-title">ABA Signal Pro</div><div class="aba-sidebar-tagline">{html.escape(tagline)}</div></div>', unsafe_allow_html=True)
-        st.caption(_bdl_status(language, _bdl_ready()))
         language = st.radio(
             _sidebar_language_label(language),
             ['English', 'Español'],
@@ -183,7 +182,13 @@ def render_app_sidebar(current_page: str, *, language_key: str = 'global_languag
         st.session_state[GLOBAL_LANGUAGE_KEY] = language
         if normalize_language(language) == 'es':
             st.markdown(GLOBAL_UPLOAD_ES_CSS, unsafe_allow_html=True)
-        st.markdown('---')
+        if current_page != 'home':
+            # Native navigation preserves unsaved session data across the six app entrypoints.
+            from pathlib import Path
+            from streamlit.runtime.scriptrunner import get_script_run_ctx
+            context = get_script_run_ctx()
+            if context and Path(context.main_script_path).parent.name != 'pages':
+                st.page_link(Path(context.main_script_path).name, label='Home' if language == 'English' else 'Inicio')
         st.markdown(f'<div class="aba-sidebar-section">{html.escape(_section_label("Core", "Principal", language))}</div>', unsafe_allow_html=True)
         for item in CORE_TOOLS:
             _render_page_link(st, item, language, current_page)
@@ -193,6 +198,7 @@ def render_app_sidebar(current_page: str, *, language_key: str = 'global_languag
             for item in ADVANCED_TOOLS:
                 _render_page_link(st, item, language, current_page)
             _render_page_link(st, REPARODYNAMICS_PAGE, language, current_page)
+        st.caption(_bdl_status(language, _bdl_ready()))
     return normalize_language(language)
 
 

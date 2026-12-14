@@ -1,11 +1,18 @@
+"""Session-scoped price review and handoff to Subscriber Intelligence."""
 from __future__ import annotations
+
+from datetime import datetime, timezone
+from functools import partial
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
 
 from autonomous_betting_agent.commercial_platform_tools import normalize_workspace_id
 from autonomous_betting_agent.market_optimizer_preview import (
+    NO_PLAY,
     build_market_optimizer_preview_from_text,
+    csv_from_rows,
     export_avoid_list_csv,
     export_best_books_csv,
     export_chain_builder_csv,
@@ -13,81 +20,425 @@ from autonomous_betting_agent.market_optimizer_preview import (
     export_market_hunter_csv,
     export_market_optimizer_json,
     export_market_optimizer_manifest_json,
+    stable_hash,
 )
-from autonomous_betting_agent.row_normalizer import safe_text
+from autonomous_betting_agent.market_quote import MAX_AGE
+from autonomous_betting_agent.row_normalizer import ALIASES, clean_key, result_status, safe_text
 from autonomous_betting_agent.sidebar_nav import render_app_sidebar
+from autonomous_betting_agent.subscriber_intelligence import MARKET_HEADER, parse_csv_text
 
 st.set_page_config(page_title="Market Optimizer", layout="wide")
 LANG = render_app_sidebar("market_optimizer", language_key="market_optimizer_language")
 REPORT_KEY = "market_optimizer_preview_report"
-ROW_SOURCE_KEYS = ["odds_lock_pro_candidate_rows", "pro_predictor_latest_rows", "fresh_odds_slate_builder_rows"]
-HISTORY_SOURCE_KEYS = ["odds_lock_pro_locked_rows", "public_proof_dashboard_refresh_rows"]
-PAGE_CONTRACT_FIELDS = ("schema_version", "workspace_id", "optimizer_id", "optimizer_hash", "mode", "market_row_count", "history_row_count", "playable_count", "watch_count", "wait_count", "no_play_count", "market_hunter_rows", "best_book_rows", "chain_builder_rows", "avoid_list", "marco_mode", "safety_gates", "preview_only", "files_written", "live_changes")
-
+SOURCE_KEY = "market_optimizer_source_key"
+DRAFT_KEY = "market_optimizer_draft"
+ROW_SOURCE_KEYS = ("pro_predictor_latest_rows", "odds_lock_pro_candidate_rows", "fresh_odds_slate_builder_rows")
+HISTORY_SOURCE_KEYS = ("odds_lock_pro_locked_rows", "public_proof_dashboard_refresh_rows")
+WORKSPACE_FIELDS = {"workspace_id", "workspace", "test_window_id", "aba_test_window_id"}
+PAGE_CONTRACT_FIELDS = (
+    "schema_version", "workspace_id", "optimizer_id", "optimizer_hash", "mode", "market_row_count",
+    "history_row_count", "playable_count", "watch_count", "wait_count", "no_play_count", "market_hunter_rows",
+    "best_book_rows", "chain_builder_rows", "avoid_list", "marco_mode", "safety_gates", "preview_only",
+    "files_written", "live_changes",
+)
 TEXT = {
     "en": {
-        "title": "Market Optimizer", "caption": "Turns latest rows into Play / Watch / Avoid lists and compares prices.",
-        "how": "How to use this page", "how_text": "Run Pro Predictor or Odds Lock Pro first, then run this preview.",
-        "workspace_id": "Workspace ID", "bankroll": "Preview bankroll units", "auto_source": "Automatic source check", "run": "Run optimizer preview", "advanced": "Advanced manual input",
-        "market_csv": "Manual market rows CSV", "history_csv": "Optional history rows CSV", "summary": "Optimizer summary", "hunter": "Playable / watch rows", "books": "Best-book comparison", "chains": "Chain preview", "avoid": "Avoid list", "marco": "Pro view JSON", "safety": "Safety details",
-        "download_json": "Download optimizer JSON", "download_hunter": "Download playable rows CSV", "download_books": "Download book comparison CSV", "download_chains": "Download chain preview CSV", "download_avoid": "Download avoid list CSV", "download_marco": "Download pro view JSON", "download_manifest": "Download manifest JSON",
-        "preview_only": "Preview only", "no_files": "No files written.", "no_live": "No live changes.", "no_report": "Run the optimizer preview to view outputs.", "no_source": "No current rows found yet.",
+        "title": "Market Optimizer",
+        "caption": "Compare prices for the same selection, then check availability for each subscriber.",
+        "workspace_id": "Workspace ID", "bankroll": "Preview bankroll (units)",
+        "bad_workspace": "Use up to 48 lowercase letters, numbers, hyphens or single underscores for the workspace ID.",
+        "market_source": "Market source", "history_source": "History source",
+        "manual": "Enter prices or paste CSV", "upload": "Upload CSV", "manual_history": "None or paste CSV",
+        "pro_predictor_latest_rows": "Pro Predictor", "odds_lock_pro_candidate_rows": "Odds Lock Pro",
+        "fresh_odds_slate_builder_rows": "Fresh Odds Slate Builder",
+        "odds_lock_pro_locked_rows": "Locked results", "public_proof_dashboard_refresh_rows": "Proof Dashboard",
+        "market_csv": "Market rows (CSV)", "history_csv": "Historical results (CSV)",
+        "template": "Market CSV template", "format": "CSV format and price verification", "history": "Optional history",
+        "how": "Use one row per book and selection. Leave line blank for moneyline. Enter model probability as 0.60 or 60%. Use UTC for the event start and the observed price time.",
+        "attest": "Only confirm sports_analysis_supported when independent analysis supports this selection. For a future event, only use manual_verified, manual and true in the last three fields if you personally checked the price less than 15 minutes ago. Never substitute the file creation time.",
+        "scope": "Only session sources linked to this workspace appear here. Pasted or uploaded rows without a workspace ID belong to the selected workspace.",
+        "run": "Run optimizer preview", "no_report": "Choose a source or enter your market rows to start.",
+        "invalid": "Check the CSV headers, row lengths and workspace IDs. Supply market and selection columns, and use UTF-8.",
+        "expired": "A price has expired. Refresh the source and run the preview again.",
+        "changed": "Inputs changed. Run a new preview before using the results.",
+        "summary": "Price review", "hunter": "Markets", "books": "Best prices", "chains": "Combinations",
+        "chain_note": "Illustrative combinations use up to 24 eligible events. Combined prices are mathematical estimates. No combined quote has been verified.",
+        "avoid": "Exclusions", "marco": "Pro view JSON", "safety": "Technical details and safety",
+        "playable_count": "Qualified", "watch_count": "Watch", "wait_count": "Wait", "no_play_count": "No bet",
+        "next": "Review by subscriber", "snapshot": "Snapshot at", "expires": "Earliest price expiry",
+        "empty": "No matching rows.", "downloads": "Download snapshot",
+        "download_json": "Optimizer JSON", "download_hunter": "All markets CSV", "download_books": "Book comparison CSV",
+        "download_chains": "Combinations CSV", "download_avoid": "Exclusions CSV", "download_marco": "Pro view JSON",
+        "download_manifest": "Manifest JSON", "preview_only": "Preview only", "no_files": "No files written.",
+        "no_live": "No live changes.",
     },
     "es": {
-        "title": "Optimizador de Mercado", "caption": "Convierte filas recientes en listas y compara precios.",
-        "how": "Cómo usar esta página", "how_text": "Ejecuta Predictor Pro u Odds Lock Pro primero.",
-        "workspace_id": "ID de workspace", "bankroll": "Bankroll preview units", "auto_source": "Revisión automática", "run": "Ejecutar optimizer preview", "advanced": "Entrada manual avanzada",
-        "market_csv": "CSV manual de mercado", "history_csv": "CSV manual opcional", "summary": "Resumen optimizer", "hunter": "Filas jugar / observar", "books": "Comparación best-book", "chains": "Chain preview", "avoid": "Avoid list", "marco": "JSON pro view", "safety": "Detalles de seguridad",
-        "download_json": "Descargar JSON optimizer", "download_hunter": "Descargar CSV jugables", "download_books": "Descargar CSV libros", "download_chains": "Descargar CSV chain", "download_avoid": "Descargar CSV avoid", "download_marco": "Descargar JSON pro", "download_manifest": "Descargar JSON manifest",
-        "preview_only": "Solo preview", "no_files": "No escribe archivos.", "no_live": "No hace cambios live.", "no_report": "Ejecuta el preview para ver outputs.", "no_source": "No hay filas actuales.",
+        "title": "Optimizador de mercados",
+        "caption": "Compara cuotas de la misma selección y revisa la disponibilidad para cada suscriptor.",
+        "workspace_id": "ID del espacio de trabajo", "bankroll": "Saldo de simulación (unidades)",
+        "bad_workspace": "Usa hasta 48 letras minúsculas, números, guiones o guiones bajos individuales para el ID.",
+        "market_source": "Origen de los mercados", "history_source": "Origen del historial",
+        "manual": "Ingresar cuotas o pegar CSV", "upload": "Subir CSV", "manual_history": "Ninguno o pegar CSV",
+        "pro_predictor_latest_rows": "Predictor Pro", "odds_lock_pro_candidate_rows": "Odds Lock Pro",
+        "fresh_odds_slate_builder_rows": "Generador de cuotas recientes",
+        "odds_lock_pro_locked_rows": "Resultados registrados", "public_proof_dashboard_refresh_rows": "Panel de pruebas",
+        "market_csv": "Mercados (CSV)", "history_csv": "Resultados históricos (CSV)",
+        "template": "Plantilla CSV de mercados", "format": "Formato del CSV y verificación de cuotas", "history": "Historial opcional",
+        "how": "Usa una fila por casa y selección. Para ganador, deja line en blanco. Escribe la probabilidad del modelo como 0.60 o 60%. Usa UTC para el inicio del evento y la hora de observación de la cuota.",
+        "attest": "Confirma sports_analysis_supported solo si un análisis independiente respalda la selección. Para un evento futuro, usa manual_verified, manual y true en los últimos tres campos solo si verificaste la cuota personalmente hace menos de 15 minutos. No uses la hora de creación del archivo.",
+        "scope": "Solo se muestran fuentes de la sesión vinculadas a este espacio. Las filas pegadas o cargadas sin ID se asignan al espacio seleccionado.",
+        "run": "Comparar cuotas", "no_report": "Selecciona una fuente o agrega los mercados para comenzar.",
+        "invalid": "Revisa los encabezados, la longitud de las filas y los ID del espacio de trabajo. Incluye columnas de mercado y selección y usa UTF-8.",
+        "expired": "Una cuota venció. Actualiza los datos y repite la comparación.",
+        "changed": "Los datos cambiaron. Repite la comparación antes de usar los resultados.",
+        "summary": "Revisión de cuotas", "hunter": "Mercados", "books": "Mejores cuotas", "chains": "Combinadas",
+        "chain_note": "Los ejemplos incluyen hasta 24 eventos elegibles. Las cuotas combinadas son estimaciones matemáticas sin verificación de la casa.",
+        "avoid": "Exclusiones", "marco": "Vista profesional JSON", "safety": "Detalles técnicos y seguridad",
+        "playable_count": "Aptas", "watch_count": "Observar", "wait_count": "Esperar", "no_play_count": "No apostar",
+        "next": "Revisar por suscriptor", "snapshot": "Datos al", "expires": "Primer vencimiento de cuota",
+        "empty": "Sin filas para mostrar.", "downloads": "Descargar resultados",
+        "download_json": "Optimizador JSON", "download_hunter": "Todos los mercados CSV", "download_books": "Comparación de casas CSV",
+        "download_chains": "Combinadas CSV", "download_avoid": "Exclusiones CSV", "download_marco": "Vista profesional JSON",
+        "download_manifest": "Manifiesto JSON", "preview_only": "Solo simulación", "no_files": "Sin escritura de archivos.",
+        "no_live": "Sin cambios en vivo.",
     },
 }
 
+
 def t(key: str) -> str:
-    return TEXT.get(LANG, TEXT["en"]).get(key, key)
+    return TEXT[LANG][key]
 
-def _fragment(value: str | None) -> str:
-    return safe_text(value).split("_")[-1][:12] or "optimizer"
 
-def _session_rows_to_csv(keys: list[str]) -> tuple[str, str, int]:
+def invalidate() -> None:
+    for key in (REPORT_KEY, SOURCE_KEY, DRAFT_KEY, "subscriber_intelligence_report", "subscriber_export_center_report"):
+        st.session_state.pop(key, None)
+
+
+def reset_workspace() -> None:
+    invalidate()
+    for key in ("market_csv", "history_csv", "market_source", "history_source", "upload", "bankroll"):
+        st.session_state.pop(f"market_optimizer_{key}", None)
+
+
+def scoped(row: dict, workspace: str, *, allow_unmarked: bool) -> bool:
+    tags = [safe_text(value).lower() for key, value in row.items() if clean_key(key) in WORKSPACE_FIELDS]
+    return all(tag == workspace for tag in tags) if tags else allow_unmarked
+
+
+def session_sources(keys: tuple[str, ...], workspace: str) -> dict[str, str]:
+    sources = {}
     for key in keys:
         value = st.session_state.get(key)
-        if value is None:
+        rows = value.to_dict("records") if isinstance(value, pd.DataFrame) else value
+        if not isinstance(rows, (list, tuple)) or not rows or not all(isinstance(row, dict) for row in rows):
             continue
-        frame = pd.DataFrame(value)
-        if not frame.empty:
-            return frame.to_csv(index=False), key, int(len(frame))
-    return "", "", 0
+        # Fresh Odds also writes the predictor key. Its rows cannot inherit a prior scan's workspace.
+        bound_scan = (
+            key == "pro_predictor_latest_rows"
+            and safe_text(st.session_state.get("pro_predictor_latest_workspace_id")).lower() == workspace
+            and not any("slate_builder_source" in row for row in rows)
+        )
+        if all(scoped(row, workspace, allow_unmarked=bound_scan) for row in rows):
+            sources[key] = csv_from_rows(rows)
+    return sources
 
-st.title(t("title")); st.caption(t("caption")); st.info(f"**{t('how')}** — {t('how_text')}")
-workspace_id = normalize_workspace_id(st.text_input(t("workspace_id"), value=st.session_state.get("aba_test_window_id", "test_01"), key="market_optimizer_workspace_id"))
-bankroll = st.number_input(t("bankroll"), min_value=1.0, value=1000.0, step=50.0, key="market_optimizer_bankroll")
-auto_market_csv, market_source, market_count = _session_rows_to_csv(ROW_SOURCE_KEYS)
-auto_history_csv, history_source, history_count = _session_rows_to_csv(HISTORY_SOURCE_KEYS)
-st.subheader(t("auto_source")); cols = st.columns(3); cols[0].metric("market rows found", market_count); cols[1].metric("history rows found", history_count); cols[2].metric("source", market_source or "none")
-if market_count <= 0: st.warning(t("no_source"))
-with st.expander(t("advanced"), expanded=False):
-    market_csv = st.text_area(t("market_csv"), value=auto_market_csv, key="market_optimizer_market_csv", height=220)
-    history_csv = st.text_area(t("history_csv"), value=auto_history_csv, key="market_optimizer_history_csv", height=160)
-if st.button(t("run"), key="market_optimizer_run", type="primary"):
-    st.session_state[REPORT_KEY] = build_market_optimizer_preview_from_text(workspace_id, market_csv or auto_market_csv, history_csv or auto_history_csv, bankroll)
-report = st.session_state.get(REPORT_KEY, {})
-if not report:
-    st.info(t("no_report")); st.stop()
-metrics = st.columns(8); metrics[0].metric("markets", report.get("market_row_count", 0)); metrics[1].metric("playable", report.get("playable_count", 0)); metrics[2].metric("watch", report.get("watch_count", 0)); metrics[3].metric("wait", report.get("wait_count", 0)); metrics[4].metric("no play", report.get("no_play_count", 0)); metrics[5].metric("low risk", report.get("low_risk_count", 0)); metrics[6].metric("high risk", report.get("high_risk_count", 0)); metrics[7].metric("hash", _fragment(report.get("optimizer_hash")))
-tabs = st.tabs([t("summary"), t("hunter"), t("books"), t("chains"), t("avoid"), t("marco")])
-with tabs[0]: st.json({field: report.get(field) for field in PAGE_CONTRACT_FIELDS})
-with tabs[1]: st.dataframe(pd.DataFrame(report.get("market_hunter_rows") or []), use_container_width=True, hide_index=True)
-with tabs[2]: st.dataframe(pd.DataFrame(report.get("best_book_rows") or []), use_container_width=True, hide_index=True)
-with tabs[3]: st.dataframe(pd.DataFrame(report.get("chain_builder_rows") or []), use_container_width=True, hide_index=True)
-with tabs[4]: st.dataframe(pd.DataFrame(report.get("avoid_list") or []), use_container_width=True, hide_index=True)
-with tabs[5]: st.json(report.get("marco_mode") or {})
-with st.expander(t("safety"), expanded=False): st.json(report.get("safety_gates") or {})
-suffix = f"{safe_text(report.get('workspace_id'))}_{_fragment(report.get('optimizer_hash'))}"
-st.download_button(t("download_json"), export_market_optimizer_json(report).encode("utf-8"), file_name=f"aba_market_optimizer_{suffix}.json", mime="application/json", key=f"market_optimizer_json_{safe_text(report.get('optimizer_hash'))}")
-st.download_button(t("download_hunter"), export_market_hunter_csv(report).encode("utf-8"), file_name=f"aba_market_hunter_{suffix}.csv", mime="text/csv", key=f"market_hunter_csv_{safe_text(report.get('optimizer_hash'))}")
-st.download_button(t("download_books"), export_best_books_csv(report).encode("utf-8"), file_name=f"aba_best_books_{suffix}.csv", mime="text/csv", key=f"market_books_csv_{safe_text(report.get('optimizer_hash'))}")
-st.download_button(t("download_chains"), export_chain_builder_csv(report).encode("utf-8"), file_name=f"aba_chain_builder_{suffix}.csv", mime="text/csv", key=f"market_chains_csv_{safe_text(report.get('optimizer_hash'))}")
-st.download_button(t("download_avoid"), export_avoid_list_csv(report).encode("utf-8"), file_name=f"aba_avoid_list_{suffix}.csv", mime="text/csv", key=f"market_avoid_csv_{safe_text(report.get('optimizer_hash'))}")
-st.download_button(t("download_marco"), export_marco_mode_json(report).encode("utf-8"), file_name=f"aba_marco_mode_{suffix}.json", mime="application/json", key=f"market_marco_json_{safe_text(report.get('optimizer_hash'))}")
-st.download_button(t("download_manifest"), export_market_optimizer_manifest_json(report).encode("utf-8"), file_name=f"aba_market_optimizer_manifest_{suffix}.json", mime="application/json", key=f"market_manifest_json_{safe_text(report.get('optimizer_hash'))}")
+
+def validate_csv(data: str, workspace: str, *, history: bool = False) -> str:
+    rows = parse_csv_text(data)
+    if not rows or not all(scoped(row, workspace, allow_unmarked=True) for row in rows):
+        raise ValueError("workspace or rows")
+    fields = set(rows[0])
+    if history:
+        if fields.intersection(ALIASES["result_status"]):
+            for row in rows:
+                row["result"] = result_status(row)
+        elif not fields.intersection({"clv", "closing_line_value", "roi", "profit_units", "unit_profit"}):
+            raise ValueError("history header")
+    elif not (fields.intersection({"market_type", "market", "bet_type", "selected_market", "type"})
+              and fields.intersection({"selection", "pick", "prediction", "selected_pick", "outcome"})):
+        raise ValueError("market header")
+    return csv_from_rows(rows)
+
+
+def choose_source(kind: str, sources: dict[str, str], manual: list[str]) -> str:
+    options = [*manual, *sources] if kind == "history_source" else [*sources, *manual]
+    previous = draft.get(kind)
+    index = options.index(previous) if previous in options else 0
+    return st.selectbox(t(kind), options, index=index, format_func=t, key=f"market_optimizer_{kind}")
+
+
+def tr(en: str, es: str) -> str:
+    return es if LANG == "es" else en
+
+
+def append_quote(workspace: str, prefix: str) -> None:
+    """Form callback. Only append a complete, explicitly verified observation."""
+    state = st.session_state
+    invalidate()
+
+    def get(field):
+        return state.get(prefix + field)
+
+    status = prefix + "status"
+    state[status] = "missing"
+    row = {k: safe_text(get(k)) for k in ("event_id", "event", "sport", "selection", "sportsbook", "market_type")}
+    if not all(row.values()) or get("decimal_odds") is None or get("percent") is None:
+        return
+    if (row["market_type"] == "moneyline") != (get("line") is None):
+        state[status] = "line"
+        return
+    if not get("attest") or not get("support"):
+        state[status] = "confirm"
+        return
+    zone = ZoneInfo(get("zone"))
+    observed, start = (get(field) for field in ("observed", "start"))
+    state[status] = "time"
+    if not observed or not start:
+        return
+    if isinstance(observed, str):
+        try:
+            observed, start = (datetime.strptime(text, "%Y-%m-%d %H:%M") for text in (observed, start))
+        except ValueError:
+            return
+    now = datetime.now(timezone.utc)
+    observed = observed.replace(tzinfo=zone).astimezone(timezone.utc)
+    start = start.replace(tzinfo=zone).astimezone(timezone.utc)
+    if not now - MAX_AGE < observed <= now < start:
+        return
+    row.update(
+        decimal_odds=get("decimal_odds"), model_probability=get("percent") / 100, line=get("line"),
+        sports_analysis_supported=True, event_start_utc=start.isoformat(), price_timestamp=observed.isoformat(),
+        source_mode="manual_verified", verification_method="manual", manual_attestation=True,
+    )
+    previous = state.get("market_optimizer_market_csv", "")
+    try:
+        rows = parse_csv_text(validate_csv(previous, workspace)) if previous.strip() else []
+    except ValueError:
+        state[status] = "invalid"
+        return
+    for field in rows[0] if rows else ["workspace_id"]:
+        if clean_key(field) in WORKSPACE_FIELDS:
+            row[field] = workspace
+    state["market_optimizer_market_csv"] = csv_from_rows([*rows, row])
+    state[status] = "added"
+    # Preserve the event and selection for book comparisons. Each new quote
+    # requires a fresh time and both confirmations, even for the same book.
+    for key in ("sportsbook", "decimal_odds", "observed", "attest", "support"):
+        state.pop(prefix + key, None)
+
+
+def quote_form(workspace: str) -> None:
+    prefix = f"quote_{workspace}_"
+    with st.form(prefix + "form"):
+        left, right = st.columns(2)
+        left.text_input(tr("Event ID", "ID del evento"), key=prefix + "event_id")
+        right.text_input(tr("Sport", "Deporte"), key=prefix + "sport")
+        st.text_input(tr("Event", "Evento"), key=prefix + "event")
+        left, right = st.columns(2)
+        names = {"moneyline": tr("Winner", "Ganador"), "spread": tr("Spread", "Hándicap"), "total": "Total"}
+        left.selectbox(tr("Market", "Mercado"), list(names), format_func=names.get, key=prefix + "market_type")
+        right.number_input(tr("Line · blank for winner", "Línea · vacía para ganador"), value=None, key=prefix + "line")
+        st.text_input(tr("Selection", "Selección"), key=prefix + "selection")
+        st.number_input(tr("Model probability (%)", "Probabilidad del modelo (%)"), 0.01, 99.99, value=None, key=prefix + "percent")
+        left, right = st.columns(2)
+        left.text_input(tr("Sportsbook", "Casa de apuestas"), key=prefix + "sportsbook")
+        right.number_input(tr("Decimal price", "Cuota decimal"), min_value=1.001, value=None, step=0.01, format="%.3f", key=prefix + "decimal_odds")
+        st.radio(tr("Time zone", "Zona horaria"), ["UTC", "America/Mexico_City"], horizontal=True, key=prefix + "zone")
+        for key, label in (("start", tr("Event start", "Inicio del evento")), ("observed", tr("Price observed", "Hora de consulta de la cuota"))):
+            if hasattr(st, "datetime_input"):
+                st.datetime_input(label, value=None, step=60, key=prefix + key)
+            else:
+                st.text_input(label + " (YYYY-MM-DD HH:MM)", key=prefix + key)
+        st.checkbox(tr("I checked this price at this book.", "Verifiqué esta cuota en esta casa."), key=prefix + "attest")
+        st.checkbox(tr("Independent sports analysis supports this selection.", "Un análisis deportivo independiente respalda esta selección."), key=prefix + "support")
+        st.form_submit_button(tr("Add price", "Agregar cuota"), on_click=append_quote, args=(workspace, prefix))
+    status = st.session_state.pop(prefix + "status", None)
+    if status == "added":
+        st.success(tr("Price added. Compare another book or run the preview. Edit or remove rows below.",
+                      "Cuota agregada. Compara otra casa o ejecuta la simulación. Edita o elimina filas abajo."))
+    elif status:
+        st.error({
+            "invalid": t("invalid"),
+            "missing": tr("Complete the event, selection, probability, book and price.", "Completa el evento, selección, probabilidad, casa y cuota."),
+            "line": tr("Enter a line only for spreads and totals.", "Ingresa una línea solo para hándicaps y totales."),
+            "confirm": tr("Both confirmations are required.", "Se necesitan las dos confirmaciones."),
+            "time": tr("Enter a future start and a price observed in the last 15 minutes.", "Ingresa un inicio futuro y una cuota observada en los últimos 15 minutos."),
+        }[status])
+
+
+def price_expiry(report: dict) -> datetime | None:
+    return min(
+        (datetime.fromisoformat(row["expires_at_utc"].replace("Z", "+00:00"))
+         for row in report["market_hunter_rows"] if row["final_action"] != NO_PLAY),
+        default=None,
+    )
+
+
+def review_table(rows: list[dict]) -> pd.DataFrame:
+    """Lead with decisions and prices. Keep exact export fields in the technical view."""
+    labels = {
+        "final_action": "Decisión", "event": "Evento", "sport": "Deporte", "event_id": "ID del evento",
+        "selection": "Selección", "market_type": "Mercado", "line": "Línea",
+        "sportsbook": "Casa", "decimal_odds": "Cuota", "minimum_playable_odds": "Cuota mínima",
+        "best_sportsbook": "Mejor casa", "best_decimal_odds": "Mejor cuota", "book_count": "Casas",
+        "model_probability": "Prob. del modelo", "implied_probability": "Prob. implícita", "ev": "VE",
+        "blockers": "Motivos", "expires_at_utc": "Vence (UTC)", "suggested_stake_units": "Unidades",
+        "player": "Jugador", "prop_name": "Estadística", "team": "Equipo",
+        "blocked_count": "Excluidas", "row_count": "Filas", "avoid_reasons": "Motivos de exclusión",
+        "selections": "Selecciones", "sportsbooks": "Casas", "combined_decimal_odds": "Cuota estimada",
+        "combined_probability": "Prob. estimada", "combined_ev": "VE estimado",
+    }
+    table = pd.DataFrame(rows).filter(items=labels).dropna(how="all", axis=1)
+    if LANG == "es":
+        if "final_action" in table:
+            table["final_action"] = table["final_action"].replace({
+                "PLAYABLE VALUE": "Apta", "NO BET": "No apostar", "WAIT FOR BETTER ODDS": "Esperar mejor cuota",
+                "WATCH ONLY": "Observar", "CHAIN PREVIEW": "Simulación", "DO NOT USE": "Descartada",
+            })
+        return table.rename(columns=labels)
+    return table.rename(columns=lambda key: key.replace("_", " ").capitalize() if key != "ev" else "EV")
+
+
+st.title(t("title"))
+st.caption(t("caption"))
+left, right = st.columns(2)
+workspace_text = left.text_input(
+    t("workspace_id"), value=st.session_state.get("aba_subscriber_workspace") or st.session_state.get("aba_test_window_id") or "test_01",
+    key="market_optimizer_workspace_id", on_change=reset_workspace,
+)
+workspace_id = normalize_workspace_id(workspace_text)
+if workspace_text.strip() != workspace_id:
+    st.error(t("bad_workspace"))
+    st.stop()
+
+draft = st.session_state.get(DRAFT_KEY, {})
+if draft.get("workspace", workspace_id) != workspace_id:
+    reset_workspace()
+    draft = {}
+bankroll = right.number_input(
+    t("bankroll"), min_value=1.0, value=draft.get("bankroll", 1000.0), step=50.0, key="market_optimizer_bankroll",
+)
+st.caption(t("scope"))
+market_sources = session_sources(ROW_SOURCE_KEYS, workspace_id)
+market_source = choose_source("market_source", market_sources, ["manual", "upload"])
+with st.expander(t("format")):
+    st.download_button(t("template"), MARKET_HEADER, "aba_markets.csv", "text/csv")
+    st.code(MARKET_HEADER, language=None)
+    st.write(t("how"))
+    st.write(t("attest"))
+
+if market_source == "manual":
+    with st.expander(tr("Add a price by hand", "Agregar una cuota manualmente")):
+        quote_form(workspace_id)
+    if "market_optimizer_market_csv" not in st.session_state:
+        st.session_state["market_optimizer_market_csv"] = draft.get("market_csv", "")
+    market_csv = st.text_area(t("market_csv"), key="market_optimizer_market_csv")
+elif market_source == "upload":
+    upload = st.file_uploader(t("market_csv"), type=["csv"], key="market_optimizer_upload")
+    try:
+        market_csv = upload.getvalue().decode("utf-8-sig") if upload else ""
+    except UnicodeDecodeError:
+        invalidate()
+        st.error(t("invalid"))
+        st.stop()
+else:
+    market_csv = market_sources[market_source]
+
+with st.expander(t("history")):
+    history_sources = session_sources(HISTORY_SOURCE_KEYS, workspace_id)
+    history_source = choose_source("history_source", history_sources, ["manual_history"]) if history_sources else "manual_history"
+    if history_source == "manual_history":
+        history_csv = st.text_area(t("history_csv"), value=draft.get("history_csv", ""), key="market_optimizer_history_csv")
+    else:
+        history_csv = history_sources[history_source]
+
+# Streamlit discards file upload widgets on navigation. Restore the chosen CSV
+# as editable text on return. Removing a file still clears the previous result.
+source_key = "manual" if market_source == "upload" else market_source
+fingerprint = stable_hash("inputs", [workspace_id, bankroll, source_key, market_csv, history_source, history_csv])
+if REPORT_KEY in st.session_state and draft.get("fingerprint") != fingerprint:
+    invalidate()
+    st.info(t("changed"))
+run = st.button(t("run"), key="market_optimizer_run", type="primary")
+if run:
+    invalidate()
+report = st.session_state.get(REPORT_KEY)
+if not run and not report:
+    st.caption(t("no_report"))
+    st.stop()
+
+# Deferred downloads run outside the Streamlit script. Bind the validated
+# inputs so an idle tab can re-score them at click time without session access.
+try:
+    build = partial(
+        build_market_optimizer_preview_from_text, workspace_id, validate_csv(market_csv, workspace_id),
+        validate_csv(history_csv, workspace_id, history=True) if history_csv.strip() else "", bankroll,
+    )
+    if run:
+        report = build()
+except (ValueError, ArithmeticError):
+    invalidate()
+    st.error(t("invalid"))
+    st.stop()
+
+if run:
+    st.session_state[REPORT_KEY] = report
+    st.session_state[SOURCE_KEY] = source_key
+    st.session_state["aba_subscriber_workspace"] = workspace_id
+    st.session_state[DRAFT_KEY] = {
+        "workspace": workspace_id, "bankroll": bankroll, "fingerprint": fingerprint,
+        "market_source": source_key, "history_source": history_source,
+        "market_csv": market_csv if source_key == "manual" else "",
+        "history_csv": history_csv if history_source == "manual_history" else "",
+    }
+
+try:
+    expiry = price_expiry(report)
+    expired = expiry is not None and expiry <= datetime.now(timezone.utc)
+except (KeyError, TypeError, ValueError, AttributeError):
+    expired = True
+if expired:
+    invalidate()
+    st.warning(t("expired"))
+    st.stop()
+
+st.subheader(t("summary"))
+st.caption(f"{t('snapshot')} {report['generated_at_utc']}" + (f" · {t('expires')} {expiry.isoformat()}" if expiry else ""))
+for column, key in zip(st.columns(4), ("playable_count", "watch_count", "wait_count", "no_play_count")):
+    column.metric(t(key), report[key])
+st.page_link("pages/subscriber_intelligence.py", label=t("next"))
+tables = {"hunter": "market_hunter_rows", "books": "best_book_rows", "avoid": "avoid_list", "chains": "chain_builder_rows"}
+for tab, (label, key) in zip(st.tabs([t(name) for name in tables]), tables.items()):
+    with tab:
+        if label == "chains":
+            st.caption(t("chain_note"))
+        if report[key]:
+            st.dataframe(review_table(report[key]), hide_index=True)
+        else:
+            st.caption(t("empty"))
+
+with st.expander(t("safety")):
+    st.caption(" ".join(t(key) for key in ("preview_only", "no_files", "no_live")))
+    st.json({field: report.get(field) for field in PAGE_CONTRACT_FIELDS}, expanded=False)
+    st.write(t("marco"))
+    st.json(report["marco_mode"], expanded=False)
+
+st.subheader(t("downloads"))
+suffix = f"{workspace_id}_{report['optimizer_hash'].split('_')[-1][:12]}"
+exports = (
+    ("download_json", "market_optimizer", "json", export_market_optimizer_json),
+    ("download_hunter", "market_hunter", "csv", export_market_hunter_csv),
+    ("download_books", "best_books", "csv", export_best_books_csv),
+    ("download_chains", "chain_builder", "csv", export_chain_builder_csv),
+    ("download_avoid", "avoid_list", "csv", export_avoid_list_csv),
+    ("download_marco", "marco_mode", "json", export_marco_mode_json),
+    ("download_manifest", "market_optimizer_manifest", "json", export_market_optimizer_manifest_json),
+)
+columns = st.columns(2)
+for index, (label, name, ext, export) in enumerate(exports):
+    data = (lambda fn=export, builder=build: fn(builder())) if hasattr(st, "App") else export(report)
+    with columns[index % 2]:
+        st.download_button(
+            t(label), data, file_name=f"aba_{name}_{workspace_id}.{ext}",
+            mime="application/json" if ext == "json" else "text/csv", key=f"{name}_{ext}_{suffix}",
+        )

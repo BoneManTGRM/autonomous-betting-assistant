@@ -29,7 +29,11 @@ def open_session() -> LocalAccessSession:
 
 
 def check_local_access(name: str, passcode: str, secrets: Mapping[str, Any] | None = None) -> LocalAccessSession:
-    source = dict(secrets or {})
+    try:
+        source = dict(secrets or {})
+    except FileNotFoundError:
+        # Streamlit may have no secrets.toml on environment-only installations.
+        source = {}
 
     def get(key: str, default: str = "") -> str:
         return str(source.get(key) or os.getenv(key, default)).strip()
