@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
+import math
 from datetime import datetime, timezone
 from io import BytesIO
 from typing import Any, Iterable, Mapping
@@ -22,7 +23,7 @@ from autonomous_betting_agent.report_public_quality import (
     sanitize_public_text,
 )
 
-PATCH_VERSION = "direct_second_page_v11_shared_snapshot_custom_brand"
+PATCH_VERSION = "direct_second_page_v12_ticket_evidence"
 GOLD = (241, 184, 45)
 GREEN = (61, 205, 84)
 RED = (190, 30, 28)
@@ -146,10 +147,18 @@ class ParlayCandidate:
     quoted_book: str = ""
     quoted_timestamp: str = ""
     quote_verification_method: str = ""
+    ticket_id: str = ""
+    weakest_leg: int | None = None
+    contributions: list[dict[str, Any]] = field(default_factory=list)
+    decision_version: str = ""
+    reasons: list[str] = field(default_factory=list)
+    expires_at_utc: str = ""
+    probability_lower: float | None = None
+    uncertainty_adjusted_ev: float | None = None
 
 
 def _clean(value: Any) -> str:
-    return re.sub(r"\s+", " ", str(value or "").replace("−", "-").replace("–", "-").replace("—", "-").strip())
+    return re.sub(r"\s+", " ", str(value if value is not None else "").replace("−", "-").replace("–", "-").replace("—", "-").strip())
 
 
 def _row(value: Any) -> dict[str, Any]:
@@ -191,7 +200,7 @@ def _tr(value: Any, lang: str) -> str:
         ("Page 1 remains the straight-bet anchor; Page 2 shows demonstration calculations only.", "La página 1 conserva el ancla de apuesta directa; la página 2 muestra solo cálculos de demostración."),
         ("DEMONSTRATION CALCULATION", "CÁLCULO DE DEMOSTRACIÓN"),
         ("DEMONSTRATION WATCHLIST", "SEGUIMIENTO DE DEMOSTRACIÓN"),
-        ("Cross-game chains: independent probability and price products are labeled estimates.", "Cadenas entre partidos: los productos independientes de probabilidad y cuota se identifican como estimaciones."),
+        ("Cross-game parlays use estimates until the quote and joint probability are verified.", "Los parlays entre partidos usan estimaciones hasta validar la cuota y la probabilidad conjunta."),
         ("Same-game parlays: require a sportsbook SGP quote plus a validated joint-probability method.", "Parlays del mismo partido: requieren una cuota SGP de la casa y un método validado de probabilidad conjunta."),
         ("Props: each leg requires its own market-specific model probability and current price.", "Props: cada selección requiere su propia probabilidad de modelo para ese mercado y una cuota actual."),
         ("Live / flash: cancel when the market starts, suspends, expires, or changes price.", "En vivo / flash: cancelar cuando el mercado inicia, se suspende, vence o cambia de cuota."),
@@ -295,7 +304,8 @@ def _num(value: Any) -> float | None:
     if not text:
         return None
     try:
-        return float(text)
+        result = float(text)
+        return result if math.isfinite(result) else None
     except Exception:
         return None
 
@@ -304,7 +314,7 @@ def _prob(value: Any) -> float | None:
     num = _num(value)
     if num is None:
         return None
-    if abs(num) > 1:
+    if _clean(value).endswith("%"):
         num /= 100.0
     return num if 0 <= num <= 1 else None
 
@@ -321,7 +331,7 @@ def _decimal(value: Any) -> float | None:
 
 
 def _pct(num: float | None) -> str:
-    return "N/A" if num is None else f"{num:.0%}"
+    return "N/A" if num is None else f"{num:.1%}"
 
 
 def _spct(num: float | None) -> str:
@@ -333,7 +343,7 @@ def _ev(num: float | None) -> str:
 
 
 def _odds(num: float | None) -> str:
-    return "N/A" if num is None else f"{num:.2f}".rstrip("0").rstrip(".")
+    return "N/A" if num is None else f"{num:.3f}".rstrip("0").rstrip(".")
 
 
 def _sport_family(data: dict[str, Any]) -> str:
@@ -469,27 +479,31 @@ def _candidate(item: Mapping[str, Any], parent: dict[str, Any], sport: str) -> M
             for key in ('verified_provider_event_id', 'current_provider_event_id'):
                 if key not in item:
                     context.pop(key, None)
+        # Cross-event legs cannot inherit the anchor's event name or time.
+        if _event_id(item) and _event_id(item) != _event_id(parent):
+            for key in (*EVENT_ID_KEYS, "public_event", "event", "event_name", "matchup", "game",
+                        "event_start_utc", "start_time", "commence_time", "scheduled_at"):
+                context.pop(key, None)
     merged = canonical_market_row({**context, **{key: value for key, value in item.items() if key != '_report_anchor'}})
     if accounting_quarantined(parent) or accounting_quarantined(item):
         merged['report_accounting_quarantined'] = True
     raw = _get(merged, 'selected_market', 'market_raw', 'raw_market', 'market_type', 'market', 'market_name', 'key', 'name', default='Primary market')
     selection = _get(merged, 'selected_pick', 'selection', 'prediction', 'pick', 'outcome', 'side', 'label', default='Selection')
     line = _get(merged, 'line', 'selected_line', 'point', 'handicap', 'total', 'threshold')
-    dec = _decimal(_get(item, "decimal_odds", "decimal_price", "price", "odds", "best_price", "american_odds", default=_get(parent, "verified_price", "decimal_price", "decimal_odds", "odds", "best_price", "american_odds")))
+    observation = parent if anchor else item
+    price = _get(observation, "verified_price", "decimal_odds", "decimal_price", "price", "odds", "best_price")
+    dec = _num(price) if price else _decimal(_get(observation, "american_odds", "odds_american"))
+    if dec is not None and dec <= 1:
+        dec = None
     normal = _normal_market(raw, sport)
     group = _market_group(normal)
-    item_prob = next((_prob(item.get(key)) for key in PROP_MODEL_KEYS if _prob(item.get(key)) is not None), None)
-    if group in {"prop", "flash"} or normal in {"player_props", "corners", "throw_ins", "free_kicks", "cards", "next_score"}:
-        prob = item_prob
-    else:
-        prob = item_prob or _prob(_get(parent, "learned_model_probability", "model_probability_clean", "model_probability", "final_probability"))
+    # A child requires its own forecast and price. In particular, p=0
+    # must not fall through to a positive probability from another market.
+    from .parlay_engine import model_probability
+    prob = model_probability(observation)
     implied = 1.0 / dec if dec else None
-    edge = _prob(_get(item, "edge", "model_market_edge", default=_get(parent, "model_market_edge", "edge")))
-    if edge is None and prob is not None and implied is not None:
-        edge = prob - implied
-    ev_value = _num(_get(item, "ev", "expected_value", "expected_value_per_unit", default=_get(parent, "expected_value_per_unit", "expected_value", "ev")))
-    if ev_value is None and prob is not None and dec is not None:
-        ev_value = prob * dec - 1.0
+    edge = prob - implied if prob is not None and implied is not None else None
+    ev_value = prob * dec - 1.0 if prob is not None and dec is not None else None
     # Report Studio verifies the anchor before this renderer runs. Recheck it
     # at render time and require an independent receipt for each extra leg.
     studio_verified = None
@@ -501,7 +515,7 @@ def _candidate(item: Mapping[str, Any], parent: dict[str, Any], sport: str) -> M
             dec, prob = receipt["verified_price"], receipt["model_probability"]
             implied, edge, ev_value = receipt["market_probability"], receipt["model_market_edge"], receipt["expected_value_per_unit"]
     fair = 1.0 / prob if prob and prob > 0 else None
-    target = fair + 0.02 if fair else None
+    target = fair
     manual_verified = is_manual_verified_input(merged)
     synthetic_fixture = _synthetic_demo_fixture(merged)
     provider = _provider(item) or _provider(parent) or ("Manual operator entry" if manual_verified else "")
@@ -578,7 +592,7 @@ def _market_identity(market: MarketCandidate) -> tuple[str, str, str, str, str]:
     return (market.provider_event_id or market.event_name.casefold(), market.normalized_market, market.full_label.casefold(), market.line, _odds(market.decimal_odds))
 
 
-def discover_markets(pick: Any) -> tuple[list[MarketCandidate], dict[str, Any]]:
+def discover_markets(pick: Any, *, observations: list | None = None) -> tuple[list[MarketCandidate], dict[str, Any]]:
     data = _row(pick)
     sport = _sport_family(data)
     items: list[dict[str, Any]] = []
@@ -586,6 +600,8 @@ def discover_markets(pick: Any) -> tuple[list[MarketCandidate], dict[str, Any]]:
         items.extend(_parse_markets(data.get(key)))
     items.insert(0, {'_report_anchor': True})
     candidates = [_candidate(item, data, sport) for item in items]
+    if observations is not None:
+        observations.extend(zip(candidates, [data, *items[1:]]))
     seen = set()
     unique: list[MarketCandidate] = []
     for c in candidates:
@@ -615,24 +631,6 @@ def _anchor_market(data: dict[str, Any]) -> MarketCandidate:
     return _candidate({'_report_anchor': True}, data, sport)
 
 
-def _is_same_event(a: MarketCandidate, b: MarketCandidate) -> bool:
-    return bool(a.provider_event_id and b.provider_event_id and a.provider_event_id == b.provider_event_id)
-
-
-def _quote_leg_ids(value: Any) -> list[str]:
-    if isinstance(value, (list, tuple, set)):
-        return sorted(_clean(item).lower() for item in value if _clean(item))
-    if isinstance(value, str):
-        text = value.strip()
-        if text.startswith("["):
-            try:
-                return _quote_leg_ids(json.loads(text))
-            except Exception:
-                pass
-        return sorted(part.strip().lower() for part in re.split(r"[|;,]", text) if part.strip())
-    return []
-
-
 def _quote_timestamp_is_fresh(value: Any) -> bool:
     text = _clean(value)
     if text.lower() in {"now", "current"}:
@@ -644,34 +642,6 @@ def _quote_timestamp_is_fresh(value: Any) -> bool:
     parsed = parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
     age = (datetime.now(timezone.utc) - parsed).total_seconds()
     return -300 <= age <= 900
-
-
-def _quote_is_verified(quote: Mapping[str, Any]) -> bool:
-    book = _book(quote)
-    timestamp = _timestamp(quote)
-    if not book or not timestamp or not _quote_timestamp_is_fresh(timestamp):
-        return False
-    mode = _get(quote, "source_mode", "report_source_mode").lower().replace("-", "_").replace(" ", "_")
-    method = _get(quote, "verification_method", "price_verification_method").lower()
-    attestation = _get(quote, "manual_attestation", "operator_attestation", "price_attested").lower()
-    manual = mode in {"manual_verified", "manually_verified", "manual_verified_input"} and method in {"manual", "operator", "manual_entry", "manual_verified"} and attestation in {"1", "true", "yes", "attested", "confirmed"}
-    provider = provider_state(quote) == "Provider matched" or _get(quote, "provider_verified", "odds_verified", "price_verified").lower() in {"1", "true", "yes", "verified", "current", "matched"}
-    synthetic_fixture = _synthetic_demo_fixture(quote) and method in {"synthetic", "test_fixture", "validation_fixture"}
-    return manual or provider or synthetic_fixture
-
-
-def _matching_parlay_quote(legs: list[MarketCandidate], parent: Mapping[str, Any]) -> dict[str, Any] | None:
-    leg_ids = sorted(leg.provider_event_id.lower() for leg in legs if leg.provider_event_id)
-    leg_keys = sorted(f"{leg.provider_event_id}|{leg.full_label}".lower() for leg in legs)
-    raw_quotes = parent.get("parlay_price_quotes") or parent.get("combined_price_quotes") or []
-    quotes = _parse_markets(raw_quotes)
-    for quote in quotes:
-        quote_keys = _quote_leg_ids(quote.get("leg_keys"))
-        quote_ids = _quote_leg_ids(quote.get("leg_event_ids") or quote.get("event_ids"))
-        exact_match = bool(quote_keys and quote_keys == leg_keys) or bool(quote_ids and quote_ids == leg_ids)
-        if exact_match:
-            return quote
-    return None
 
 
 def _leg_is_eligible(market: MarketCandidate) -> tuple[bool, str]:
@@ -703,166 +673,80 @@ def _leg_is_eligible(market: MarketCandidate) -> tuple[bool, str]:
     return True, "eligible"
 
 
-def _pricing_source_for(legs: list[MarketCandidate], parent: dict[str, Any]) -> tuple[str, float | None, str, str, str, str]:
-    same_game = any(_is_same_event(a, b) for i, a in enumerate(legs) for b in legs[i + 1:])
-    quote = _matching_parlay_quote(legs, parent)
-    if quote is None and same_game:
-        returned = _decimal(_get(parent, "sportsbook_parlay_price", "sgp_decimal_odds", "same_game_parlay_price"))
-        if returned:
-            quote = {**parent, "decimal_odds": returned}
-    if quote is not None:
-        returned = _decimal(_get(quote, "decimal_odds", "decimal_price", "price", "provider_parlay_price", "parlay_decimal_odds"))
-        if returned and _quote_is_verified(quote):
-            mode = _get(quote, "source_mode").lower().replace("-", "_")
-            method = "manual_verified" if mode in {"manual_verified", "manually_verified", "manual_verified_input"} else "synthetic_fixture" if _synthetic_demo_fixture(quote) else "automated_provider"
-            return SPORTSBOOK_RETURNED_PARLAY_PRICE, returned, "exact leg-matched sportsbook parlay quote", _book(quote), _timestamp(quote), method
-        return UNPRICED_PARLAY, None, "Matched combined quote is missing a current verified book, price, or timestamp.", _book(quote), _timestamp(quote), ""
-    if same_game:
-        return UNPRICED_PARLAY, None, "Same-game correlation cannot be priced from independent leg multiplication.", "", "", ""
-    if all(leg.decimal_odds for leg in legs):
-        product = 1.0
-        for leg in legs:
-            product *= float(leg.decimal_odds or 1.0)
-        return SYNTHETIC_PRODUCT_PRICE, product, "independent cross-game price estimate; confirm an exact sportsbook parlay quote", "", "", ""
-    return UNPRICED_PARLAY, None, "combined price unavailable", "", "", ""
-
-
-def _joint_probability(parent: Mapping[str, Any]) -> float | None:
-    return _prob(_get(parent, "joint_model_probability", "parlay_model_probability", "sgp_model_probability"))
-
-
-def _correlation_method(parent: Mapping[str, Any]) -> str:
-    return _get(parent, "correlation_method", "joint_probability_method", "parlay_model_method")
-
-
-def _correlation_for(legs: list[MarketCandidate], pricing_source: str, parent: Mapping[str, Any]) -> tuple[str, str]:
-    same_events = sum(1 for i, a in enumerate(legs) for b in legs[i + 1:] if _is_same_event(a, b))
-    labels = [leg.full_label.lower() for leg in legs]
-    if len(labels) != len(set(labels)):
-        return "blocked", "Duplicate market exposure."
-    if same_events and pricing_source != SPORTSBOOK_RETURNED_PARLAY_PRICE:
-        return "blocked", "Same-game correlation cannot be priced from independent leg multiplication; a sportsbook price and validated joint-probability model are required."
-    if same_events and (_joint_probability(parent) is None or not _correlation_method(parent)):
-        return "blocked", "Sportsbook SGP price is available, but validated joint probability and correlation method are missing."
-    if same_events:
-        return "modeled same-game", f"Sportsbook-returned SGP price with {_correlation_method(parent)}."
-    return "independent product", "Independent cross-game probability product."
-
-
-def _combined_probability(legs: list[MarketCandidate], correlation_risk: str, parent: Mapping[str, Any]) -> float | None:
-    if correlation_risk == "modeled same-game":
-        return _joint_probability(parent)
-    prob = 1.0
-    for leg in legs:
-        if leg.model_probability is None:
-            return None
-        prob *= float(leg.model_probability)
-    if correlation_risk == "blocked":
-        return None
-    return prob
-
-
-def _build_parlay(parlay_type: str, legs: list[MarketCandidate], parent: dict[str, Any]) -> ParlayCandidate:
-    pricing_source, combined_odds, source_reason, quoted_book, quoted_timestamp, quote_method = _pricing_source_for(legs, parent)
-    corr, corr_reason = _correlation_for(legs, pricing_source, parent)
-    combined_prob = _combined_probability(legs, corr, parent)
-    implied = 1.0 / combined_odds if combined_odds else None
-    combined_ev = combined_prob * combined_odds - 1.0 if combined_prob is not None and combined_odds else None
-    eligibility = [_leg_is_eligible(leg) for leg in legs]
-    bad_reasons = [reason for ok, reason in eligibility if not ok]
-    if pricing_source == UNPRICED_PARLAY or corr == "blocked" or bad_reasons:
-        status = PARLAY_BLOCKED
-    elif combined_ev is None or combined_ev <= 0:
-        status = PARLAY_AVOID
-    elif pricing_source == SYNTHETIC_PRODUCT_PRICE:
-        status = PARLAY_WATCHLIST
-    else:
-        status = PARLAY_PLAYABLE
-    reason = corr_reason if status == PARLAY_BLOCKED else source_reason
-    if bad_reasons:
-        reason = bad_reasons[0]
-    if status == PARLAY_AVOID:
-        reason = "Combined EV is not positive."
-    fair = (1.0 / combined_prob) if combined_prob and combined_prob > 0 else None
-    minimum = (1.02 / combined_prob) if combined_prob and combined_prob > 0 else None
-    fraction = 0.0
-    if status in {PARLAY_PLAYABLE, PARLAY_WATCHLIST} and combined_odds and combined_prob:
-        full_kelly = ((combined_odds * combined_prob) - 1.0) / (combined_odds - 1.0)
-        fraction = round(min(0.25, max(0.0, full_kelly * 0.25)), 3)
-    profit = round(fraction * (combined_odds - 1.0), 3) if combined_odds and fraction else None
+def _report_parlay(result: Mapping[str, Any], markets: list[MarketCandidate]) -> ParlayCandidate:
+    """Adapt a ranked engine result without recalculating price, chance or eligibility."""
+    legs = [markets[row["_market_index"]] for row in result["items"]]
+    parlay_type = "same-game parlay" if result["correlation_rating"] == "same-game correlated" else f"{len(legs)}-leg"
+    exact = bool(result["price"] and not result["estimated_price"])
+    source = (SPORTSBOOK_RETURNED_PARLAY_PRICE if exact else
+              SYNTHETIC_PRODUCT_PRICE if result["price"] else UNPRICED_PARLAY)
+    status = {"RESEARCH": PARLAY_WATCHLIST, "PLAYABLE": PARLAY_PLAYABLE, "NO BET": PARLAY_BLOCKED}[result["status"]]
+    reasons = result["reasons"]
+    reason = "; ".join(reasons)
+    if status == PARLAY_BLOCKED and result["correlation_rating"] == "same-game correlated":
+        reason = "Same-game correlation cannot be priced without an exact quote and validated joint probability."
     if any(leg.verification_method == "synthetic_fixture" for leg in legs):
         quality = "synthetic demonstration inputs"
     else:
         quality = "manual verified inputs" if any(leg.verification_method == "manual_verified" for leg in legs) else "automated provider inputs"
-    if status == PARLAY_WATCHLIST:
+    if status == PARLAY_WATCHLIST and not exact:
         quality += "; exact combined quote required"
-    elif status != PARLAY_PLAYABLE:
+    elif status == PARLAY_BLOCKED:
         quality = "requires review"
     return ParlayCandidate(
-        0,
-        parlay_type,
-        legs,
-        combined_odds,
-        combined_prob,
-        implied,
-        combined_ev,
-        pricing_source,
-        corr,
-        quality,
-        status,
-        reason,
-        "Cancel if any leg loses source verification, price, line, timestamp, positive EV, or the quoted minimum price.",
-        fair,
-        minimum,
-        fraction,
-        profit,
-        quoted_book,
-        quoted_timestamp,
-        quote_method,
+        rank=0, parlay_type=parlay_type, legs=legs, combined_decimal_odds=result["price"],
+        combined_probability=result["confidence"], parlay_implied_probability=result["implied_probability"],
+        combined_ev=result["estimated_ev"], pricing_source=source, correlation_risk=result["correlation_rating"],
+        data_quality=quality, status=status, reason=reason,
+        cancel_trigger="Cancel if any quote expires or changes, a leg loses verification or EV is nonpositive.",
+        fair_decimal_odds=result["fair_odds"], minimum_acceptable_odds=result.get("robust_break_even_price") or result["fair_odds"],
+        quoted_book=_book(result), quoted_timestamp=_timestamp(result),
+        quote_verification_method=_get(result, "source_mode"), ticket_id=result["ticket_id"],
+        weakest_leg=result["weakest_leg"], contributions=result["contributions"],
+        decision_version=result["version"], reasons=reasons,
+        expires_at_utc=result.get("expires_at_utc", ""), probability_lower=result.get("probability_lower"),
+        uncertainty_adjusted_ev=result.get("uncertainty_adjusted_ev"),
     )
 
 
-def generate_parlay_candidates(pick: Any) -> tuple[list[ParlayCandidate], dict[str, Any]]:
+def generate_parlay_candidates(pick: Any, *, validated_joints: Iterable[Mapping[str, Any]] = ()) -> tuple[list[ParlayCandidate], dict[str, Any]]:
+    from . import parlay_engine
+
     data = _row(pick)
-    markets, diag = discover_markets(data)
-    anchor = _anchor_market(data)
-    all_markets = [anchor] + [m for m in markets if _market_identity(m) != _market_identity(anchor)]
-    eligible = [m for m in all_markets if _leg_is_eligible(m)[0]]
-    out: list[ParlayCandidate] = []
-    for size, label, limit in ((2, "2-leg", 80), (3, "3-leg", 80)):
-        others = [m for m in eligible if _market_identity(m) != _market_identity(anchor)]
-        combos: list[list[MarketCandidate]] = []
-        if _leg_is_eligible(anchor)[0]:
-            def build(start: int, current: list[MarketCandidate]) -> None:
-                if len(combos) >= limit:
-                    return
-                if len(current) == size - 1:
-                    combos.append([anchor] + current)
-                    return
-                for idx in range(start, len(others)):
-                    build(idx + 1, current + [others[idx]])
-            build(0, [])
-        for combo in combos:
-            out.append(_build_parlay(label, combo, data))
-    for p in list(out):
-        same_game = any(_is_same_event(a, b) for i, a in enumerate(p.legs) for b in p.legs[i + 1:])
-        if same_game:
-            out.append(_build_parlay("same-game parlay", p.legs, data))
-        if all(_market_group(leg.normalized_market) == "prop" for leg in p.legs):
-            out.append(_build_parlay("prop parlay", p.legs, data))
-        if any(_market_group(leg.normalized_market) == "flash" or leg.is_live for leg in p.legs):
-            out.append(_build_parlay("live/flash parlay", p.legs, data))
-        # Cross-game combinations already exist as the canonical 2-leg/3-leg
-        # candidates above. Do not duplicate them under a second label.
-    unique: dict[tuple[str, tuple[str, ...]], ParlayCandidate] = {}
-    for p in out:
-        key = (p.parlay_type, tuple(sorted(_market_identity(leg) for leg in p.legs)))
-        if key not in unique or ((p.combined_ev or -99) > (unique[key].combined_ev or -99)):
-            unique[key] = p
-    ranked = sorted(unique.values(), key=lambda p: ({PARLAY_PLAYABLE: 0, PARLAY_WATCHLIST: 1, PARLAY_AVOID: 2, PARLAY_BLOCKED: 3}.get(p.status, 9), -(p.combined_ev or -99), -(p.combined_probability or 0), -(p.combined_decimal_odds or 0)))
+    observations: list[tuple[MarketCandidate, dict]] = []
+    markets, diag = discover_markets(data, observations=observations)
+    eligible = [m for m in markets if _leg_is_eligible(m)[0]]
+    demo = _demonstration_mode(data)
+    quotes = _parse_markets(data.get("parlay_price_quotes")) + _parse_markets(data.get("combined_price_quotes"))
+    # The public row can contain a quote but cannot assert a validated joint
+    # model. Only a trusted model adapter can submit that separate evidence.
+    omitted = {*parlay_engine.PRICE_TIMES, *parlay_engine.START_FIELDS, "expires_at_utc",
+               "final_decision", "consumer_action", "recommended_action", "bet_status"} if demo else set()
+    inputs = []
+    candidates = []
+    anchor_key = parlay_engine.selection_key(data)
+    for market, raw in observations:
+        if inputs and parlay_engine.selection_key(raw) == anchor_key:
+            continue
+        # Unverified children can never acquire the anchor's receipt. Preserve
+        # rejected observations in search so an older price cannot resurface.
+        leg = {key: value for key, value in raw.items() if key not in omitted}
+        if not _leg_is_eligible(market)[0]:
+            leg["bet_status"] = "blocked"
+        inputs.append(dict(leg, _market_index=len(candidates)))
+        candidates.append(market)
+    results = []
+    if len(inputs) > 1 and _leg_is_eligible(candidates[0])[0]:
+        results = parlay_engine.search_parlays(
+            inputs, sizes=(2, 3), now=datetime.now(timezone.utc), anchor_key=anchor_key,
+            tickets=() if demo else quotes, joints=() if demo else validated_joints,
+            include_rejected=True, budget=160, limit=160,
+        )
+    ranked = [_report_parlay(r, candidates) for r in results]
     for i, p in enumerate(ranked, 1):
         p.rank = i
     diag = dict(diag)
+    diag["decision_version"] = parlay_engine.VERSION
     diag["parlay_candidates"] = len(ranked)
     diag["playable_parlays"] = sum(1 for p in ranked if p.status == PARLAY_PLAYABLE)
     diag["watchlist_parlays"] = sum(1 for p in ranked if p.status == PARLAY_WATCHLIST)
@@ -883,53 +767,51 @@ def _parlay_line(p: ParlayCandidate, lang: str) -> str:
     return _tr(text, lang)
 
 
-def _short_leg_text(leg: MarketCandidate) -> str:
-    event = leg.event_name or leg.provider_event_id or "event missing"
-    source = "manual" if leg.verification_method == "manual_verified" else "synthetic fixture" if leg.verification_method == "synthetic_fixture" else leg.provider or "source missing"
-    captured = leg.timestamp or "time missing"
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", captured):
-        captured = captured[11:16] + "Z"
-    return (
-        f"{event}: {leg.full_label or leg.selection} @ {_odds(leg.decimal_odds)} · "
-        f"P {_pct(leg.model_probability)} · {leg.sportsbook or 'book missing'} · {source} {captured}"
-    )
+def _short_leg_text(leg: MarketCandidate, lang: str) -> str:
+    event = leg.event_name or leg.provider_event_id
+    # Translate only market labels. A sportsbook or team called "Book" or
+    # "Over" must not be renamed by an English fragment replacement.
+    label = _tr(leg.full_label or leg.selection, lang)
+    return f"{event} · {label} @ {_odds(leg.decimal_odds)} · P {_pct(leg.model_probability)} · {leg.sportsbook}"
 
 
 def _parlay_metrics(p: ParlayCandidate) -> str:
-    profit = f"{p.profit_at_suggested_stake * 100:.1f}%" if p.profit_at_suggested_stake is not None else "N/A"
     return (
         f"Combined {_odds(p.combined_decimal_odds)} · P {_pct(p.combined_probability)} · "
         f"implied {_pct(p.parlay_implied_probability)} · EV {_ev(p.combined_ev)} · "
-        f"min {_odds(p.minimum_acceptable_odds)} · ¼ Kelly {p.suggested_stake_units * 100:.1f}% bankroll · profit {profit}"
+        f"min {_odds(p.minimum_acceptable_odds)}"
     )
 
 
 def _parlay_summary(p: ParlayCandidate, lang: str, demonstration: bool = False) -> str:
-    status = "DEMONSTRATION CALCULATION" if demonstration and p.status == PARLAY_PLAYABLE else "DEMONSTRATION WATCHLIST" if demonstration and p.status == PARLAY_WATCHLIST else p.status
+    status = "DEMONSTRATION CALCULATION" if demonstration else p.status
     text = (
         f"#{p.rank} {status} · {p.parlay_type} · {_odds(p.combined_decimal_odds)} odds · "
-        f"P {_pct(p.combined_probability)} · EV {_ev(p.combined_ev)} · ¼ Kelly {p.suggested_stake_units * 100:.1f}%"
+        f"P {_pct(p.combined_probability)} · EV {_ev(p.combined_ev)}"
     )
     return _tr(text, lang)
 
 
 def _parlay_card_rows(p: ParlayCandidate, lang: str, demonstration: bool = False) -> list[str]:
     if p.pricing_source == SYNTHETIC_PRODUCT_PRICE:
-        pricing = "estimated independent price · exact quote required"
-    elif p.quote_verification_method == "synthetic_fixture":
-        pricing = f"synthetic test price · {p.quoted_timestamp or 'time missing'}"
+        pricing = "cuota estimada" if lang == "es" else "estimated price"
     else:
-        quote_time = p.quoted_timestamp
-        if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", quote_time):
-            quote_time = quote_time[11:16] + "Z"
-        pricing = f"quoted {p.quoted_book or 'book missing'} {quote_time or 'time missing'}"
-    status = "DEMONSTRATION CALCULATION" if demonstration and p.status == PARLAY_PLAYABLE else "DEMONSTRATION WATCHLIST" if demonstration and p.status == PARLAY_WATCHLIST else p.status
-    rows = [f"#{p.rank} {status} · {p.parlay_type} · {pricing}"]
-    rows.extend(f"Leg {index}: {_short_leg_text(leg)}" for index, leg in enumerate(p.legs, 1))
-    rows.append(_parlay_metrics(p))
-    if len(rows) < 5:
-        rows.append(f"Correlation: {p.correlation_risk} · cancel below {_odds(p.minimum_acceptable_odds)}")
-    return sanitize_public_items([_tr(row, lang) for row in rows[:5]])
+        pricing = f"{p.quoted_book} · {p.quoted_timestamp} → {p.expires_at_utc}"
+    status = _tr("DEMONSTRATION CALCULATION" if demonstration else p.status, lang)
+    rows = [f"#{p.rank} {status} · {pricing}"]
+    name = "Selección" if lang == "es" else "Leg"
+    rows.extend(f"{name} {index} · {_short_leg_text(leg, lang)}" for index, leg in enumerate(p.legs, 1))
+    rows.append(_tr(_parlay_metrics(p), lang))
+    if p.probability_lower is not None:
+        rows.append(_tr(f"P min {_pct(p.probability_lower)} · EV min {_ev(p.uncertainty_adjusted_ev)}", lang))
+    if p.weakest_leg is not None:
+        weakest = p.weakest_leg
+        comparison = p.contributions[weakest]
+        label = "Más débil" if lang == "es" else "Weakest"
+        omit = "sin ella" if lang == "es" else "without it"
+        ev = "VE" if lang == "es" else "EV"
+        rows.append(f"{label} #{weakest + 1} · {omit} P {_pct(comparison['without_probability'])} · {ev} {_ev(comparison['without_ev'])}")
+    return sanitize_public_items(rows)
 
 
 def _unique_by_legs(parlays: Iterable[ParlayCandidate]) -> list[ParlayCandidate]:
@@ -945,7 +827,7 @@ def _unique_by_legs(parlays: Iterable[ParlayCandidate]) -> list[ParlayCandidate]
 
 
 def _top_by_type(parlays: list[ParlayCandidate], kind: str, n: int) -> list[ParlayCandidate]:
-    return [p for p in parlays if kind in p.parlay_type and p.status in {PARLAY_PLAYABLE, PARLAY_WATCHLIST}][:n]
+    return [p for p in parlays if len(p.legs) == int(kind.split("-")[0]) and p.status in {PARLAY_PLAYABLE, PARLAY_WATCHLIST}][:n]
 
 
 def _display_reason(reason: str, lang: str) -> str:
@@ -1095,11 +977,16 @@ def _page_two_sections(
         return [f"No verified {required}-leg parlay. Eligible: {eligible}; required: {required}.",
                 "Review source, freshness, price, and correlation blockers."]
     specialty = [_tr(message, lang) for message in (
-        "Cross-game chains: independent probability and price products are labeled estimates.",
+        "Cross-game parlays use estimates until the quote and joint probability are verified.",
         "Same-game parlays: require a sportsbook SGP quote plus a validated joint-probability method.",
         "Props: each leg requires its own market-specific model probability and current price.",
         "Live / flash: cancel when the market starts, suspends, expires, or changes price.",
     )] if ranked else [_tr("No SGP/cross-game/prop/live parlay is playable until provider returns priced eligible legs and correlation is handled.", lang)]
+    specialty_title = "SGP / Cross / Prop / Live"
+    if isinstance(data.get("chain_rows"), list):
+        from .chain_analysis import chain_summary
+        specialty = chain_summary(data["chain_rows"], lang)
+        specialty_title = "Cadena secuencial" if lang == "es" else "Sequential chain"
     from collections import Counter
     blocked_counts = Counter(_display_reason(p.reason, lang) for p in blocked)
     avoid = _verification_blockers(data, lang) + [f'{reason} ({count})' for reason, count in blocked_counts.items()]
@@ -1109,7 +996,7 @@ def _page_two_sections(
         avoid.insert(0, _display_reason(anchor_reason, lang))
     avoid = list(dict.fromkeys(avoid)) or [_tr("Avoid any market with stale odds, line movement against the anchor, missing prop model, unsupported SGP pricing, or expired live window.", lang)]
     provider = anchor.provider or ("no proporcionado" if lang == "es" else "not supplied")
-    captured = anchor.timestamp or ("no proporcionada" if lang == "es" else "not supplied")
+    captured = anchor.timestamp if anchor.timestamp.lower() not in {"now", "current", ""} else ("no proporcionada" if lang == "es" else "not supplied")
     source_rows = ([f"Proveedor: {provider}.", f"Fecha de observación: {captured}.",
                     f"Mercados descubiertos: {diag.get('markets_discovered', 0)} · selecciones elegibles: {eligible}.",
                     f"Candidatos: {len(parlays)} · jugables: {len(playable)} · seguimiento: {len(watch)}."] if lang == "es" else
@@ -1126,13 +1013,17 @@ def _page_two_sections(
     )]
     return [("Primary Anchor" if anchor_ok else "Selection Review", anchor_rows, RED), ("Top Parlay Recommendations", top, BLUE),
             ("Best 2-Leg Parlays", candidates("2-leg", 2), BLUE), ("Best 3-Leg Parlays", candidates("3-leg", 3), GOLD),
-            ("SGP / Cross / Prop / Live", specialty, BLUE), ("Parlay Avoid List", avoid, RED),
+            (specialty_title, specialty, BLUE), ("Parlay Avoid List", avoid, RED),
             ("Source Diagnostics", source_rows, BLUE), ("Cancel Conditions", cancel, RED)]
 
 
 def _final_detail(parlay: ParlayCandidate, lang: str) -> str:
     legs = " + ".join(f"{leg.selection} @{_odds(leg.decimal_odds)}" for leg in parlay.legs)
     detail = f"{parlay.parlay_type}: {legs} · {_parlay_metrics(parlay)} · corr {parlay.correlation_risk}"
+    if parlay.status == PARLAY_WATCHLIST:
+        explanation = ("Solo análisis. Se requieren cuota exacta vigente y modelo conjunto validado." if lang == "es"
+                       else "Research only. A current exact quote and a validated joint model are required.")
+        return _tr(detail, lang) + " " + explanation
     return _tr(detail, lang)
 
 
@@ -1156,6 +1047,8 @@ def _final_status(
             return _tr("DEMONSTRATION PARLAY CALCULATION", lang), _final_detail(playable, lang), GOLD
         return _tr(BEST_PARLAY_FOUND, lang), _final_detail(playable, lang), GREEN
     if watch:
+        if _demonstration_mode(data):
+            return _tr("DEMONSTRATION PARLAY CALCULATION", lang), _final_detail(watch, lang), GOLD
         return _tr("WATCHLIST PARLAY ONLY", lang), _final_detail(watch, lang), GOLD
     anchor_ok, anchor_reason = _leg_is_eligible(_anchor_market(canonical_market_row(data)))
     if not anchor_ok:
@@ -1180,7 +1073,7 @@ def build_parlay_report_payload(pick: Any) -> dict[str, Any]:
     data = _row(pick)
     parlays, diagnostics = generate_parlay_candidates(data)
     return {
-        "schema_version": "aba_parlay_report_v1",
+        "schema_version": "aba_parlay_report_v2",
         "anchor": asdict(_anchor_market(data)),
         "recommendations": [asdict(parlay) for parlay in parlays[:30]],
         "diagnostics": dict(diagnostics),
@@ -1314,8 +1207,16 @@ def _draw_second_page(
         if len(rows) * 20 > h - 60:
             img.info.setdefault('_aba_overflow_notes', []).append((title2, '\n'.join(str(item) for item in rows)))
             rows = [display_tr('See full source notes.', lang)]
-        row_height = max(20, (h - 60) // max(1, len(rows)))
-        for item in rows:
+        # Allocate room by measured line count so a two-line team name
+        # does not overflow while short numeric rows have unused space.
+        font = module._font(12)
+        heights = [max(20, len(module._wrap_text_to_box(draw, str(item), font, w - 48, len(str(item)) + 1))
+                       * module._line_height(font)) for item in rows]
+        if sum(heights) > h - 60:
+            heights = [max(20, (h - 60) // max(1, len(rows)))] * len(rows)
+        padding = max(0, (h - 60 - sum(heights)) // max(1, len(rows)))
+        for item, height in zip(rows, heights):
+            row_height = height + padding
             # Section rows already have an explicit output locale. Do not run
             # fragment translation again (it corrupts provider/player names).
             message = str(item)
@@ -1329,14 +1230,14 @@ def _draw_second_page(
             module._txt_auto(draw, x + 34, cy, message, w - 48, row_height, 18 if w > 700 else 15, 12, black, False, None)
             cy += row_height
 
-    coords = [(42, 318, 488, 210), (552, 318, 488, 210), (42, 548, 488, 224), (552, 548, 488, 224), (42, 792, 488, 224), (552, 792, 488, 224), (42, 1036, 488, 224), (552, 1036, 488, 224)]
+    coords = [(x, y, 488, h) for y, h in ((318, 200), (534, 262), (812, 214), (1042, 218)) for x in (42, 552)]
     sections = _page_two_sections(
         data,
         lang,
         parlays=page_parlays,
         diagnostics=page_diagnostics,
     )
-    if not page_parlays and page_diagnostics.get("eligible_legs", 0) == 0:
+    if not page_parlays and page_diagnostics.get("eligible_legs", 0) == 0 and not isinstance(data.get("chain_rows"), list):
         # Empty recommendation grids are not useful. Keep the same paired-page
         # contract, but show a readable verification checklist with every blocker.
         box(42, 320, 488, 244, sections[0][0], sections[0][1], red)
@@ -1366,6 +1267,12 @@ def _draw_second_page(
     draw.rectangle((20, 1542, 1060, 1581), fill=black)
     footer = _tr(getattr(module, "SAFETY_FOOTER", "Informational only."), lang)
     module._txt_auto(draw, 42, 1550, footer, 890, 20, 15, 8, cream, False, 1)
+    # Keep continuation pages readable when several rows in one card overflow.
+    if "_aba_overflow_notes" in img.info:
+        grouped = {}
+        for heading, text in img.info["_aba_overflow_notes"]:
+            grouped.setdefault(heading, []).append(text)
+        img.info["_aba_overflow_notes"] = [(heading, "\n".join(notes)) for heading, notes in grouped.items()]
     return img.convert("RGB")
 
 

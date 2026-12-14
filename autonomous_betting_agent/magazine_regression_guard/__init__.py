@@ -49,9 +49,9 @@ def _patch_second_page() -> None:
         return
     original_discover = getattr(page2, "discover_markets", None)
     if callable(original_discover):
-        def discover_with_guard(pick: Any):
+        def discover_with_guard(pick: Any, **kwargs: Any):
             row = normalize_row(pick)
-            markets, diag = original_discover(row)
+            markets, diag = original_discover(row, **kwargs)
             for market in markets:
                 if getattr(market, "edge", None) is not None and getattr(market, "ev", None) is not None and (market.edge <= 0 or market.ev <= 0):
                     market.badge = NO_PLAY

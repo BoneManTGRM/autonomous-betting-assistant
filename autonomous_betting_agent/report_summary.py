@@ -338,7 +338,18 @@ def append_report_summary_columns(frame: pd.DataFrame | Sequence[Mapping[str, An
     return output
 
 
-def render_report_summary_markdown(table: Mapping[str, Any]) -> str:
+def render_report_summary_markdown(table: Mapping[str, Any], language: str = "en") -> str:
+    if language.lower().startswith("es"):
+        return "\n".join([
+            "## Resumen ejecutivo",
+            f"- {table['report_summary_rows']} selecciones · {table['report_summary_unique_events']} eventos únicos",
+            f"- Jugables {table['report_summary_playable_count']} · En seguimiento {table['report_summary_watchlist_count']}",
+            f"- Solo pronóstico {table['report_summary_prediction_only_count']} · Bloqueadas {table['report_summary_blocked_count']}",
+            "- Las selecciones bloqueadas también pueden aparecer en seguimiento o solo pronóstico.",
+            "## Fuentes y validación",
+            "- El archivo CSV incluye los controles de fuente, mercado, valor y vigencia de cada selección.",
+            "- La verificación de una cuota no demuestra precisión histórica ni garantiza ganancias.",
+        ]) + "\n"
     return "\n".join([
         "## Executive Summary",
         f"- Status: {table.get('report_summary_status')}",
@@ -361,7 +372,7 @@ def render_report_summary_markdown(table: Mapping[str, Any]) -> str:
     ]).strip() + "\n"
 
 
-def build_report_summary_bundle(frame: pd.DataFrame | Sequence[Mapping[str, Any]] | None) -> ReportSummaryBundle:
+def build_report_summary_bundle(frame: pd.DataFrame | Sequence[Mapping[str, Any]] | None, *, language: str = "en") -> ReportSummaryBundle:
     table = build_report_summary_table(frame)
     rows = append_report_summary_columns(frame)
-    return ReportSummaryBundle(rows=rows, table=table, markdown=render_report_summary_markdown(table), csv_text=rows.to_csv(index=False))
+    return ReportSummaryBundle(rows=rows, table=table, markdown=render_report_summary_markdown(table, language), csv_text=rows.to_csv(index=False))

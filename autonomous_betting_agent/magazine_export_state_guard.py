@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import asdict, is_dataclass
 from hashlib import sha256
 from io import BytesIO
@@ -123,42 +124,13 @@ def _valid_rows(rows: Iterable[Any]) -> list[dict[str, Any]]:
 def _session_state() -> Any | None:
     try:
         import streamlit as st
-        return st.session_state
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+        return st.session_state if get_script_run_ctx(suppress_warning=True) is not None else None
     except Exception:
         return None
 
 
-_LAST_VALID_ROWS: list[dict[str, Any]] = []
-_LAST_SIGNATURE = ""
-_LAST_VALID_PAGES: list[Any] = []
-
-
 def _signature(rows: Iterable[Mapping[str, Any]], *, report_name: str | None = None, language: str | None = None) -> str:
-    key_fields = (
-        "public_event",
-        "event",
-        "event_name",
-        "matchup",
-        "away_team",
-        "home_team",
-        "public_pick",
-        "prediction",
-        "pick",
-        "selection",
-        "market_type",
-        "market",
-        "line",
-        "line_point",
-        "decimal_price",
-        "odds",
-        "model_probability",
-        "model_market_edge",
-        "expected_value_per_unit",
-        "locked_at_utc",
-        "proof_id",
-        "sport_key",
-        "sport",
-    )
     payload = {
         "report_name": _safe(report_name),
         "language": _safe(language),
@@ -168,26 +140,24 @@ def _signature(rows: Iterable[Mapping[str, Any]], *, report_name: str | None = N
 
 
 def _remember(rows: list[dict[str, Any]], *, report_name: str | None, language: str | None, page_count: int | None = None, source: str = "preview") -> str:
-    global _LAST_VALID_ROWS, _LAST_SIGNATURE
     valid = _valid_rows(rows)
     if not valid:
-        return _LAST_SIGNATURE
+        return ""
     sig = _signature(valid, report_name=report_name, language=language)
-    _LAST_VALID_ROWS = [dict(row) for row in valid]
-    _LAST_SIGNATURE = sig
+    snapshot = deepcopy(valid)
     state = _session_state()
     if state is not None:
         try:
             state["magazine_report_state"] = {
-                "rows": _LAST_VALID_ROWS,
+                "rows": snapshot,
                 "source_signature": sig,
-                "row_count": len(_LAST_VALID_ROWS),
+                "row_count": len(snapshot),
                 "page_count": int(page_count or 0),
                 "source": source,
                 "report_name": _safe(report_name),
                 "language": _safe(language),
             }
-            state["magazine_report_cards"] = _LAST_VALID_ROWS
+            state["magazine_report_cards"] = snapshot
             state["magazine_report_source_signature"] = sig
             state["magazine_report_page_count"] = int(page_count or 0)
         except Exception:
@@ -196,21 +166,18 @@ def _remember(rows: list[dict[str, Any]], *, report_name: str | None, language: 
 
 
 def _remember_pages(pages: list[Any], *, sig: str, row_count: int, source: str) -> None:
-    global _LAST_VALID_PAGES
-    _LAST_VALID_PAGES = list(pages or [])
     state = _session_state()
     if state is not None:
         try:
-            state["magazine_report_rendered_pages"] = _LAST_VALID_PAGES
             diagnostics = dict(state.get("magazine_report_export_diagnostics") or {})
             diagnostics.update(
                 {
                     "preview_source": source,
                     "pdf_export_source": source,
                     "png_export_source": source,
-                    "preview_page_count": len(_LAST_VALID_PAGES),
-                    "pdf_page_count": len(_LAST_VALID_PAGES),
-                    "png_page_count": len(_LAST_VALID_PAGES),
+                    "preview_page_count": len(pages),
+                    "pdf_page_count": len(pages),
+                    "png_page_count": len(pages),
                     "preview_row_count": row_count,
                     "pdf_row_count": row_count,
                     "png_row_count": row_count,
@@ -236,19 +203,7 @@ def _stored_rows() -> list[dict[str, Any]]:
                 return valid
         except Exception:
             pass
-    return list(_LAST_VALID_ROWS)
-
-
-def _stored_pages() -> list[Any]:
-    state = _session_state()
-    if state is not None:
-        try:
-            pages = list(state.get("magazine_report_rendered_pages") or [])
-            if pages:
-                return pages
-        except Exception:
-            pass
-    return list(_LAST_VALID_PAGES)
+    return []
 
 
 def _select_rows(picks: Iterable[Any], *, report_name: str | None, language: str | None, source: str) -> tuple[list[dict[str, Any]], bool, str]:
@@ -257,8 +212,12 @@ def _select_rows(picks: Iterable[Any], *, report_name: str | None, language: str
     if valid:
         sig = _remember(valid, report_name=report_name, language=language, source=source)
         return valid, False, sig
-    recovered = _stored_rows()
-    if recovered:
+    # Empty or fallback picks alone carry no identity. Recover a preview
+    # only from this Streamlit session, with an explicit matching digest,
+    # locale and brand. Always re-render to recheck quote expiration.
+    requested = _safe(rows[0].get("preview_source_signature")) if len(rows) == 1 else ""
+    recovered = _stored_rows() if requested else []
+    if recovered and requested == _signature(recovered, report_name=report_name, language=language):
         recovered_rows = [dict(row, export_source_recovered_from_preview_state="true") for row in recovered]
         sig = _remember(recovered_rows, report_name=report_name, language=language, source="recovered-preview-state")
         return recovered_rows, True, sig
@@ -304,13 +263,8 @@ def install(module: Any | None = None) -> Any | None:
     def guarded_pdf(picks: Iterable[Any], background_image: Any = None, report_name: str | None = None, logo_image: Any = None, background_mode: str = "hero_right", logo_mode: str = "header", background_opacity: float = 0.9, logo_opacity: float = 1.0, use_team_logo: bool = True, language: str | None = None) -> bytes:
         rows, _recovered, _sig = _select_rows(picks, report_name=report_name, language=language, source="pdf-export")
         if not rows:
-            pages = _stored_pages()
-            if pages:
-                return _pdf_from_pages(pages)
             raise ValueError("No valid report preview available for export.")
         pages = module.render_full_magazine_book_pages(rows, background_image, report_name, logo_image, background_mode, logo_mode, background_opacity, logo_opacity, use_team_logo, language)
-        if not pages:
-            pages = _stored_pages()
         if not pages:
             raise ValueError("No valid report preview available for export.")
         return _pdf_from_pages(pages)
@@ -318,7 +272,7 @@ def install(module: Any | None = None) -> Any | None:
     def guarded_book_png(picks: Iterable[Any], background_image: Any = None, report_name: str | None = None, logo_image: Any = None, background_mode: str = "hero_right", logo_mode: str = "header", background_opacity: float = 0.9, logo_opacity: float = 1.0, use_team_logo: bool = True, language: str | None = None) -> bytes:
         rows, _recovered, _sig = _select_rows(picks, report_name=report_name, language=language, source="png-export")
         if not rows:
-            pages = _stored_pages()
+            raise ValueError("No valid report preview available for export.")
         else:
             pages = module.render_full_magazine_book_pages(rows, background_image, report_name, logo_image, background_mode, logo_mode, background_opacity, logo_opacity, use_team_logo, language)
         if not pages:

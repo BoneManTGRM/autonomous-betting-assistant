@@ -128,9 +128,9 @@ def _patch_second_page() -> None:
         return
     original_discover = getattr(page2, "discover_markets", None)
     if callable(original_discover):
-        def discover_with_guard(pick: Any):
+        def discover_with_guard(pick: Any, **kwargs: Any):
             enriched = _enrich_pick(pick)
-            markets, diag = original_discover(enriched)
+            markets, diag = original_discover(enriched, **kwargs)
             source_saved = _source_saved(_row(enriched))
             for market in markets:
                 if not getattr(market, "full_label", ""):
