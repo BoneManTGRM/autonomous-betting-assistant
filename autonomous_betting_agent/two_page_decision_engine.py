@@ -331,13 +331,18 @@ def no_bet_reasons(row: Mapping[str, Any], *, ev: float | None, edge: float | No
 
 
 def calculate_row(row: Mapping[str, Any]) -> dict[str, Any]:
-    decimal = decimal_odds_from_row(row)
+    # A gated report already has a matched quote and recomputed value.
+    # Older advisory columns may describe a different book or earlier price.
+    gated = bool(_text(row.get("verification_gate_version")))
+    decimal = _to_float(row.get("verified_price")) if gated else decimal_odds_from_row(row)
+    ev_fields = ("expected_value_per_unit",) if gated else RAW_EV_FIELDS
+    edge_fields = ("model_market_edge",) if gated else EDGE_FIELDS
     raw_implied = implied_probability(decimal)
     model_prob = _model_probability(row)
     dynamic_prob = _dynamic_probability(row)
-    row_ev = next((_to_float(row.get(field)) for field in RAW_EV_FIELDS if _to_float(row.get(field)) is not None), None)
+    row_ev = next((_to_float(row.get(field)) for field in ev_fields if _to_float(row.get(field)) is not None), None)
     raw_ev = row_ev if row_ev is not None else expected_value(model_prob, decimal)
-    raw_edge = next((_to_float(row.get(field)) for field in EDGE_FIELDS if _to_float(row.get(field)) is not None), None)
+    raw_edge = next((_to_float(row.get(field)) for field in edge_fields if _to_float(row.get(field)) is not None), None)
     if raw_edge is not None and abs(raw_edge) > 1.0 and abs(raw_edge) <= 100.0:
         raw_edge /= 100.0
     if raw_edge is None and model_prob is not None and raw_implied is not None:

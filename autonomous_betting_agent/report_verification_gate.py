@@ -4,9 +4,18 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 import re
 
-from .report_public_quality import build_full_market_label, is_manual_verified_input, is_saved_source, market_type, provider_state, public_text, to_float
+from .market_quote import (
+    HANDICAP, MAX_AGE, PRICE_TIMES, START_FIELDS, SUPPORTED_MARKETS, _denied, _flag,
+    decimal_odds, number, probability, utc_time,
+)
+from .report_accounting import GRADE_FIELDS, SETTLED, _grade
+from .report_display_contract import LINE_FIELDS, canonical_market_row
+from .report_public_quality import (
+    build_full_market_label, has_exact_market_line, is_manual_verified_input,
+    is_saved_source, market_type, normalize_side, public_text, to_float,
+)
 
-VERSION = "verification_gate_v3_accounting_quarantine"
+VERSION = "verification_gate_v4_current_quote"
 VERIFIED_BUYER_PICK = "VERIFIED_BUYER_PICK"
 WATCHLIST_VERIFY_PRICE = "WATCHLIST_VERIFY_PRICE"
 NO_PRICE_REJECTED = "NO_B" + "ET_PRICE_REJECTED"
@@ -36,9 +45,7 @@ RISK = {
     NO_VERIFIED_CLASS: "RESEARCH ONLY",
 }
 
-TIME_KEYS = ("provider_timestamp", "price_timestamp", "verified_timestamp", "captured_at_utc", "timestamp", "last_update", "last_updated", "updated_at", "odds_timestamp")
-PRICE_KEYS = ("decimal_price", "decimal_odds", "best_price", "odds_decimal", "odds_at_pick", "verified_price", "current_price", "price", "odds")
-PROB_KEYS = ("learned_model_probability", "final_adjusted_probability", "adjusted_model_probability", "model_probability_clean", "model_probability", "probability")
+PROB_KEYS = ("calibrated_probability", "calibrated_prob", "learned_model_probability", "final_adjusted_probability", "adjusted_model_probability", "model_probability_clean", "model_probability", "model_prob")
 EDGE_KEYS = ("model_market_edge", "edge", "raw_edge", "two_page_raw_edge")
 EV_KEYS = ("expected_value_per_unit", "profit_expected_value", "expected_value", "ev", "EV", "raw_EV", "two_page_raw_EV")
 EVENT_KEYS = ("provider_event_id", "manual_event_id", "odds_api_event_id", "sportsdataio_event_id", "sdio_event_id", "api_football_fixture_id", "fixture_id", "game_id", "event_id")
@@ -46,8 +53,12 @@ SELECTION_KEYS = ("selection", "pick", "prediction", "side", "outcome", "team", 
 PROVIDER_KEYS = ("provider", "odds_provider", "api_provider", "odds_source", "data_source", "source")
 BOOK_KEYS = ("sportsbook", "bookmaker", "book", "best_bookmaker")
 BAD_SOURCE = ("saved", "uploaded", "cached", "fallback", "handoff", "history", "ledger", "manual", "old")
-BAD_STATUS = ("cancel", "blocked", "do not publish", "post-start", "post start", "unsafe", "void", "final", "finished", "completed", "settled", "graded", "expired", "stale")
-LINE_KEYS = ("verified_line", "current_line", "provider_line", "spread_line", "run_line", "runline", "total_line", "game_total_line", "team_total_line", "handicap", "point", "points", "line")
+ACTION_FIELDS = (
+    "agent_decision", "final_decision", "final_action", "source_action", "personal_action",
+    "final_recommendation", "report_lane", "ledger_type", "report_verification_class",
+    "report_classification", "report_source_restriction", "consumer_action", "public_action",
+    "recommended_action", "recommendation", "risk_level", "risk_label", "decision",
+)
 
 
 def _row(value: Any) -> dict[str, Any]:
@@ -87,41 +98,20 @@ def _num(data: Mapping[str, Any], *keys: str) -> float | None:
 
 
 def _prob(data: Mapping[str, Any]) -> float | None:
-    value = _num(data, *PROB_KEYS)
-    if value is None:
-        return None
-    if 1.0 < abs(value) <= 100.0:
-        value /= 100.0
-    return value if 0.0 <= value <= 1.0 else None
+    return probability(_first(data, *PROB_KEYS))
 
 
 def _price(data: Mapping[str, Any]) -> float | None:
-    value = _num(data, *PRICE_KEYS)
-    if value is None:
-        value = _num(data, "american_odds", "odds_american")
-    if value is None:
-        return None
-    if value <= -100:
-        value = 1.0 + 100.0 / abs(value)
-    elif value >= 100:
-        value = 1.0 + value / 100.0
-    return value if value > 1.0 else None
+    # A blank column in a mixed DataFrame often arrives as a missing scalar.
+    return decimal_odds({k: v for k, v in data.items() if _text(v)})
 
 
-def _edge(data: Mapping[str, Any]) -> float | None:
-    value = _num(data, *EDGE_KEYS)
-    if value is not None and 1.0 < abs(value) <= 100.0:
-        value /= 100.0
-    return value
-
-
-def _ev(data: Mapping[str, Any]) -> float | None:
-    value = _num(data, *EV_KEYS)
-    if value is not None:
-        return value
-    prob = _prob(data)
-    price = _price(data)
-    return prob * price - 1.0 if prob is not None and price is not None else None
+def _value(prob: float | None, price: float | None) -> tuple[float | None, float | None]:
+    if prob is None or price is None:
+        return None, None
+    # The same probability and price must drive both the displayed numbers
+    # and ranking. A stored negative decision can still veto publication.
+    return round(prob - 1.0 / price, 12), round(prob * price - 1.0, 12)
 
 
 def _truthy(value: Any) -> bool | None:
@@ -137,94 +127,131 @@ def _blob(data: Mapping[str, Any], keys: Iterable[str]) -> str:
     return " ".join(_text(data.get(key)).lower() for key in keys if _text(data.get(key)))
 
 
-def _parse_time(value: Any) -> datetime | None:
-    text = _text(value)
-    if not text:
-        return None
-    if text.lower() in {"now", "current"}:
-        return datetime.now(timezone.utc)
-    if re.fullmatch(r"\d+(?:\.\d+)?", text):
-        try:
-            return datetime.fromtimestamp(float(text), tz=timezone.utc)
-        except Exception:
-            return None
-    try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except Exception:
-        return None
-    return (parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed).astimezone(timezone.utc)
-
-
-def _is_live(data: Mapping[str, Any]) -> bool:
-    return any(token in _blob(data, ("is_live", "live", "in_play", "market_status", "status", "event_status", "odds_status")) for token in ("live", "in-play", "inplay", "in progress"))
-
-
 def _fresh(data: Mapping[str, Any], now: datetime | None = None) -> tuple[bool, str, float | None]:
-    text = _first(data, *TIME_KEYS)
-    parsed = _parse_time(text)
-    if not text or parsed is None:
+    now = now or datetime.now(timezone.utc)
+    observed = utc_time(_first(data, *PRICE_TIMES))
+    if observed is None:
         return False, "missing", None
-    age = ((now or datetime.now(timezone.utc)).astimezone(timezone.utc) - parsed).total_seconds()
-    if age < -300:
+    age = (now - observed).total_seconds()
+    if any(utc_time(data[k]) != observed for k in PRICE_TIMES if _text(data.get(k))):
+        return False, "conflicting", age
+    if age < 0:
         return False, "future", age
-    if age > (60 if _is_live(data) else 900):
+    if now - observed >= MAX_AGE:
         return False, "stale", age
+    expiry = _first(data, "expires_at_utc")
+    if expiry and (utc_time(expiry) or now) <= now:
+        return False, "expired", age
     return True, "fresh", age
 
 
 def _source_current(data: Mapping[str, Any]) -> tuple[bool, str]:
-    if is_manual_verified_input(data):
+    books = {_text(data.get(k)).casefold() for k in (*BOOK_KEYS, "quote_book", "provider_book", "verified_book") if _text(data.get(k))}
+    if len(books) != 1 or not _first(data, *BOOK_KEYS) or books & {"unknown", "unavailable", "consensus", "consensus_average", "-"}:
+        return False, "One matching sportsbook is required."
+    manual = is_manual_verified_input(data)
+    manual_marker = manual and _text(data.get("odds_verified")).lower() == "manual"
+    if (_denied(data, "price_verified", "market_verified", "line_verified")
+            or not manual_marker and _denied(data, "odds_verified")):
+        return False, "Price or market verification denied."
+    matches = _blob(data, ("provider_match_status", "api_match_status", "odds_freshness_status")).replace("_", " ")
+    if re.search(r"\b(?:unmatched|not matched|no match|mismatch\w*|unverified|stale|missing|failed)\b", matches):
+        return False, "Provider match unavailable."
+    if manual and not _denied(data, "manual_attestation", "operator_attestation", "price_attested"):
         return True, "Operator-attested manual price observation confirmed."
-    if is_saved_source(data):
-        return False, "Saved-source row requires current provider verification."
     blob = _blob(data, ("source_mode", "selected_source_key", "odds_source", "data_source", "source", "source_label", "odds_status", "report_source", "report_source_mode"))
-    if any(token in blob for token in BAD_SOURCE):
+    if is_saved_source(data) or any(token in blob for token in BAD_SOURCE):
         return False, "Saved-source row requires current provider verification."
-    if "consensus" in blob and not _first(data, *BOOK_KEYS):
-        return False, "Book-level source required."
-    matched = provider_state(data) == "Provider matched"
-    explicit = any(_truthy(data.get(key)) is True for key in ("current_provider_verified", "provider_verified", "odds_verified", "price_verified", "odds_api_live", "the_odds_api_live"))
-    if matched or explicit:
+    flags = ("current_provider_verified", "provider_verified")
+    if _flag(data, *flags) and not _denied(data, *flags) and _first(data, *PROVIDER_KEYS) and _first(data, "provider_event_id"):
         return True, "Current provider match confirmed."
     return False, "Current provider verification unavailable."
 
 
-def _blocked(data: Mapping[str, Any]) -> tuple[bool, str]:
-    if _truthy(data.get('report_accounting_quarantined')) is True:
-        return True, 'Accounting review required before report publication.'
-    blob = _blob(data, ("event_status", "game_status", "market_status", "status", "price_status", "odds_freshness_status", "cancel_condition", "cancel_reason", "blocked_reason"))
-    live = _is_live(data)
-    if any(token in blob for token in BAD_STATUS) and not live:
+def _blocked(data: Mapping[str, Any], now: datetime) -> tuple[bool, str]:
+    if _flag(data, "report_accounting_quarantined"):
+        return True, "Accounting review required before report publication."
+    if _flag(data, "duplicate_removed"):
+        return True, "Duplicate removed from buyer report."
+    if _flag(data, "correlation_excluded"):
+        return True, "Excluded by correlation control."
+    if _flag(data, "is_demo", "demo", "demo_data", "is_demo_data", "synthetic", "synthetic_fixture",
+             "is_synthetic", "is_fixture", "fallback_used",
+             "unsupported_market", "tennis_blocked"):
+        return True, "Demonstration, excluded or unsupported row."
+    if any(_grade(data[k]) in SETTLED for k in GRADE_FIELDS if k != "outcome" and k in data):
+        return True, "Settled results are for audit only."
+    statuses = _blob(data, ("event_status", "game_status", "market_status", "status", "price_status", "odds_freshness_status",
+                            "cancel_condition", "cancel_reason", "blocked_reason", "line_status", "result_status"))
+    statuses = re.sub(r"[-_]+", " ", statuses)
+    if _flag(data, "is_live", "live", "in_play", "event_started", "started", "in_progress",
+             "odds_stale", "stale_odds", "is_stale", "price_stale") or re.search(
+        r"\b(?:cancel\w*|blocked|do not publish|post start|started|in progress|in ?play|live|unsafe|void|final|finished|"
+        r"completed|settled|graded|expired|stale|closed|suspended|postponed|unavailable)\b", statuses
+    ):
         return True, "Market is stale, blocked, final, or unsafe."
-    if live and not (_first(data, "live_clock", "game_clock", "minute") and _first(data, "live_score", "score", "current_score")):
-        return True, "Live market missing live-feed confirmation."
+    start = utc_time(_first(data, *START_FIELDS))
+    if not start or start <= now or any(utc_time(data[k]) != start for k in START_FIELDS if _text(data.get(k))):
+        return True, "A matching future event start with timezone is required."
     return False, ""
+
+
+def _restriction(data: Mapping[str, Any]) -> str:
+    # Preserve the existing non-publishable lane on a later export pass.
+    prior = _text(data.get("report_verification_class"))
+    if prior in {AUDIT_ONLY, RESEARCH_ONLY, WATCHLIST_VERIFY_PRICE, NO_PRICE_REJECTED}:
+        return prior
+    action = re.sub(r"[_-]+", " ", _blob(data, ACTION_FIELDS))
+    if re.search(r"\b(?:audit only|do not use|do not publish|blocked|skip)\b", action):
+        return AUDIT_ONLY
+    if re.search(r"\b(?:research|no play|no bet|pass|declined|rejected|solo investigación|no apostar|no jugar)\b", action):
+        return RESEARCH_ONLY
+    if re.search(r"\b(?:watchlist|watch|wait for better odds|seguimiento)\b", action):
+        return WATCHLIST_VERIFY_PRICE
+    if _denied(data, "official_publish_ready", "publish_ready") or _flag(data, "research_only", "watch_only"):
+        return RESEARCH_ONLY
+    return ""
 
 
 def _provider_line(data: Mapping[str, Any], kind: str) -> str:
     if kind == "moneyline":
         return "moneyline"
-    return _first(data, *LINE_KEYS)
+    return _first(data, *LINE_FIELDS)
 
 
 def _line_ok(data: Mapping[str, Any], kind: str) -> bool:
-    return True if kind == "moneyline" else bool(_provider_line(data, kind))
+    if kind not in SUPPORTED_MARKETS or not has_exact_market_line(data):
+        return False
+    lines = [_text(data.get(key)) for key in LINE_FIELDS if _text(data.get(key))]
+    if kind == "moneyline":
+        selection = _first(data, *SELECTION_KEYS)
+        return (all(line.lower() == "moneyline" for line in lines)
+                and normalize_side(selection) not in {"Over", "Under"}
+                and not HANDICAP.search(selection))
+    if kind in {"total", "team_total"} and any((number(line) or 0) < 0 for line in lines):
+        return False
+    return bool(lines) and all(number(line) is not None for line in lines)
 
 
 def verify_current_provider_match(row: Any, now: datetime | None = None) -> dict[str, Any]:
-    data = _row(row)
+    data = canonical_market_row(_row(row))
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     kind = market_type(data)
     source_ok, source_reason = _source_current(data)
     fresh, ts_status, age = _fresh(data, now)
-    blocked, block_reason = _blocked(data)
+    blocked, block_reason = _blocked(data, now)
     price = _price(data)
     prob = _prob(data)
-    edge = _edge(data)
-    ev = _ev(data)
+    sources = _blob(data, ("model_probability_source", "probability_source", "raw_model_probability_source", "calibrated_probability_source"))
+    if (_denied(data, "sports_analysis_supported", "model_supported", "sports_analysis_passed")
+            or _flag(data, "ara_requires_independent_probability")
+            or re.search(r"\b(?:market|odds|price|confidence|consensus|fallback|implied|no vig|novig)\b", re.sub(r"[-_]+", " ", sources))):
+        prob = None
+    edge, ev = _value(prob, price)
     checks = {
         "event_id": bool(_first(data, *EVENT_KEYS)),
-        "selection": bool(_first(data, *SELECTION_KEYS)),
-        "market_type": bool(kind and kind != "unknown"),
+        "selection": _first(data, *SELECTION_KEYS).lower() not in {"", "-", "selection", "no pick", "unknown", "unavailable"},
+        "market_type": kind in SUPPORTED_MARKETS,
         "exact_line": _line_ok(data, kind),
         "price": price is not None,
         "timestamp": fresh,
@@ -246,7 +273,7 @@ def verify_current_provider_match(row: Any, now: datetime | None = None) -> dict
     if price is None:
         reasons.append("Current provider price required.")
     if not fresh:
-        reasons.append("Fresh provider timestamp required." if ts_status == "missing" else "Provider timestamp is stale.")
+        reasons.append(f"Provider timestamp is {ts_status}.")
     if prob is None:
         reasons.append("Model probability required.")
     if edge is None:
@@ -269,7 +296,7 @@ def verify_current_provider_match(row: Any, now: datetime | None = None) -> dict
         "provider_event_id": _first(data, *EVENT_KEYS),
         "verified_price": price,
         "verified_line": _provider_line(data, kind),
-        "verified_timestamp": _first(data, *TIME_KEYS),
+        "verified_timestamp": _first(data, *PRICE_TIMES),
         "timestamp_status": ts_status,
         "timestamp_age_seconds": age,
         "provider_name": _first(data, *PROVIDER_KEYS) or ("Manual operator entry" if is_manual_verified_input(data) else ""),
@@ -290,13 +317,16 @@ def classify_report_row(row: Any, now: datetime | None = None) -> dict[str, Any]
     info = verify_current_provider_match(data, now)
     edge = info["edge"]
     ev = info["ev"]
-    blocked, block_reason = _blocked(data)
-    if edge is not None and ev is not None and (edge <= 0 or ev <= 0):
+    restriction = _restriction(data)
+    denied_value = any(x is not None and x <= 0 for x in (_num(data, *EDGE_KEYS), _num(data, *EV_KEYS)))
+    if _flag(data, "report_accounting_quarantined"):
+        cls = AUDIT_ONLY
+    elif denied_value or (edge is not None and ev is not None and (edge <= 0 or ev <= 0)):
         cls = NO_PRICE_REJECTED
-    elif blocked:
+    elif not info["checks"]["not_blocked"]:
         cls = AUDIT_ONLY
     elif info["verified"]:
-        cls = VERIFIED_BUYER_PICK
+        cls = restriction or VERIFIED_BUYER_PICK
     elif not info["checks"].get("exact_line", False):
         cls = RESEARCH_ONLY
     elif edge is not None and ev is not None and edge > 0 and ev > 0:
@@ -304,8 +334,12 @@ def classify_report_row(row: Any, now: datetime | None = None) -> dict[str, Any]
     else:
         cls = RESEARCH_ONLY
     reasons = list(info["reasons"])
-    if blocked and block_reason and block_reason not in reasons:
-        reasons.append(block_reason)
+    if _flag(data, "report_accounting_quarantined"):
+        reasons = ["Accounting review required before report publication."]
+    if denied_value and not reasons:
+        reasons.append("Source value was not positive.")
+    if restriction and not reasons:
+        reasons.append("Source decision does not permit publication.")
     if not reasons:
         reasons = ["Current provider verification confirmed."] if cls == VERIFIED_BUYER_PICK else ["Current provider verification unavailable."]
     manual_verified = cls == VERIFIED_BUYER_PICK and is_manual_verified_input(data)
@@ -351,7 +385,28 @@ def classify_report_row(row: Any, now: datetime | None = None) -> dict[str, Any]
         "expected_value_per_unit": info["ev"] if info["ev"] is not None else data.get("expected_value_per_unit"),
         "report_renderer_marker": f"Renderer: {VERSION}",
     })
+    if cls == VERIFIED_BUYER_PICK:
+        out["decimal_price"] = info["verified_price"]
+        out["market_probability"] = 1.0 / info["verified_price"]
+        out["public_action"] = status
+    else:
+        out.update(publish_ready=False, official_publish_ready=False, public_action=status)
+        if data.get("report_lane") == "best_play":
+            out["report_lane"] = "watchlist" if cls == WATCHLIST_VERIFY_PRICE else "no_play"
+        if data.get("report_lane_v2") == "official_ev_play":
+            out["report_lane_v2"] = "strong_prediction_price_watch" if cls == WATCHLIST_VERIFY_PRICE else "research_play"
+        if _text(data.get("official_status_label")).startswith("Official"):
+            out["official_status_label"] = "Watchlist" if cls == WATCHLIST_VERIFY_PRICE else "Research / Not Official"
     return out
+
+
+def capture_report_restriction(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Carry a refusal through alias normalization and generated learning labels."""
+    data = dict(row)
+    source = classify_report_row(data)
+    if source["report_verification_class"] != VERIFIED_BUYER_PICK:
+        data["report_source_restriction"] = source["report_verification_class"]
+    return data
 
 
 def _dedupe_key(row: Mapping[str, Any]) -> tuple[str, str, str, str, str]:
@@ -359,23 +414,23 @@ def _dedupe_key(row: Mapping[str, Any]) -> tuple[str, str, str, str, str]:
     return (_first(data, "provider_event_id", *EVENT_KEYS).lower(), str(market_type(data)).lower(), _first(data, *SELECTION_KEYS).lower(), str(data.get("verified_line") or _provider_line(data, market_type(data))).lower(), f"{_first(data, *BOOK_KEYS, *PROVIDER_KEYS).lower()}:{data.get('verified_price') or _price(data) or ''}")
 
 
-def detect_duplicate_rows(rows: Iterable[Any]) -> list[dict[str, Any]]:
+def detect_duplicate_rows(rows: Iterable[Any], *, now: datetime | None = None) -> list[dict[str, Any]]:
     seen: set[tuple[str, str, str, str, str]] = set()
     out: list[dict[str, Any]] = []
     for row in rows:
-        data = dict(_row(row)) if _row(row).get("report_verification_class") else classify_report_row(row)
+        data = classify_report_row(row, now)
         key = _dedupe_key(data)
         if data.get("report_verification_class") == VERIFIED_BUYER_PICK and key in seen:
-            data.update({"report_verification_class": AUDIT_ONLY, "verification_status": STATUS[AUDIT_ONLY], "final_decision": STATUS[AUDIT_ONLY], "risk": RISK[AUDIT_ONLY], "report_verification_reason": "Duplicate removed from buyer report.", "duplicate_removed": True})
-        else:
+            data = classify_report_row(dict(data, duplicate_removed=True), now)
+        elif data.get("report_verification_class") == VERIFIED_BUYER_PICK:
             seen.add(key)
         out.append(data)
     return out
 
 
 def _rank_key(row: Mapping[str, Any]) -> tuple[float, float, float, float, float]:
-    ev = _ev(row) or 0.0
-    edge = _edge(row) or 0.0
+    ev = _num(row, "expected_value_per_unit") or 0.0
+    edge = _num(row, "model_market_edge") or 0.0
     no_vig = _num(row, "no_vig_edge", "novig_edge") or edge
     age = to_float(row.get("timestamp_age_seconds"))
     freshness = -age if age is not None else -999999.0
@@ -384,7 +439,7 @@ def _rank_key(row: Mapping[str, Any]) -> tuple[float, float, float, float, float
     return (ev, no_vig, freshness, line_quality, prob)
 
 
-def apply_correlation_control(rows: Iterable[Any], max_primary_per_event: int = 1) -> list[dict[str, Any]]:
+def apply_correlation_control(rows: Iterable[Any], max_primary_per_event: int = 1, *, now: datetime | None = None) -> list[dict[str, Any]]:
     counts: dict[str, int] = {}
     out: list[dict[str, Any]] = []
     for data in sorted([dict(_row(r)) for r in rows], key=_rank_key, reverse=True):
@@ -392,7 +447,7 @@ def apply_correlation_control(rows: Iterable[Any], max_primary_per_event: int = 
             event_key = (_first(data, "provider_event_id", *EVENT_KEYS) or _first(data, "event", "event_name", "game", "matchup")).lower()
             counts[event_key] = counts.get(event_key, 0) + 1
             if counts[event_key] > max_primary_per_event:
-                data.update({"report_verification_class": AUDIT_ONLY, "verification_status": STATUS[AUDIT_ONLY], "final_decision": STATUS[AUDIT_ONLY], "risk": RISK[AUDIT_ONLY], "report_verification_reason": "Excluded by correlation control.", "correlation_excluded": True})
+                data = classify_report_row(dict(data, correlation_excluded=True), now)
         out.append(data)
     return out
 
@@ -402,7 +457,8 @@ def rank_verified_buyer_picks(rows: Iterable[Any], limit: int = 100) -> list[dic
 
 
 def _prepared(rows: Iterable[Any], now: datetime | None = None) -> list[dict[str, Any]]:
-    return apply_correlation_control(detect_duplicate_rows([classify_report_row(r, now) for r in rows]))
+    now = now or datetime.now(timezone.utc)
+    return apply_correlation_control(detect_duplicate_rows(rows, now=now), now=now)
 
 
 def build_report_count_summary(rows: Iterable[Any]) -> dict[str, int]:
@@ -494,7 +550,7 @@ def build_verified_100_report_rows(rows: Iterable[Any], limit: int = 100, now: d
         return _no_verified_row(summary)
     for row in ranked:
         if summary["verified_buyer_picks"] < 100:
-            row["report_shortfall_summary"] = f"{summary['verified_buyer_picks']} verified buyer picks available from current provider data. {max(0, 100 - summary['verified_buyer_picks'])} additional rows were excluded because they could not be verified."
+            row["report_shortfall_summary"] = f"Rows reviewed: {len(prepared)}. Verified buyer picks: {summary['verified_buyer_picks']}. Excluded: {len(prepared) - summary['verified_buyer_picks']}."
     return _stamp(ranked, VERIFIED_REPORT, summary)
 
 
@@ -519,7 +575,7 @@ def build_report_rows(rows: Iterable[Any], mode: str | None = None, limit: int =
 
 def should_render_verified_buyer_pick(row: Any) -> bool:
     data = _row(row)
-    return (data.get("report_verification_class") or classify_report_row(data).get("report_verification_class")) == VERIFIED_BUYER_PICK
+    return classify_report_row(data).get("report_verification_class") == VERIFIED_BUYER_PICK
 
 
 def should_render_page_two(row: Any) -> bool:

@@ -176,3 +176,9 @@ cython_debug/
 /.streamlit/secrets.toml
 /data/
 /.aba_state/
+
+# Private local subscriber downloads.
+aba_private_*.json
+aba_profiles_*.csv
+aba_subscriber_ledger_*
+aba_results_*.csv

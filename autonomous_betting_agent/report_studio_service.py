@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
@@ -7,10 +9,11 @@ from typing import Any, Mapping, Sequence
 import pandas as pd
 
 from .magazine_row_ordering import order_magazine_rows
-from .report_export_service import ReportExportBundle, build_report_export_bundle
+from .report_export_service import ReportExportBundle, build_report_export_bundle, verified_report_cards
+from .report_verification_gate import capture_report_restriction
 from .report_feed_service import build_report_feed
 from .report_learning_layer import calibration_audit
-from .report_accounting import preserve_accounting_input
+from .report_accounting import capture_accounting_input
 from .report_learning_layer_compat import apply_learning_layer_compat
 from .report_product_layer import MagazineBrand, enrich_rows, grouped_report, lang_code, safe_text
 from .row_normalizer import normalize_frame
@@ -89,6 +92,15 @@ def _brand_from(value: MagazineBrand | Mapping[str, Any]) -> MagazineBrand:
     return MagazineBrand(**{key: val for key, val in dict(value).items() if key in allowed})
 
 
+def report_book_fingerprint(rows: list[dict], *, workspace: str, source: str, background: bytes | None) -> str:
+    """Bind a prepared book to its current branded, localized, verified cards."""
+    # Age changes on every rerun. The refreshed classification and timestamp
+    # status already change when a quote expires or the event starts.
+    cards = [{k: v for k, v in row.items() if k != "timestamp_age_seconds"} for row in rows]
+    payload = [workspace, source, hashlib.sha256(background or b"").hexdigest(), cards]
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+
+
 def _source_mode(source_note: str) -> str:
     text = safe_text(source_note).lower()
     if text.startswith("uploaded:"):
@@ -132,6 +144,10 @@ def _annotate_source_contract(frame: pd.DataFrame, *, source_note: str, language
         data = dict(row)
         for key, value in contract.items():
             data[key] = data.get(key) or value
+        # A saved or uploaded input cannot declare itself to be a session feed.
+        if contract["report_source_mode"] in {"uploaded", "saved-handoff", "ledger-history"}:
+            data["report_source_mode"] = contract["report_source_mode"]
+        data = capture_report_restriction(data)
         data["report_live_odds_detected"] = str(_has_live_odds(data))
         data["report_live_context_detected"] = str(_has_live_context(data))
         data["model_mutation_status"] = data.get("model_mutation_status") or "DISABLED_SAFE_MODE"
@@ -238,7 +254,7 @@ def build_report_studio_cards(raw_rows: pd.DataFrame | Sequence[Mapping[str, Any
     # Preserve report-only evidence before the general normalizer's legacy aliases.
     # In particular, ambiguous `units` must never become a net-profit receipt.
     records = raw_rows.to_dict('records') if isinstance(raw_rows, pd.DataFrame) else list(raw_rows or [])
-    raw = _to_frame([preserve_accounting_input(row) for row in records])
+    raw = _to_frame([capture_accounting_input(row) for row in records])
     if raw.empty:
         empty = pd.DataFrame()
         return raw, empty, empty, empty
@@ -248,6 +264,7 @@ def build_report_studio_cards(raw_rows: pd.DataFrame | Sequence[Mapping[str, Any
     contextual = _apply_context(filtered, language=filters.language, enabled=filters.include_sports_context)
     enriched = enrich_rows(contextual, language=filters.language)
     cards = apply_learning_layer_compat(enriched)
+    cards = verified_report_cards(cards, filters.language)
     cards = _apply_context_preview(cards, language=filters.language)
     cards = _dedupe_cards(cards)
     cards = _order_cards(cards, int(filters.max_rows or 1))

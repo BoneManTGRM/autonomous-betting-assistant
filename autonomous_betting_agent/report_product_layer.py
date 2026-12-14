@@ -286,6 +286,10 @@ def has_verified_odds(row: Mapping[str, Any]) -> bool:
 
 
 def model_probability(row: Mapping[str, Any]) -> tuple[float | None, str]:
+    for name in ("calibrated_probability", "calibrated_prob"):
+        if safe_text(row.get(name)):
+            from .market_quote import probability as quote_probability
+            return quote_probability(row[name]), name
     for name in ("learned_model_probability", "final_adjusted_probability", "adjusted_model_probability"):
         value = probability(row.get(name))
         if value is not None and value > 0:

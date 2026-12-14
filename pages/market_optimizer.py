@@ -20,12 +20,14 @@ from autonomous_betting_agent.market_optimizer_preview import (
     export_market_hunter_csv,
     export_market_optimizer_json,
     export_market_optimizer_manifest_json,
+    parse_csv_text,
     stable_hash,
 )
 from autonomous_betting_agent.market_quote import MAX_AGE
 from autonomous_betting_agent.row_normalizer import ALIASES, clean_key, result_status, safe_text
+from autonomous_betting_agent.security import MAX_UPLOAD_BYTES
 from autonomous_betting_agent.sidebar_nav import render_app_sidebar
-from autonomous_betting_agent.subscriber_intelligence import MARKET_HEADER, parse_csv_text
+from autonomous_betting_agent.subscriber_intelligence import MARKET_HEADER
 
 st.set_page_config(page_title="Market Optimizer", layout="wide")
 LANG = render_app_sidebar("market_optimizer", language_key="market_optimizer_language")
@@ -58,7 +60,7 @@ TEXT = {
         "attest": "Only confirm sports_analysis_supported when independent analysis supports this selection. For a future event, only use manual_verified, manual and true in the last three fields if you personally checked the price less than 15 minutes ago. Never substitute the file creation time.",
         "scope": "Only session sources linked to this workspace appear here. Pasted or uploaded rows without a workspace ID belong to the selected workspace.",
         "run": "Run optimizer preview", "no_report": "Choose a source or enter your market rows to start.",
-        "invalid": "Check the CSV headers, row lengths and workspace IDs. Supply market and selection columns, and use UTF-8.",
+        "invalid": "Check the CSV headers, row lengths and workspace IDs. Include market and selection columns. Use UTF-8 and up to 10 MB per CSV.",
         "expired": "A price has expired. Refresh the source and run the preview again.",
         "changed": "Inputs changed. Run a new preview before using the results.",
         "summary": "Price review", "hunter": "Markets", "books": "Best prices", "chains": "Combinations",
@@ -88,7 +90,7 @@ TEXT = {
         "attest": "Confirma sports_analysis_supported solo si un análisis independiente respalda la selección. Para un evento futuro, usa manual_verified, manual y true en los últimos tres campos solo si verificaste la cuota personalmente hace menos de 15 minutos. No uses la hora de creación del archivo.",
         "scope": "Solo se muestran fuentes de la sesión vinculadas a este espacio. Las filas pegadas o cargadas sin ID se asignan al espacio seleccionado.",
         "run": "Comparar cuotas", "no_report": "Selecciona una fuente o agrega los mercados para comenzar.",
-        "invalid": "Revisa los encabezados, la longitud de las filas y los ID del espacio de trabajo. Incluye columnas de mercado y selección y usa UTF-8.",
+        "invalid": "Revisa los encabezados, la longitud de las filas y los ID del espacio de trabajo. Incluye mercado y selección. Usa UTF-8 y un máximo de 10 MB por CSV.",
         "expired": "Una cuota venció. Actualiza los datos y repite la comparación.",
         "changed": "Los datos cambiaron. Repite la comparación antes de usar los resultados.",
         "summary": "Revisión de cuotas", "hunter": "Mercados", "books": "Mejores cuotas", "chains": "Combinadas",
@@ -336,8 +338,10 @@ if market_source == "manual":
 elif market_source == "upload":
     upload = st.file_uploader(t("market_csv"), type=["csv"], key="market_optimizer_upload")
     try:
+        if upload is not None and upload.size > MAX_UPLOAD_BYTES:
+            raise ValueError
         market_csv = upload.getvalue().decode("utf-8-sig") if upload else ""
-    except UnicodeDecodeError:
+    except ValueError:
         invalidate()
         st.error(t("invalid"))
         st.stop()
@@ -440,5 +444,5 @@ for index, (label, name, ext, export) in enumerate(exports):
     with columns[index % 2]:
         st.download_button(
             t(label), data, file_name=f"aba_{name}_{workspace_id}.{ext}",
-            mime="application/json" if ext == "json" else "text/csv", key=f"{name}_{ext}_{suffix}",
+            mime="application/json" if ext == "json" else "text/csv", key=f"{name}_{ext}_{suffix}", on_click="ignore",
         )

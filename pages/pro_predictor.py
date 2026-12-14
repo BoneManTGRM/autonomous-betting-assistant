@@ -15,8 +15,8 @@ from autonomous_betting_agent.sidebar_nav import render_app_sidebar
 from autonomous_betting_agent.adaptive_learning import apply_adaptive_learning
 from autonomous_betting_agent.four_tool_orchestrator import page_health, page_health_frame
 from autonomous_betting_agent.extended_api_context import ExtendedLiveAPIContextBuilder as LiveAPIContextBuilder
-from autonomous_betting_agent.live_odds import list_sports, scan_market
-from autonomous_betting_agent.multi_source_fusion import fuse_row
+from autonomous_betting_agent.live_odds import list_sports, outcome_overround, scan_market
+from autonomous_betting_agent.multi_source_fusion import FusionPolicy, fuse_row
 from autonomous_betting_agent.pick_hold_store import normalize_workspace_id, save_held_rows
 from autonomous_betting_agent.scanner_strength import score_scanner_frame, scanner_strength_summary
 from autonomous_betting_agent.prediction_capture_ui import render_prediction_capture, render_stage_evidence
@@ -213,16 +213,19 @@ def build_rows(events: list[Any], sport: Any, *, context_builder: LiveAPIContext
             except Exception as exc:
                 api_context = {'api_context_error': type(exc).__name__}
             api_context.update(api_coverage_fields(api_context, odds=bool(odds_key), sports=bool(sports_key), weather=bool(weather_key), perplexity=bool(perplexity_key), newsapi=bool(newsapi_key), balldontlie=bool(balldontlie_key)))
-            fused = fuse_row({'market_probability': market_probability, 'learning_adjustment': 0.0})
+            # Keep even extreme prices on the same normalized market as their opponents.
+            fused = fuse_row({'market_probability': market_probability, 'learning_adjustment': 0.0},
+                             policy=FusionPolicy(min_probability=0.0, max_probability=1.0))
             model_probability = round(float(fused.final_probability), 6)
-            implied = None if not best_price or float(best_price) <= 1 else round(1 / float(best_price), 6)
-            edge = None if implied is None else round(model_probability - implied, 6)
+            implied = round(1 / float(best_price), 6)
+            edge = round(model_probability - implied, 6)
             rows.append({
                 'event': event_name, 'event_id': getattr(event, 'event_id', ''), 'sport': sport_title, 'sport_key': sport_key,
                 'event_start_utc': getattr(event, 'commence_time', ''), 'event_date': str(event_day), 'home_team': getattr(event, 'home_team', ''), 'away_team': getattr(event, 'away_team', ''),
                 'market_type': market_type, 'line_point': line_point, 'prediction': prediction, 'model_probability': model_probability, 'model_probability_clean': model_probability, 'market_probability': round(market_probability, 6),
+                'raw_market_probability': getattr(outcome, 'raw_probability', None),
                 'market_implied_probability': implied, 'model_market_edge': edge, 'decimal_price': best_price, 'odds_at_pick': best_price, 'best_price': best_price, 'average_price': getattr(outcome, 'average_price', None), 'worst_price': getattr(outcome, 'worst_price', None),
-                'bookmaker': getattr(outcome, 'best_bookmaker', '') or '', 'bookmaker_count': books, 'books': books, 'market_overround': getattr(event, 'market_overround', None), 'odds_source': 'The Odds API',
+                'bookmaker': getattr(outcome, 'best_bookmaker', '') or '', 'bookmaker_count': books, 'books': books, 'market_overround': outcome_overround(event, outcome), 'odds_source': 'The Odds API',
                 'final_probability': pct(model_probability), 'reliability_score': fused.reliability_score, 'confidence': fused.confidence, 'fusion_reason': fused.fusion_reason, 'fusion_warning': fused.fusion_warning,
                 'match_score': f'{match:.0%}', 'prediction_timestamp': '', 'result_status': '', **api_context,
                 # The fusion input above is derived from market prices. Context
@@ -374,7 +377,7 @@ if st.button(t('run'), type='primary', use_container_width=True):
     progress = st.progress(0)
     for index, sport in enumerate(selected_sports):
         try:
-            events = scan_market(odds_key, sport.key, regions=','.join(regions), max_events=int(max_events), markets=','.join(markets or ['h2h']))
+            events = scan_market(odds_key, sport.key, regions=','.join(regions), max_events=int(max_events), markets=','.join(markets or ['h2h']), learned_state_path=None)
         except Exception as exc:
             skipped.append(f'{getattr(sport, "title", sport.key)}: {type(exc).__name__}')
             events = []

@@ -19,7 +19,7 @@ from autonomous_betting_agent.pick_hold_store import load_first_available
 from autonomous_betting_agent.report_feed_service import save_report_feed
 from autonomous_betting_agent.report_product_layer import MagazineBrand, event_text, safe_text, value_text
 from autonomous_betting_agent.report_publisher_service import build_report_publisher_payload
-from autonomous_betting_agent.report_studio_service import ReportStudioFilters, build_report_studio_state, report_studio_summary
+from autonomous_betting_agent.report_studio_service import ReportStudioFilters, build_report_studio_state, report_book_fingerprint, report_studio_summary
 from autonomous_betting_agent.report_studio_spanish_ui import render_sport_league_filter
 from autonomous_betting_agent.report_studio_ui import render_premium_card_deck, render_status_dashboard
 from autonomous_betting_agent.row_normalizer import normalize_frame
@@ -602,9 +602,15 @@ with tabs[6]:
         st.image(background_bytes, caption=t("background_preview"), width=260)
     brand_cache = safe_workspace_name(magazine_report_name)
     book_cache_key = f"report_studio_full_book_export_cache_{LANG}_{brand_cache}_{magazine_book_export.MAGAZINE_STYLE_VERSION}_{NO_MARKET_EXPORT_VERSION}_{ENRICHMENT_VERSION}_{TRUTH_CONTRACT_VERSION}"
+    book_fingerprint = report_book_fingerprint(
+        cards_as_rows, workspace=workspace_id, source=f"{source_mode_value}:{source_note}", background=background_bytes,
+    )
+    if st.session_state.get(book_cache_key, {}).get("fingerprint") != book_fingerprint:
+        st.session_state.pop(book_cache_key, None)
     if st.button(t("build_book"), key=f"report_studio_prepare_full_book_{LANG}_{brand_cache}_{magazine_book_export.MAGAZINE_STYLE_VERSION}_{NO_MARKET_EXPORT_VERSION}_{ENRICHMENT_VERSION}_{TRUTH_CONTRACT_VERSION}"):
         with st.spinner(t("building_book")):
             st.session_state[book_cache_key] = {
+                "fingerprint": book_fingerprint,
                 "png": magazine_book_export.render_full_magazine_book_png(cards_as_rows, background_image=background_bytes, report_name=magazine_report_name, language=LANG),
                 "pdf": magazine_book_export.render_full_magazine_book_pdf(cards_as_rows, background_image=background_bytes, report_name=magazine_report_name, language=LANG),
                 "zip": magazine_book_export.render_full_magazine_zip(cards_as_rows, background_image=background_bytes, report_name=magazine_report_name, language=LANG),

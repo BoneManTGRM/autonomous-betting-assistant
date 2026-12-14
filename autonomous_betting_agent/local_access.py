@@ -57,6 +57,16 @@ def can_view_client_reports(role: str) -> bool:
     return role in {"admin", "client"}
 
 
+def clear_subscriber_session(state: Any) -> None:
+    """Discard private session data, including maps captured by deferred downloads."""
+    for key in ("aba_subscriber_profiles", "aba_subscriber_ledgers"):
+        if isinstance(state.get(key), dict):
+            state[key].clear()
+    for key in list(state):
+        if key.startswith(("aba_subscriber_", "subscriber_", "sub_", "receipt_")):
+            state.pop(key, None)
+
+
 def require_streamlit_access(st: Any, *, allow_roles: set[str] | None = None) -> LocalAccessSession:
     """Render a tiny optional access gate for Streamlit pages.
 
@@ -75,6 +85,7 @@ def require_streamlit_access(st: Any, *, allow_roles: set[str] | None = None) ->
             with st.sidebar:
                 st.caption(f"Local access: {session.role}")
                 if st.button("Log out", key="aba_local_logout"):
+                    clear_subscriber_session(st.session_state)
                     st.session_state.pop(session_key, None)
                     st.rerun()
             return session

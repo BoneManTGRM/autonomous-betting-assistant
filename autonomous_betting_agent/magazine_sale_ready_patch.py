@@ -237,8 +237,8 @@ def _normalize_display_fields(data: dict[str, Any]) -> dict[str, Any]:
     price = _first(data, "display_decimal_odds", "decimal_price", "decimal_odds", "odds", "best_price", "odds_at_pick", "american_odds", "odds_american")
     decimal = _decimal_text(price)
     if decimal:
+        # Formatting a quote must never replace its exact receipt before verification.
         data["display_decimal_odds"] = decimal
-        data["decimal_price"] = decimal
     american = _first(data, "display_american_odds", "american_odds", "odds_american")
     if american:
         data["display_american_odds"] = american
@@ -440,7 +440,12 @@ def _overlay_metric_strip(patched: Any, draw: Any, row: dict[str, Any], lang: st
         risk = normalizer(row, lang) if callable(normalizer) else _first(row, "risk", "risk_level", "risk_label", default="REVIEW")
     classified = display_decision(row)
     actionable = classified["report_display_actionable"] and not _demonstration_mode(row)
-    if not actionable:
+    if actionable:
+        odds = patched._fmt(classified["verified_price"], "odds")
+        confidence = patched._pct(classified["model_probability"])
+        edge = patched._edge(classified["model_market_edge"])
+        ev = patched._fmt(classified["expected_value_per_unit"], "ev")
+    else:
         risk = display_tr("ACCOUNTING REVIEW" if accounting_quarantined(row) else "VERIFY", lang)
         units = display_tr("NO ACTION", lang)
     draw.rectangle((344, 462, 1060, 556), fill=black)

@@ -9,9 +9,9 @@ import streamlit as st
 
 from .adaptive_learning import apply_adaptive_learning
 from .four_tool_orchestrator import page_health, page_health_frame
-from .live_odds import scan_market
-from .multi_source_fusion import fuse_row
-from .pick_hold_store import save_held_rows
+from .live_odds import outcome_overround, scan_market
+from .multi_source_fusion import FusionPolicy, fuse_row
+from .pick_hold_store import normalize_workspace_id, save_held_rows
 from .pro_predictor_filtering import apply_filter_audit, diagnostic_mode_allowed, make_research_diagnostic_candidates
 from .scanner_strength import score_scanner_frame, scanner_strength_summary
 from .sidebar_nav import render_app_sidebar
@@ -53,21 +53,6 @@ def _event_date(value: Any) -> date | None:
     return parsed.astimezone(timezone.utc).date()
 
 
-def _future(value: Any) -> bool:
-    text = str(value or "").strip()
-    if not text:
-        return False
-    try:
-        if text.endswith("Z"):
-            text = text[:-1] + "+00:00"
-        parsed = datetime.fromisoformat(text)
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return datetime.now(timezone.utc) < parsed.astimezone(timezone.utc)
-    except Exception:
-        return False
-
-
 def _rows_from_events(events: list[Any], *, latest_event_date: date, min_books: int) -> pd.DataFrame:
     rows: list[dict[str, Any]] = []
     for event in events:
@@ -76,14 +61,17 @@ def _rows_from_events(events: list[Any], *, latest_event_date: date, min_books: 
             continue
         event_name = f"{getattr(event, 'away_team', '')} at {getattr(event, 'home_team', '')}".strip()
         for outcome in getattr(event, "outcomes", []) or []:
-            books = int(getattr(event, "bookmaker_count", 0) or getattr(outcome, "source_count", 0) or 0)
+            books = int(getattr(outcome, "source_count", 0) or 0)
             if books < int(min_books):
                 continue
-            price = getattr(outcome, "best_price", None) or getattr(outcome, "average_price", None)
+            price = getattr(outcome, "best_price", None)
             market_probability = float(getattr(outcome, "normalized_probability", 0.0) or 0.0)
-            fused = fuse_row({"market_probability": market_probability, "learning_adjustment": 0.0})
+            if not 0 < market_probability <= 1 or not price or not 1 < float(price) < float("inf"):
+                continue
+            fused = fuse_row({"market_probability": market_probability, "learning_adjustment": 0.0},
+                             policy=FusionPolicy(min_probability=0.0, max_probability=1.0))
             model_probability = round(float(fused.final_probability or 0.0), 6)
-            implied = None if not price or float(price) <= 1 else round(1 / float(price), 6)
+            implied = round(1 / float(price), 6)
             rows.append({
                 "event": event_name,
                 "event_id": getattr(event, "event_id", ""),
@@ -100,7 +88,7 @@ def _rows_from_events(events: list[Any], *, latest_event_date: date, min_books: 
                 "model_probability_clean": model_probability,
                 "market_probability": round(market_probability, 6),
                 "market_implied_probability": implied,
-                "model_market_edge": None if implied is None else round(model_probability - implied, 6),
+                "model_market_edge": round(model_probability - implied, 6),
                 "decimal_price": price,
                 "odds_at_pick": price,
                 "best_price": price,
@@ -109,7 +97,12 @@ def _rows_from_events(events: list[Any], *, latest_event_date: date, min_books: 
                 "bookmaker": getattr(outcome, "best_bookmaker", "") or "",
                 "bookmaker_count": books,
                 "books": books,
-                "market_overround": getattr(event, "market_overround", None),
+                "market_overround": outcome_overround(event, outcome),
+                "raw_market_probability": getattr(outcome, "raw_probability", None),
+                "model_probability_source": "market_baseline_only",
+                "sports_analysis_supported": False,
+                "odds_verified": False,
+                "market_freshness_status": "observation_time_unavailable",
                 "odds_source": "The Odds API",
                 "reliability_score": fused.reliability_score,
                 "confidence": fused.confidence,
@@ -125,24 +118,27 @@ def _add_scores(frame: pd.DataFrame, *, strong_edge: float) -> pd.DataFrame:
     edge = pd.to_numeric(scored.get("model_market_edge"), errors="coerce").fillna(0.0)
     signal = pd.to_numeric(scored.get("scanner_strength_score"), errors="coerce").fillna(0.0)
     scored["agent_score"] = (prob * 55.0 + edge.clip(-0.10, 0.15) * 180.0 + signal * 0.20).clip(0, 100).round(3)
-    scored["agent_decision"] = "review"
-    scored.loc[(edge >= float(strong_edge)) & (prob >= 0.66), "agent_decision"] = "strong_review"
-    scored["decision_rank"] = scored["agent_decision"].map({"strong_review": 1, "review": 2}).fillna(3)
-    scored["lock_ready"] = scored["event_start_utc"].apply(_future)
-    scored["decision_reasons"] = ""
+    scored["agent_decision"] = "watch_only"
+    scored.loc[(edge >= float(strong_edge)) & (prob >= 0.66), "agent_decision"] = "research_watch"
+    scored["decision_rank"] = scored["agent_decision"].map({"research_watch": 1, "watch_only": 2}).fillna(3)
+    scored["lock_ready"] = False
+    scored["recommended_stake_units"] = 0.0
+    scored["decision_reasons"] = "independent_sports_analysis_required"
     scored["decision_signals"] = "large_list_volume_candidate"
     learned = apply_adaptive_learning(scored)
+    learned["recommended_stake_units"] = 0.0
+    learned["suggested_stake_units"] = 0.0
     learned["agent_score"] = pd.to_numeric(learned.get("learned_agent_score"), errors="coerce").fillna(learned["agent_score"]).round(3)
     learned["decision_signals"] = learned["decision_signals"].astype(str) + "; adaptive_learning_ranker"
     return learned
 
 
 def _persist(decisions: pd.DataFrame, large: pd.DataFrame, handoff: pd.DataFrame) -> None:
-    workspace_id = str(st.session_state.get("aba_test_window_id", "test_01") or "test_01")
-    for target in {workspace_id, "test_01"}:
-        save_held_rows("pro_predictor_latest_rows", handoff, target)
-        save_held_rows("pro_predictor_high_confidence_rows", large, target)
-        save_held_rows("ara_latest_predictions", handoff, target)
+    workspace_id = normalize_workspace_id(st.session_state.get("aba_test_window_id"))
+    save_held_rows("pro_predictor_latest_rows", handoff, workspace_id)
+    save_held_rows("pro_predictor_high_confidence_rows", large, workspace_id)
+    save_held_rows("ara_latest_predictions", handoff, workspace_id)
+    st.session_state["pro_predictor_latest_workspace_id"] = workspace_id
 
 
 def render_page() -> None:
@@ -150,6 +146,7 @@ def render_page() -> None:
     render_app_sidebar("pro_predictor", language_key="pro_predictor_language", selector="radio")
     st.title("Pro Predictor")
     st.caption(f"App version: {APP_VERSION}")
+    st.caption("Research only. These probabilities come from market prices. Rows are ineligible for locks or stakes.")
 
     api_key = _secret("ODDS_API_KEY", "THE_ODDS_API_KEY")
     st.metric("Odds API", "Enabled" if api_key else "Missing")
@@ -176,7 +173,7 @@ def render_page() -> None:
         st.stop()
 
     try:
-        events = scan_market(api_key, sport_key.strip() or "baseball_mlb", regions=",".join(regions), max_events=int(max_events), markets=",".join(markets or ["h2h"]))
+        events = scan_market(api_key, sport_key.strip() or "baseball_mlb", regions=",".join(regions), max_events=int(max_events), markets=",".join(markets or ["h2h"]), learned_state_path=None)
         skipped = []
     except Exception as exc:
         events = []
@@ -192,6 +189,7 @@ def render_page() -> None:
         st.stop()
 
     scored = _add_scores(raw, strong_edge=float(strong_edge))
+    scored["test_window_id"] = normalize_workspace_id(st.session_state.get("aba_test_window_id"))
     decisions, audit = apply_filter_audit(scored, min_prob=float(min_prob), min_edge=float(min_edge), min_signal=float(min_signal), min_agent=float(min_agent))
     diagnostic = False
     if decisions.empty:

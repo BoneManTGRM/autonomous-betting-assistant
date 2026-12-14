@@ -12,7 +12,7 @@ APP_TAGLINE_ES = 'Impulsado por Reparodynamics'
 GLOBAL_LANGUAGE_KEY = 'aba_global_language'
 ADVANCED_NAV_KEY = 'aba_show_advanced_tools'
 LANGUAGE_KEYS = [
-    'global_language','dashboard_language','signal_board_language','pro_predictor_language','odds_lock_pro_language','fresh_odds_slate_builder_language','market_optimizer_language','market_dashboard_bridge_language','market_workflow_integration_language','pro_recommendation_cards_language','subscriber_intelligence_language','subscriber_ledger_language','subscriber_export_center_language','real_page_wiring_audit_language','proof_hardening_closeout_language','report_studio_language','proof_center_language','public_proof_share_language','client_proof_viewer_language','local_control_center_language','learning_memory_language','storage_diagnostics_language','reset_storage_language','reparodynamics_language','shadow_mode_results_language',
+    'global_language','dashboard_language','signal_board_language','pro_predictor_language','odds_lock_pro_language','fresh_odds_slate_builder_language','market_optimizer_language','market_dashboard_bridge_language','market_workflow_integration_language','pro_recommendation_cards_language','subscriber_intelligence_language','subscriber_ledger_language','subscriber_export_center_language','real_page_wiring_audit_language','proof_hardening_closeout_language','report_studio_language','proof_center_language','public_proof_share_language','client_proof_viewer_language','local_control_center_language','local_calibration_dashboard_language','learning_memory_language','storage_diagnostics_language','reset_storage_language','reparodynamics_language','shadow_mode_results_language',
 ]
 CORE_TOOLS: tuple[tuple[str, str, str], ...] = (
     ('Dashboard', 'Dashboard', 'pages/dashboard.py'),
@@ -29,6 +29,7 @@ ADVANCED_TOOLS: tuple[tuple[str, str, str], ...] = (
     ('Subscriber Intelligence', 'Análisis por suscriptor', 'pages/subscriber_intelligence.py'),
     ('Subscriber Ledger', 'Historial de suscriptores', 'pages/subscriber_ledger.py'),
     ('Subscriber Export Center', 'Exportar informes', 'pages/subscriber_export_center.py'),
+    ('Forecast Accuracy', 'Precisión de pronósticos', 'pages/local_calibration_dashboard.py'),
     ('Market Dashboard Bridge', 'Conexión con el panel de mercados', 'pages/market_dashboard_bridge.py'),
     ('Market Workflow Integration', 'Integración de mercados', 'pages/market_workflow_integration.py'),
     ('Real Page Wiring Audit', 'Auditoría de conexiones', 'pages/real_page_wiring_audit.py'),

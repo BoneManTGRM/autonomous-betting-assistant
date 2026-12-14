@@ -11,6 +11,8 @@ from autonomous_betting_agent import subscriber_intelligence as signals
 from autonomous_betting_agent.security import redact_secret_text
 from autonomous_betting_agent.subscriber_intelligence import csv_from_rows, parse_csv_text, stable_hash
 from autonomous_betting_agent import subscriber_ledger as ledger_service
+from autonomous_betting_agent.subscriber_exposure import validate_export_limits
+from autonomous_betting_agent.subscriber_report import render_html, render_text
 
 SCHEMA_VERSION = "subscriber_export_center_v1"
 PREVIEW_ONLY = "PREVIEW ONLY"
@@ -24,6 +26,7 @@ FAIL = "FAIL"
 
 EXPORT_TYPES = (
     "subscriber_report_txt",
+    "subscriber_report_html",
     "subscriber_report_csv",
     "subscriber_ledger_csv",
     "admin_audit_json",
@@ -223,8 +226,11 @@ def _total(packages: Sequence[Mapping[str, Any]], key: str) -> float | None:
     amounts = [package.get(key) for package in packages if package["has_ledger"]]
     if not amounts or None in amounts or len(amounts) != len(packages):
         return None
-    total = sum(amounts)
-    return round(total, 6) if math.isfinite(total) else None
+    try:
+        total = math.fsum(amounts)
+    except OverflowError:
+        return None
+    return total if math.isfinite(total) else None
 
 
 def package_index_rows(packages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -280,6 +286,7 @@ def distribution_rows(packages: Sequence[Mapping[str, Any]], field: str) -> list
 def admin_dashboard_summary(packages: Sequence[Mapping[str, Any]], intelligence_report: Mapping[str, Any], ledger_report: Mapping[str, Any]) -> dict[str, Any]:
     total_stake = _total(packages, "stake")
     total_pnl = _total(packages, "profit_loss")
+    portfolio_roi = total_pnl / total_stake if total_pnl is not None and total_stake and total_stake > 0 else None
     return {
         "subscriber_count": len(packages),
         "ready_package_count": sum(1 for package in packages if package.get("package_status") == "READY"),
@@ -289,11 +296,11 @@ def admin_dashboard_summary(packages: Sequence[Mapping[str, Any]], intelligence_
         "total_no_bet_count": sum(int(package.get("no_bet_count") or 0) for package in packages),
         "total_ledger_rows": sum(int(package.get("ledger_row_count") or 0) for package in packages),
         "total_unique_events": len({
-            row["event_id"] for package in packages for row in package["ledger_rows"] if row.get("event_id")
+            row["event_id"].casefold() for package in packages for row in package["ledger_rows"] if row.get("event_id")
         }),
         "total_profit_loss": total_pnl,
         "total_stake": total_stake,
-        "portfolio_roi": round(total_pnl / total_stake, 6) if total_pnl is not None and total_stake and total_stake > 0 else None,
+        "portfolio_roi": portfolio_roi if portfolio_roi is not None and math.isfinite(portfolio_roi) else None,
         "roi_bases": sorted({package["roi_basis"] for package in packages}),
         "source_subscriber_hash": intelligence_report.get("subscriber_hash"),
         "source_ledger_hash": ledger_report.get("ledger_hash"),
@@ -321,8 +328,13 @@ def _source_valid(report: Mapping[str, Any], workspace: str, *, ledger: bool = F
         return False
 
 
-def _scoped_packages(workspace, intelligence, ledger, profile_rows, current_profiles):
+def _scoped_packages(workspace, intelligence, ledger, profile_rows, current_profiles, current_ledger, include_history):
     profiles = _index(intelligence["profiles"])
+    if (any(signals.normalize_profile(p) != p for p in profiles.values())
+            or any(check["status"] == FAIL for check in signals.validate_profiles(list(profiles.values())))):
+        raise ValueError("Rebuild the preview with valid subscriber profiles")
+    # History visibility only controls output. It must never disable limits.
+    validate_export_limits(intelligence, ledger, current_ledger)
     reports = intelligence["subscriber_reports"]
     summaries = ledger.get("subscriber_summaries", [])
     ledger_rows = ledger.get("ledger_rows", [])
@@ -347,6 +359,8 @@ def _scoped_packages(workspace, intelligence, ledger, profile_rows, current_prof
             if saved[sid] != profile:
                 raise ValueError("Rebuild the preview after profile edits")
         selected.append(profile)
+    if not include_history:
+        return build_export_packages(selected, reports, [], [])
     return build_export_packages(selected, reports, summaries, ledger_rows)
 
 
@@ -383,6 +397,8 @@ def build_subscriber_export_center(
     profile_rows: Sequence[Mapping[str, Any]] | None = None,
     *,
     current_profiles: Sequence[Mapping[str, Any]] | None = None,
+    current_ledger: Mapping[str, Any] | None = None,
+    include_history: bool = True,
 ) -> dict[str, Any]:
     intelligence = intelligence_report or {}
     ledger = ledger_report or {}
@@ -396,9 +412,13 @@ def build_subscriber_export_center(
     packages = []
     if valid_intelligence and valid_ledger:
         try:
-            packages = _scoped_packages(workspace, intelligence, ledger, profile_rows, current_profiles)
+            packages = _scoped_packages(
+                workspace, intelligence, ledger, profile_rows, current_profiles, current_ledger, include_history
+            )
         except (ValueError, TypeError, AttributeError, KeyError, OverflowError):
             checks.append(check_row("records", "Check subscriber IDs, workspace and profile settings", FAIL))
+    if not include_history:
+        ledger = {}
     checks.extend(validate_export_center(intelligence, ledger, packages))
     index_rows = package_index_rows(packages)
     summary = summarize_checks(checks)
@@ -445,6 +465,8 @@ def build_subscriber_export_center_from_text(
     profiles_csv_text: str | None = None,
     *,
     current_profiles: Sequence[Mapping[str, Any]] | None = None,
+    current_ledger: Mapping[str, Any] | None = None,
+    include_history: bool = True,
 ) -> dict[str, Any]:
     try:
         filters = parse_csv_text(profiles_csv_text) if (profiles_csv_text or "").strip() else None
@@ -455,7 +477,7 @@ def build_subscriber_export_center_from_text(
         ledger = {"parse_error": "empty_ledger"}
     return build_subscriber_export_center(
         workspace_id, parse_json_object(intelligence_json_text), ledger, filters,
-        current_profiles=current_profiles,
+        current_profiles=current_profiles, current_ledger=current_ledger, include_history=include_history,
     )
 
 
@@ -503,60 +525,26 @@ def export_export_manifest_json(report: Mapping[str, Any]) -> str:
 def subscriber_package(report: Mapping[str, Any], subscriber_id: str) -> Mapping[str, Any]:
     """Select exactly one active recipient, including on a download rerun."""
     selected = [p for p in report["export_packages"] if p["subscriber_id"] == subscriber_id]
-    if report["export_status"] == BLOCKED or len(selected) != 1 or not selected[0]["enabled"]:
+    if report["export_status"] not in (READY, REVIEW) or len(selected) != 1 or selected[0]["enabled"] is not True:
         raise ValueError("No active package for that subscriber")
     package = selected[0]
     if any(subscriber_key(row) != subscriber_id for row in (*package["client_safe_rows"], *package["ledger_rows"])):
         raise ValueError("Mismatched recipient")
+    payload = {k: v for k, v in package.items() if k != "package_id"}
+    if package.get("package_id") != stable_hash("subscriber_package", payload, 18):
+        raise ValueError("Recipient package changed")
     return package
+
+
+def export_subscriber_html(report: Mapping[str, Any], subscriber_id: str, lang: str = "en") -> str:
+    """Portable, printable report with no administrative or ledger records."""
+    package = subscriber_package(report, subscriber_id)
+    return render_html(package["subscriber_name"], subscriber_id, report["generated_at_utc"],
+                       package["client_safe_rows"], lang.lower().split("-")[0] == "es")
 
 
 def export_subscriber_text(report: Mapping[str, Any], subscriber_id: str, lang: str = "en") -> str:
     """Plain text for phones and messaging, with no admin or ledger fields."""
     package = subscriber_package(report, subscriber_id)
-    es = lang == "es"
-    lines = [
-        "ABA Signal Pro  ·  " + ("Vista previa" if es else "Preview"),
-        f'{package["subscriber_name"]}  ({subscriber_id})',
-        report["generated_at_utc"],
-        "",
-    ]
-    picks = [r for r in package["client_safe_rows"] if r["personal_action"] == signals.BET]
-    if not picks:
-        lines.append("SIN APUESTA · Ninguna selección cumple todos los criterios actuales."
-                     if es else "NO BET · No selection meets all current criteria.")
-    for i, row in enumerate(sorted(picks, key=lambda r: r["ev"], reverse=True), 1):
-        market = row["market_type"]
-        if es:
-            market = {
-                "moneyline": "Ganador", "spread": "Hándicap", "run_line": "Línea de carreras",
-                "total": "Total", "team_total": "Total del equipo", "player_prop": "Jugador",
-            }.get(market, market)
-        contract = " · ".join(str(v) for v in (
-            market, row.get("team"), row.get("player"), row.get("prop_name"), row["selection"], row.get("line")
-        ) if v not in (None, ""))
-        price, minimum = row["decimal_odds"], row["minimum_playable_odds"]
-        model = row.get("calibrated_probability") or row["model_probability"]
-        implied, value, stake = row["implied_probability"], row["ev"], row["recommended_stake"]
-        risk = str(row.get("risk_label") or "—")
-        if es:
-            risk = {"low": "bajo", "medium": "medio", "high": "alto"}.get(risk.lower(), risk)
-        lines.extend([
-            f'{i}. {row["event"]}  ·  {row["event_start_utc"]}',
-            contract,
-            f'{row["sportsbook"]}  ·  {price}  ·  ' + ("Mínimo " if es else "Minimum ") + str(minimum),
-            (f"Probabilidad estimada {model:.1%} frente a {implied:.1%} implícita"
-             if es else f"Estimated probability {model:.1%} vs. {implied:.1%} implied"),
-            (f"Valor esperado {value:+.1%}  ·  Riesgo {risk}  ·  Monto sugerido {stake:g}"
-             if es else f"Expected value {value:+.1%}  ·  Risk {risk}  ·  Suggested stake {stake:g}"),
-            ("Precio observado " if es else "Price observed ") + str(row["price_timestamp"]),
-            ("Vence " if es else "Expires ") + str(row["expires_at_utc"]),
-            "",
-        ])
-    lines.extend([
-        ("Si cambia la cuota o vence el precio, vuelve a evaluar la selección."
-         if es else "Recheck the selection if the price changes or expires."),
-        ("Análisis informativo. Sin apuestas automáticas ni ganancias garantizadas."
-         if es else "Research preview. No automatic wagering or guaranteed returns."),
-    ])
-    return "\n".join(lines)
+    return render_text(package["subscriber_name"], subscriber_id, report["generated_at_utc"],
+                       package["client_safe_rows"], lang.lower().split("-")[0] == "es")

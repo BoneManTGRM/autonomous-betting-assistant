@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
+import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from statistics import mean
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional
 
 import requests
 
@@ -38,6 +39,7 @@ class OutcomePrice:
     best_bookmaker: Optional[str] = None
     market: str = "h2h"
     point: Optional[float] = None
+    market_overround: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -164,73 +166,68 @@ def fetch_odds(
     return list(_get_json(f"/v4/sports/{sport_key}/odds/", params))
 
 
-def _prices_by_outcome(bookmakers: Iterable[Dict[str, Any]]) -> Dict[str, List[Tuple[float, str]]]:
-    prices: Dict[str, List[Tuple[float, str]]] = {}
-    for bookmaker in bookmakers:
-        book_name = str(bookmaker.get("title") or bookmaker.get("key") or "Unknown")
-        for market in bookmaker.get("markets", []):
-            if market.get("key") != "h2h":
+def outcome_overround(event: LiveEventSummary, outcome: OutcomePrice) -> float | None:
+    """Older summaries only measured the moneyline margin at the event level."""
+    margin = getattr(outcome, "market_overround", None)
+    if margin is None and getattr(outcome, "market", "h2h") == "h2h":
+        return getattr(event, "market_overround", None)
+    return margin
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _name(value: Any) -> str:
+    return " ".join(value.split()) if isinstance(value, str) else ""
+
+
+def _items(value: Any) -> list | tuple:
+    return value if isinstance(value, (list, tuple)) else ()
+
+
+def _book_lines(market: dict, sides: tuple[str, ...]) -> dict[float | None, tuple[float, ...] | None]:
+    """Pair sides inside one market snapshot. A spread is keyed by the home handicap."""
+    kind = _name(market["key"])
+    names = {side.casefold(): i for i, side in enumerate(sides)}
+    lines: dict[float | None, dict[int, float | None]] = {}
+    for quote in _items(market.get("outcomes")):
+        if not isinstance(quote, dict) or quote.get("description"):
+            return {}
+        side = names.get(_name(quote.get("name")).casefold())
+        if side is None:
+            return {}
+        point = None
+        if kind == "h2h":
+            if quote.get("point") is not None:
+                return {}
+        else:
+            point = _number(quote.get("point"))
+            if point is None or (kind == "totals" and point < 0):
                 continue
-            for outcome in market.get("outcomes", []):
-                name = str(outcome.get("name", "")).strip()
-                price = outcome.get("price")
-                if not name or price is None:
-                    continue
-                try:
-                    price_float = float(price)
-                except (TypeError, ValueError):
-                    continue
-                if price_float <= 1.0:
-                    continue
-                prices.setdefault(name, []).append((price_float, book_name))
-    return prices
+            if kind == "spreads" and side == 1:
+                point = -point
+            if point == 0:
+                point = 0.0  # Canonicalize negative zero for display and grouping.
+        prices = lines.setdefault(point, {})
+        price = _number(quote.get("price"))
+        if price is None or price <= 1 or (side in prices and prices[side] != price):
+            prices[side] = None
+        else:
+            prices[side] = price
 
-
-def _market_lines(bookmakers: Iterable[Dict[str, Any]], market_key: str) -> List[MarketLine]:
-    line_map: Dict[Tuple[str, Optional[float]], List[Tuple[float, str]]] = {}
-    for bookmaker in bookmakers:
-        book_name = str(bookmaker.get("title") or bookmaker.get("key") or "Unknown")
-        for market in bookmaker.get("markets", []):
-            if market.get("key") != market_key:
-                continue
-            for outcome in market.get("outcomes", []):
-                name = str(outcome.get("name", "")).strip()
-                price = outcome.get("price")
-                raw_point = outcome.get("point")
-                if not name or price is None:
-                    continue
-                try:
-                    price_float = float(price)
-                except (TypeError, ValueError):
-                    continue
-                if price_float <= 1.0:
-                    continue
-                try:
-                    point = None if raw_point is None else float(raw_point)
-                except (TypeError, ValueError):
-                    point = None
-                line_map.setdefault((name, point), []).append((price_float, book_name))
-
-    rows: List[MarketLine] = []
-    for (name, point), entries in line_map.items():
-        avg_price = mean([price for price, _ in entries])
-        best_price, best_bookmaker = max(entries, key=lambda pair: pair[0])
-        worst_price = min(price for price, _ in entries)
-        rows.append(
-            MarketLine(
-                market=market_key,
-                name=name,
-                point=point,
-                average_price=avg_price,
-                source_count=len(entries),
-                best_price=best_price,
-                worst_price=worst_price,
-                price_range=best_price - worst_price,
-                best_bookmaker=best_bookmaker,
-            )
-        )
-    rows.sort(key=lambda item: (item.market, item.name, item.point if item.point is not None else 0.0))
-    return rows
+    result = {}
+    for point, prices in lines.items():
+        size = 3 if 2 in prices else 2
+        # A missing or conflicting quote cannot be repaired from a different snapshot.
+        result[point] = tuple(prices[i] for i in range(size)) if all(prices.get(i) for i in range(size)) else None
+    return result
 
 
 def _display_line_name(line: MarketLine) -> str:
@@ -238,113 +235,109 @@ def _display_line_name(line: MarketLine) -> str:
     if line.point is None:
         return f"{label}: {line.name}"
     if line.market == "spreads":
-        point = f"{line.point:+g}"
+        point = f"{line.point:+}".removesuffix(".0")
     else:
-        point = f"{line.point:g}"
+        point = str(line.point).removesuffix(".0")
     return f"{label}: {line.name} {point}"
 
 
-def _line_to_outcome(line: MarketLine) -> OutcomePrice | None:
-    try:
-        average_price = float(line.average_price)
-    except (TypeError, ValueError):
-        return None
-    if average_price <= 1.0:
-        return None
-    raw_probability = 1.0 / average_price
-    return OutcomePrice(
-        name=_display_line_name(line),
-        average_price=average_price,
-        raw_probability=raw_probability,
-        normalized_probability=max(0.01, min(0.99, raw_probability)),
-        source_count=int(line.source_count or 0),
-        best_price=line.best_price,
-        worst_price=line.worst_price,
-        price_range=line.price_range,
-        best_bookmaker=line.best_bookmaker,
-        market=line.market,
-        point=line.point,
-    )
+def _consensus(kind: str, point: float | None, sides: tuple[str, ...],
+               quotes: dict[str, tuple[float, ...]], titles: dict[str, str]) -> Iterator[tuple[MarketLine, OutcomePrice]]:
+    """Remove each book's own margin before averaging, with one vote per book."""
+    implied = {key: tuple(1 / price for price in prices) for key, prices in quotes.items()}
+    totals = {key: math.fsum(probs) for key, probs in implied.items()}
+    margin = mean(total - 1 for total in totals.values())
+    for i, side in enumerate(sides):
+        prices = {key: quote[i] for key, quote in quotes.items()}
+        best = max(prices, key=prices.get)
+        worst = min(prices.values())
+        signed_point = -point if kind == "spreads" and i == 1 and point else point
+        line = MarketLine(
+            market=kind, name=side, point=signed_point, average_price=mean(prices.values()),
+            source_count=len(quotes), best_price=prices[best], worst_price=worst,
+            price_range=prices[best] - worst, best_bookmaker=titles[best],
+        )
+        yield line, OutcomePrice(
+            name=side if kind == "h2h" else _display_line_name(line),
+            average_price=line.average_price,
+            raw_probability=mean(probs[i] for probs in implied.values()),
+            normalized_probability=mean(probs[i] / totals[key] for key, probs in implied.items()),
+            source_count=line.source_count, best_price=line.best_price, worst_price=line.worst_price,
+            price_range=line.price_range, best_bookmaker=line.best_bookmaker,
+            market=kind, point=signed_point, market_overround=margin,
+        )
 
 
 def summarize_event(event: Dict[str, Any]) -> Optional[LiveEventSummary]:
+    if not isinstance(event, dict):
+        return None
     if not is_three_api_supported_sport(event.get("sport_key", ""), event.get("sport_title", "")):
         return None
-    price_map = _prices_by_outcome(event.get("bookmakers", []))
-    spreads = _market_lines(event.get("bookmakers", []), "spreads")
-    totals = _market_lines(event.get("bookmakers", []), "totals")
-    if len(price_map) < 2 and not spreads and not totals:
+    home, away = _name(event.get("home_team")), _name(event.get("away_team"))
+    if not home or not away or home.casefold() == away.casefold():
+        return None
+    sides = {"h2h": (home, away, "Draw"), "spreads": (home, away), "totals": ("Over", "Under")}
+    titles: dict[str, str] = {}
+    grouped: dict[tuple[str, float | None], dict[str, tuple[float, ...] | None]] = {}
+    for book in _items(event.get("bookmakers")):
+        if not isinstance(book, dict):
+            continue
+        title = _name(book.get("title")) or _name(book.get("key"))
+        key = (_name(book.get("key")) or title).casefold()
+        if not key:
+            continue
+        titles[key] = title
+        for market in _items(book.get("markets")):
+            if not isinstance(market, dict):
+                continue
+            kind = _name(market.get("key"))
+            if kind not in sides:
+                continue
+            for point, prices in _book_lines(market, sides[kind]).items():
+                by_book = grouped.setdefault((kind, point), {})
+                # Conflicting snapshots have no reliable ordering. Discard both.
+                if key in by_book and by_book[key] != prices:
+                    by_book[key] = None
+                else:
+                    by_book[key] = prices
+
+    h2h: list[OutcomePrice] = []
+    lines: list[tuple[MarketLine, OutcomePrice]] = []
+    sources: set[str] = set()
+    for (kind, point), by_book in grouped.items():
+        # Where a complete draw market exists, two-way quotes are not comparable.
+        size = max((len(prices) for prices in by_book.values() if prices), default=0)
+        quotes = {key: prices for key, prices in sorted(by_book.items()) if prices and len(prices) == size}
+        if not quotes:
+            continue
+        sources.update(quotes)
+        for line, outcome in _consensus(kind, point, sides[kind][:size], quotes, titles):
+            if kind == "h2h":
+                h2h.append(outcome)
+            else:
+                lines.append((line, outcome))
+    if not sources:
         return None
 
-    outcomes: List[OutcomePrice] = []
-    market_overround = 0.0
-    favorite_name = ""
-    favorite_probability = 0.0
-    if len(price_map) >= 2:
-        average_prices = {name: mean([price for price, _ in entries]) for name, entries in price_map.items() if entries}
-        raw_probs = {name: 1.0 / avg_price for name, avg_price in average_prices.items() if avg_price > 1.0}
-        total = sum(raw_probs.values())
-        if total > 0:
-            h2h_outcomes: List[OutcomePrice] = []
-            for name in raw_probs:
-                entries = price_map[name]
-                best_price, best_bookmaker = max(entries, key=lambda pair: pair[0])
-                worst_price = min(price for price, _ in entries)
-                h2h_outcomes.append(
-                    OutcomePrice(
-                        name=name,
-                        average_price=average_prices[name],
-                        raw_probability=raw_probs[name],
-                        normalized_probability=raw_probs[name] / total,
-                        source_count=len(entries),
-                        best_price=best_price,
-                        worst_price=worst_price,
-                        price_range=best_price - worst_price,
-                        best_bookmaker=best_bookmaker,
-                        market="h2h",
-                        point=None,
-                    )
-                )
-            h2h_outcomes.sort(key=lambda item: item.normalized_probability, reverse=True)
-            outcomes.extend(h2h_outcomes)
-            favorite = h2h_outcomes[0]
-            favorite_name = favorite.name
-            favorite_probability = favorite.normalized_probability
-            market_overround = total - 1.0
-
-    for line in [*spreads, *totals]:
-        outcome = _line_to_outcome(line)
-        if outcome is not None:
-            outcomes.append(outcome)
-
-    if not outcomes:
-        return None
-    if not favorite_name:
-        favorite = max(outcomes, key=lambda item: item.normalized_probability)
-        favorite_name = favorite.name
-        favorite_probability = favorite.normalized_probability
-
+    h2h.sort(key=lambda item: item.normalized_probability, reverse=True)
+    lines.sort(key=lambda pair: (pair[0].market, pair[0].name, pair[0].point))
+    outcomes = h2h + [outcome for _, outcome in lines]
+    favorite = h2h[0] if h2h else max(outcomes, key=lambda item: item.normalized_probability)
     cycle_notes = [
-        "TEST: pulled live moneyline, spread, and total market prices for the event when available.",
-        "DETECT: checked h2h, spreads, and totals for usable prices instead of dropping spread/total-only events.",
-        "REPAIR: averaged prices across books, found best available prices, and converted spread/total lines into candidate rows.",
-        "VERIFY: kept h2h probabilities normalized by market and attached spread/total price-derived probabilities separately.",
+        "Only complete quotes for the same participants and line contribute to each comparison.",
+        "Each bookmaker contributes once per line. Probabilities are normalized within each book before averaging.",
     ]
     return LiveEventSummary(
         event_id=str(event.get("id", "")),
         sport_key=str(event.get("sport_key", "")),
         sport_title=str(event.get("sport_title", event.get("sport_key", ""))),
         commence_time=str(event.get("commence_time", "")),
-        home_team=str(event.get("home_team", "")),
-        away_team=str(event.get("away_team", "")),
-        favorite=favorite_name,
-        favorite_probability=favorite_probability,
-        outcomes=outcomes,
-        bookmaker_count=len(event.get("bookmakers", [])),
-        cycle_notes=cycle_notes,
-        market_overround=market_overround,
-        spreads=spreads,
-        totals=totals,
+        home_team=home, away_team=away,
+        favorite=favorite.name, favorite_probability=favorite.normalized_probability,
+        outcomes=outcomes, bookmaker_count=len(sources), cycle_notes=cycle_notes,
+        market_overround=favorite.market_overround,
+        spreads=[line for line, _ in lines if line.market == "spreads"],
+        totals=[line for line, _ in lines if line.market == "totals"],
     )
 
 
@@ -370,23 +363,10 @@ def _apply_calibration(summary: LiveEventSummary, calibrator: ProbabilityCalibra
     if total <= 0.0:
         return summary
 
-    calibrated_outcomes: List[OutcomePrice] = []
-    for outcome, adjusted_probability in zip(h2h, adjusted):
-        calibrated_outcomes.append(
-            OutcomePrice(
-                name=outcome.name,
-                average_price=outcome.average_price,
-                raw_probability=outcome.raw_probability,
-                normalized_probability=adjusted_probability / total,
-                source_count=outcome.source_count,
-                best_price=outcome.best_price,
-                worst_price=outcome.worst_price,
-                price_range=outcome.price_range,
-                best_bookmaker=outcome.best_bookmaker,
-                market=outcome.market,
-                point=outcome.point,
-            )
-        )
+    calibrated_outcomes = [
+        replace(outcome, normalized_probability=adjusted_probability / total)
+        for outcome, adjusted_probability in zip(h2h, adjusted)
+    ]
     calibrated_outcomes.sort(key=lambda item: item.normalized_probability, reverse=True)
     favorite = calibrated_outcomes[0]
     return LiveEventSummary(

@@ -1,19 +1,32 @@
 from __future__ import annotations
 
-import csv
 import json
+from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from statistics import mean
 from typing import Any, Mapping
 
-from .accuracy_calibration import apply_calibration, brier_score
-from .ensemble_agreement import apply_ensemble_scoring
-from .profit_goal import parse_price, parse_result, unit_profit_loss
+from .accuracy_calibration import (
+    MARKET_COLUMNS, RAW_PROBABILITY_COLUMNS, SPORT_COLUMNS, apply_calibration,
+    brier_score, parse_probability, raw_probability, read_csv_rows, result_from_row,
+)
+from .ensemble_agreement import BOOKMAKER_COLUMNS, DATA_QUALITY_COLUMNS, NEGATIVE_FLAG_COLUMNS, apply_ensemble_scoring
+from .ledger_types import has_clean_audit, is_research_or_learning
+from .market_quote import decimal_odds, market_name, number, utc_time
+from .odds_lock_tools import has_lock_restriction
+from .profit_goal import unit_profit_loss
 
-TIME_COLUMNS = ("pick_time", "entry_time", "created_at", "timestamp", "as_of", "start_time", "date")
-RESULT_COLUMNS = ("result", "outcome", "win_loss", "graded_result", "status")
-PRICE_COLUMNS = ("best_price", "entry_odds", "price", "odds", "decimal_odds")
+TIME_COLUMNS = ("locked_at_utc", "locked_at", "pick_time", "pick_time_utc", "entry_time", "prediction_timestamp")
+START_COLUMNS = ("event_start_utc", "event_start_time", "start_time", "commence_time", "scheduled_start")
+GRADE_TIMES = ("graded_at_utc", "graded_at", "grade_time", "graded_time", "settled_at_utc", "settled_at",
+               "result_time", "result_timestamp", "grade_timestamp")
+PRICE_COLUMNS = ("decimal_price", "decimal_odds", "odds_at_pick", "odds_decimal", "best_price", "price", "odds",
+                 "american_odds", "odds_american", "american_price")
+EVENT_IDS = ("event_id", "provider_event_id", "game_id", "fixture_id", "sportsdataio_game_id")
+LOCK_IDS = ("proof_id", "proof_hash", "lock_id", "pick_id", "prediction_id")
+INPUT_COLUMNS = SPORT_COLUMNS + MARKET_COLUMNS + DATA_QUALITY_COLUMNS + BOOKMAKER_COLUMNS + NEGATIVE_FLAG_COLUMNS
 
 
 @dataclass(frozen=True)
@@ -53,77 +66,128 @@ class WalkForwardReport:
     notes: list[str]
 
 
-def _clean_key(value: str) -> str:
-    return str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
+@dataclass(frozen=True)
+class _Pick:
+    locked: datetime
+    graded: datetime | None
+    events: frozenset[str]
+    features: dict[str, Any]
+    result: str
 
 
-def _lookup(row: Mapping[str, Any]) -> dict[str, Any]:
-    return {_clean_key(str(key)): value for key, value in row.items()}
+def _text(value: Any) -> str:
+    return "" if value is None else " ".join(str(value).casefold().split())
 
 
-def _first(row: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
-    lookup = _lookup(row)
-    for key in keys:
-        value = lookup.get(_clean_key(key))
-        if value not in (None, ""):
-            return value
-    return ""
+def _timestamp(row: Mapping[str, Any], keys: tuple[str, ...]) -> datetime | None:
+    supplied = {utc_time(row[key]) for key in keys if _text(row.get(key))}
+    if supplied and (None in supplied or len(supplied) != 1):
+        raise ValueError("Invalid or conflicting timestamp")
+    return next(iter(supplied), None)
 
 
-def parse_time(value: Any) -> datetime:
-    text = str(value or "").strip()
-    if not text:
-        return datetime.min.replace(tzinfo=timezone.utc)
-    try:
-        if text.endswith("Z"):
-            text = text[:-1] + "+00:00"
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return datetime.min.replace(tzinfo=timezone.utc)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+def _forecast(row: Mapping[str, Any]) -> float | None:
+    # A stored raw forecast takes precedence over a later recalibration.
+    if _text(row.get("raw_model_probability")):
+        return raw_probability(row)
+    values = {parse_probability(row[key]) for key in RAW_PROBABILITY_COLUMNS if _text(row.get(key))}
+    return next(iter(values)) if len(values) == 1 else None
 
 
-def _time(row: Mapping[str, Any]) -> datetime:
-    return parse_time(_first(row, TIME_COLUMNS))
+def _price(row: Mapping[str, Any]) -> float | None:
+    # Never use a current/closing quote to reconstruct the original price.
+    prices = {key: row[key] for key in PRICE_COLUMNS if _text(row.get(key))}
+    entries = {number(row[key]) for key in ("entry_odds", "entry_price") if _text(row.get(key))}
+    if prices:
+        entries.add(decimal_odds(prices))
+    price = next(iter(entries)) if len(entries) == 1 else None
+    return price if price is not None and price > 1 else None
+
+
+def _identities(row: Mapping[str, Any], start: datetime | None) -> frozenset[str]:
+    events = {"id:" + _text(row[k]) for k in EVENT_IDS if _text(row.get(k))}
+    event = _text(row.get("event")) or _text(row.get("event_name"))
+    if not event and _text(row.get("home_team")) and _text(row.get("away_team")):
+        event = f"{_text(row['away_team'])} at {_text(row['home_team'])}"
+    if event and start:
+        events.add(f"fixture:{event}|{start.isoformat()}")
+    return frozenset(events)
+
+
+def _prepare(rows: list[Mapping[str, Any]], now: datetime) -> list[_Pick]:
+    candidates = []
+    repeats: Counter = Counter()
+    for raw in rows:
+        row = {str(k).strip().lower().replace("-", "_").replace(" ", "_"): v for k, v in raw.items()}
+        if len(row) != len(raw):
+            continue
+        try:
+            locked = _timestamp(row, TIME_COLUMNS)
+            start = _timestamp(row, START_COLUMNS)
+            graded = _timestamp(row, GRADE_TIMES)
+        except ValueError:
+            continue
+        if locked is None or locked >= now or (start and not locked < start < now):
+            continue
+        if graded is not None and not (start or locked) < graded <= now:
+            continue
+        events = _identities(row, start)
+        keys = {("lock", _text(row[k])) for k in LOCK_IDS if _text(row.get(k))}
+        selection = _text(row.get("prediction")) or _text(row.get("selection")) or _text(row.get("pick"))
+        market = market_name(row.get("market_type") or row.get("market"))
+        line = _text(row.get("line_point")) or _text(row.get("line"))
+        keys.update(("selection", event, market, selection or locked, line) for event in events)
+        # Quarantine conflicting copies before filtering by their outcome.
+        repeats.update(keys)
+        if (has_lock_restriction(row) or is_research_or_learning(row) or not has_clean_audit(row)
+                or _text(row.get("local_duplicate_copy")) in {"1", "true", "yes"}):
+            continue
+        result = result_from_row(row)
+        probability = _forecast(row)
+        price = _price(row)
+        if result is None or probability is None or price is None:
+            continue
+        # Do not pass final grades, CLV, later model outputs, profile accuracy or
+        # cached edge through to either the calibration target or the selector.
+        features = {k: row[k] for k in INPUT_COLUMNS if _text(row.get(k))}
+        for key in DATA_QUALITY_COLUMNS + BOOKMAKER_COLUMNS:
+            if key in features:
+                features[key] = number(features[key])
+        features.update(model_probability=probability, decimal_price=price)
+        candidates.append((keys, _Pick(locked, graded, events, features, result)))
+    return sorted((pick for keys, pick in candidates if all(repeats[k] == 1 for k in keys)),
+                  key=lambda pick: pick.locked)
 
 
 def _metrics(rows: list[Mapping[str, Any]]) -> tuple[int, int, int, float | None, float | None, float | None, float]:
-    wins = losses = pushes = 0
-    prices: list[float] = []
-    profit = 0.0
-    for row in rows:
-        result = parse_result(_first(row, RESULT_COLUMNS))
-        price = parse_price(_first(row, PRICE_COLUMNS))
-        if price is not None:
-            prices.append(price)
-        if result == "win":
-            wins += 1
-        elif result == "loss":
-            losses += 1
-        elif result == "push":
-            pushes += 1
-        if result in {"win", "loss", "push"}:
-            profit += unit_profit_loss(result, price)
+    counts = Counter(row["result"] for row in rows)
+    wins, losses, pushes = counts["win"], counts["loss"], counts["push"]
     decisions = wins + losses
-    win_rate = wins / decisions if decisions else None
-    avg_odds = sum(prices) / len(prices) if prices else None
-    roi = profit / decisions if decisions else None
-    return wins, losses, pushes, win_rate, avg_odds, roi, profit
+    profit = sum(unit_profit_loss(row["result"], row["decimal_price"]) for row in rows)
+    avg_odds = mean(row["decimal_price"] for row in rows) if rows else None
+    return (wins, losses, pushes, wins / decisions if decisions else None, avg_odds,
+            profit / decisions if decisions else None, profit)
 
 
 def _max_losing_streak(rows: list[Mapping[str, Any]]) -> int:
-    streak = 0
-    max_streak = 0
-    for row in sorted(rows, key=_time):
-        result = parse_result(_first(row, RESULT_COLUMNS))
-        if result == "loss":
+    streak = max_streak = 0
+    for row in rows:
+        if row["result"] == "loss":
             streak += 1
             max_streak = max(max_streak, streak)
-        elif result == "win":
+        elif row["result"] == "win":
             streak = 0
     return max_streak
+
+
+def _select(test: list[_Pick], train: list[_Pick]) -> list[dict[str, Any]]:
+    history = [dict(pick.features, result=pick.result) for pick in train]
+    calibrated, _ = apply_calibration([pick.features for pick in test], history)
+    for row in calibrated:
+        row["edge"] = float(row["calibrated_probability"]) - 1 / row["decimal_price"]
+    scored = apply_ensemble_scoring(calibrated)
+    # Reattach test outcomes only after selection.
+    return [dict(row, result=pick.result) for row, pick in zip(scored, test) if row["ensemble_status"] == "ACCEPT"]
 
 
 def run_walk_forward_backtest_rows(
@@ -134,27 +198,35 @@ def run_walk_forward_backtest_rows(
     step_size: int | None = None,
     min_selected_per_fold: int = 1,
 ) -> WalkForwardReport:
-    if train_size <= 0 or test_size <= 0:
-        raise ValueError("train_size and test_size must be positive")
-    step = step_size or test_size
-    ordered = sorted(rows, key=_time)
+    step = test_size if step_size is None else step_size
+    if any(type(size) is not int or size < 1 for size in (train_size, test_size, step)):
+        raise ValueError("train_size, test_size and step_size must be positive integers")
+    if type(min_selected_per_fold) is not int or min_selected_per_fold < 0:
+        raise ValueError("min_selected_per_fold must be a nonnegative integer")
+    ordered = _prepare(rows, datetime.now(timezone.utc))
     folds: list[WalkForwardFold] = []
     selected_all: list[Mapping[str, Any]] = []
-    fold_id = 0
-    start = train_size
-    while start < len(ordered):
-        train = ordered[max(0, start - train_size):start]
-        test = ordered[start:start + test_size]
+    covered_until = train_size
+    for start in range(train_size, len(ordered), step):
+        # The earliest scheduled window owns each test pick, even if rejected.
+        end = min(start + test_size, len(ordered))
+        test = ordered[max(start, covered_until):end]
         if not test:
             break
-        calibrated_test, _ = apply_calibration(list(test), list(train))
-        scored = apply_ensemble_scoring(calibrated_test)
-        selected = [row for row in scored if row.get("ensemble_status") == "ACCEPT"]
-        if len(selected) < min_selected_per_fold:
-            selected = [row for row in scored if row.get("ensemble_status") in {"ACCEPT", "WATCH"}][:min_selected_per_fold]
+        covered_until = end
+        cutoff = ordered[start].locked
+        held_out = set().union(*(pick.events for pick in test))
+        train = []
+        if all(pick.events for pick in test):
+            train = [
+                pick for pick in ordered[start - train_size:start]
+                if pick.result in {"win", "loss"} and pick.graded is not None and pick.graded < cutoff
+                and pick.events and pick.events.isdisjoint(held_out)
+            ]
+        selected = _select(test, train)
         wins, losses, pushes, win_rate, avg_odds, roi, profit = _metrics(selected)
         folds.append(WalkForwardFold(
-            fold=fold_id,
+            fold=len(folds),
             train_rows=len(train),
             test_rows=len(test),
             selected_rows=len(selected),
@@ -168,8 +240,6 @@ def run_walk_forward_backtest_rows(
             brier_score=brier_score(selected),
         ))
         selected_all.extend(selected)
-        fold_id += 1
-        start += step
 
     wins, losses, pushes, win_rate, _, aggregate_roi, _ = _metrics(selected_all)
     fold_rois = [fold.roi for fold in folds if fold.roi is not None]
@@ -178,8 +248,16 @@ def run_walk_forward_backtest_rows(
         actions.append("Add more historical rows to create at least one walk-forward fold.")
     if aggregate_roi is None or aggregate_roi <= 0:
         actions.append("Aggregate walk-forward ROI is not positive.")
-    if len(selected_all) < max(25, min_selected_per_fold * max(1, len(folds))):
-        actions.append("Walk-forward selected sample is still small; collect more finished picks.")
+    if wins + losses < 25:
+        actions.append("Collect at least 25 selected win or loss decisions.")
+    if any(fold.selected_rows < min_selected_per_fold for fold in folds):
+        actions.append("One or more folds fell short of the requested ACCEPT count.")
+    if any(pick.graded is None or not pick.events for pick in ordered):
+        actions.append("Descriptive only. Supply verifiable event identities and settlement times for every pick.")
+    if len(ordered) < len(rows):
+        actions.append("Review excluded chronology, duplicates, research-only rows, conflicting grades, forecasts or prices.")
+    if any(not fold.train_rows for fold in folds):
+        actions.append("Some folds had no independent settled history before prediction.")
     status = "PASS"
     if actions:
         status = "WATCH"
@@ -204,15 +282,12 @@ def run_walk_forward_backtest_rows(
         fold_reports=folds,
         required_actions=actions or ["No immediate action required beyond larger prospective validation."],
         notes=[
-            "Each fold trains calibration only on rows before the test block.",
-            "Walk-forward testing is designed to reduce overfitting and cherry-picking risk.",
+            f"Excluded {len(rows) - len(ordered)} of {len(rows)} input rows before constructing windows.",
+            "Training uses only earlier settled decisions from other events. Missing settlement times cannot train.",
+            "Only ACCEPT selections count. The earliest window owns each test pick. Closing prices are unavailable to scoring.",
+            "ROI uses one unit per win or loss and excludes refunded pushes. This is historical analysis only.",
         ],
     )
-
-
-def read_csv_rows(path: str | Path) -> list[dict[str, Any]]:
-    with Path(path).open("r", encoding="utf-8-sig", newline="") as handle:
-        return list(csv.DictReader(handle))
 
 
 def run_walk_forward_backtest_csv(path: str | Path, *, train_size: int = 100, test_size: int = 25, step_size: int | None = None, min_selected_per_fold: int = 1) -> WalkForwardReport:

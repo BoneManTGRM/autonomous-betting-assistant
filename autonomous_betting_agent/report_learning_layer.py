@@ -6,7 +6,7 @@ from typing import Any, Mapping
 
 import pandas as pd
 
-from .report_product_layer import decimal_price, has_verified_odds, pct, safe_float, safe_text, tennis_blocked
+from .report_product_layer import decimal_price, has_verified_odds, probability, safe_float, safe_text, tennis_blocked
 from .report_accounting import accounting_result, GRADE_FIELDS as GRADE_COLUMNS, NET_FIELDS as PNL_COLUMNS
 
 WIN_TOKENS = {"win", "won", "winner", "w", "graded_win", "cash", "cashed", "success"}
@@ -29,6 +29,14 @@ def normalize_grade(row: Mapping[str, Any]) -> str:
 
 def profit_units(row: Mapping[str, Any]) -> float | None:
     return accounting_result(row)['profit_units']
+
+
+def _ready(value: Any) -> bool:
+    return safe_text(value).lower() in {"1", "1.0", "true", "yes", "ready"}
+
+
+def _official(row: Mapping[str, Any]) -> bool:
+    return _ready(row.get("official_publish_ready", row.get("publish_ready")))
 
 
 def model_lean(model_prob: float | None) -> str:
@@ -54,9 +62,9 @@ def price_value(edge: float | None, ev: float | None) -> str:
 def data_issue_reason(row: Mapping[str, Any]) -> str:
     if tennis_blocked(row):
         return "Unsupported sport"
-    if not has_verified_odds(row):
+    if not has_verified_odds(row) or not math.isfinite(decimal_price(row)):
         return "Missing or unverified odds"
-    if row.get("model_probability") is None:
+    if probability(row.get("model_probability")) is None:
         return "Missing independent model probability"
     return ""
 
@@ -64,7 +72,7 @@ def data_issue_reason(row: Mapping[str, Any]) -> str:
 def official_status(row: Mapping[str, Any]) -> str:
     if safe_text(row.get('data_issue_reason')) or data_issue_reason(row):
         return "Data Blocked"
-    if bool(row.get("official_publish_ready") or row.get("publish_ready")):
+    if _official(row):
         return "Official +EV"
     value = safe_text(row.get("price_value_label"))
     if value == "Thin":
@@ -86,7 +94,7 @@ def consumer_action(row: Mapping[str, Any]) -> str:
     blocked_reason = safe_text(row.get("data_issue_reason"))
     if blocked_reason:
         return f"Blocked: {blocked_reason}"
-    if bool(row.get("official_publish_ready") or row.get("publish_ready")):
+    if _official(row):
         return "Official +EV Play"
     value = safe_text(row.get("price_value_label"))
     lean = safe_text(row.get("model_lean_label"))
@@ -98,17 +106,17 @@ def consumer_action(row: Mapping[str, Any]) -> str:
 
 
 def report_lane_v2(row: Mapping[str, Any]) -> str:
-    grade = safe_text(row.get("result_status"))
-    if grade == "WIN":
-        return "graded_winner"
-    if grade == "LOSS":
-        return "graded_loss"
     blocked = safe_text(row.get("data_issue_reason"))
     if blocked == "Unsupported sport":
         return "unsupported_sport"
     if blocked:
         return "data_blocked"
-    if bool(row.get("official_publish_ready") or row.get("publish_ready")):
+    grade = safe_text(row.get("result_status"))
+    if grade == "WIN":
+        return "graded_winner"
+    if grade == "LOSS":
+        return "graded_loss"
+    if _official(row):
         return "official_ev_play"
     if safe_text(row.get("price_value_label")) == "Thin":
         return "strong_prediction_price_watch"
@@ -130,12 +138,12 @@ def apply_learning_layer(cards: pd.DataFrame) -> pd.DataFrame:
         quarantine = accounting['report_accounting_quarantined']
         if quarantine and not blocked_reason:
             blocked_reason = 'Accounting review required'
-        edge = item.get("model_market_edge")
-        ev = item.get("expected_value_per_unit")
-        official_ready = bool(item.get("publish_ready")) and not blocked_reason
+        edge = safe_float(item.get("model_market_edge"))
+        ev = safe_float(item.get("expected_value_per_unit"))
+        official_ready = _ready(item.get("publish_ready")) and _official(item) and not blocked_reason
         enriched = dict(item)
         enriched.update(accounting)
-        enriched["model_lean_label"] = model_lean(item.get("model_probability"))
+        enriched["model_lean_label"] = model_lean(probability(item.get("model_probability")))
         enriched["price_value_label"] = price_value(edge, ev)
         enriched["data_issue_reason"] = blocked_reason
         enriched["official_publish_ready"] = official_ready
@@ -145,7 +153,9 @@ def apply_learning_layer(cards: pd.DataFrame) -> pd.DataFrame:
         enriched["learning_status"] = learning_status(grade, bool(blocked_reason))
         enriched["consumer_action"] = consumer_action(enriched)
         enriched["report_lane_v2"] = report_lane_v2(enriched)
-        if enriched.get("report_lane") == "no_play" and not blocked_reason:
+        if blocked_reason:
+            enriched["report_lane"] = "no_play"
+        elif enriched.get("report_lane") == "no_play":
             enriched["report_lane"] = "research"
         enriched["recommended_action"] = enriched["consumer_action"]
         enriched["public_action"] = enriched["consumer_action"]
@@ -173,11 +183,11 @@ def edge_bucket(value: Any) -> str:
 
 
 def probability_bucket(value: Any) -> str:
-    prob = safe_float(value)
+    prob = probability(value)
     if prob is None:
         return "unknown"
-    if prob > 1:
-        prob = prob / 100.0
+    if prob < 0.50:
+        return "below 50%"
     if prob < 0.55:
         return "50-55%"
     if prob < 0.60:
@@ -191,43 +201,59 @@ def probability_bucket(value: Any) -> str:
     return "75%+"
 
 
-def _break_even_roi(frame: pd.DataFrame) -> float:
-    if frame.empty or "decimal_price" not in frame.columns:
-        return 0.0
-    prices = pd.to_numeric(frame["decimal_price"], errors="coerce").dropna()
-    if prices.empty:
-        return 0.0
-    return float((1.0 / prices.mean()) if prices.mean() > 0 else 0.0)
+def _mean_implied_probability(graded: pd.DataFrame) -> float | None:
+    """Compare win rate to the same set of decisions with equal weight per pick."""
+    if "decimal_price" not in graded:
+        return None
+    decisive = graded["result_status"].isin(["WIN", "LOSS"])
+    prices = pd.to_numeric(graded.loc[decisive, "decimal_price"], errors="coerce")
+    if prices.empty or not all(pd.notna(price) and math.isfinite(price) and price > 1 for price in prices):
+        return None
+    return math.fsum(1.0 / price for price in prices) / len(prices)
+
+
+def _stake_roi(graded: pd.DataFrame) -> float | None:
+    if graded.empty or not {"profit_units", "report_stake_units"}.issubset(graded):
+        return None
+    pnl = pd.to_numeric(graded["profit_units"], errors="coerce")
+    stakes = pd.to_numeric(graded["report_stake_units"], errors="coerce")
+    if pnl.isna().any() or stakes.isna().any() or (stakes <= 0).any():
+        return None
+    try:
+        net, stake = math.fsum(pnl), math.fsum(stakes)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(net) or not math.isfinite(stake):
+        return None
+    roi = net / stake
+    return roi if math.isfinite(roi) else None
 
 
 def summarize_group(frame: pd.DataFrame, group_col: str, *, rule: CalibrationRule | None = None) -> pd.DataFrame:
     rule = rule or CalibrationRule()
     if frame.empty or group_col not in frame.columns:
-        return pd.DataFrame(columns=[group_col, "sample_size", "wins", "losses", "pushes", "win_rate", "roi", "suggestion"])
+        return pd.DataFrame(columns=[group_col, "sample_size", "wins", "losses", "pushes", "win_rate", "mean_implied_probability", "roi", "roi_basis", "suggestion"])
     rows = []
     for key, group in frame.groupby(group_col, dropna=False):
         if 'report_accounting_quarantined' in group.columns:
-            group = group[~group['report_accounting_quarantined'].fillna(False).astype(bool)]
+            group = group[~group['report_accounting_quarantined'].map(_ready)]
+        if 'learning_ready' in group.columns:
+            group = group[group['learning_ready'].map(_ready)]
         graded = group[group["result_status"].isin(["WIN", "LOSS", "PUSH", "CANCELLED"])]
         wins = int(graded["result_status"].eq("WIN").sum())
         losses = int(graded["result_status"].eq("LOSS").sum())
         pushes = int(graded["result_status"].isin(["PUSH", "CANCELLED"]).sum())
         decisions = wins + losses
         win_rate = wins / decisions if decisions else None
-        pnl = pd.to_numeric(graded.get("profit_units", pd.Series(index=graded.index, dtype=float)), errors="coerce")
-        stakes = pd.to_numeric(graded.get("report_stake_units", pd.Series(index=graded.index, dtype=float)), errors="coerce")
-        complete = bool(len(graded)) and pnl.map(math.isfinite).all() and stakes.map(math.isfinite).all() and stakes.gt(0).all()
-        net_total, stake_total = float(pnl.sum()), float(stakes.sum())
-        complete = complete and math.isfinite(net_total) and math.isfinite(stake_total)
-        roi = net_total / stake_total if complete else None
-        if roi is not None and not math.isfinite(roi):
-            roi = None
+        roi = _stake_roi(graded)
         before_fees = graded.get('report_profit_basis', pd.Series('', index=graded.index)).eq('derived_before_unspecified_fees').any()
         roi_basis = 'before_unspecified_fees' if before_fees else 'net_profit_per_stated_stake'
-        breakeven = _break_even_roi(graded)
+        implied = _mean_implied_probability(graded)
         if decisions and (roi is None or before_fees):
             suggestion = "Incomplete accounting / no promotion"
-        elif decisions >= max(1, rule.min_sample) and roi > rule.min_roi and win_rate > breakeven + rule.min_win_rate_over_breakeven:
+        elif decisions and implied is None:
+            suggestion = "Incomplete price data / no promotion"
+        elif decisions >= max(1, rule.min_sample) and roi > rule.min_roi and win_rate > implied + rule.min_win_rate_over_breakeven:
             suggestion = "Research upgrade candidate"
         elif decisions and roi > 0:
             suggestion = "Calibration opportunity / needs larger sample"
@@ -237,7 +263,9 @@ def summarize_group(frame: pd.DataFrame, group_col: str, *, rule: CalibrationRul
             suggestion = "No decisive outcomes / no promotion"
         else:
             suggestion = "Needs grading"
-        rows.append({group_col: key, "sample_size": int(len(graded)), "wins": wins, "losses": losses, "pushes": pushes, "win_rate": win_rate, "roi": roi, "roi_basis": roi_basis if roi is not None else 'unavailable', "suggestion": suggestion})
+        rows.append({group_col: key, "sample_size": int(len(graded)), "wins": wins, "losses": losses, "pushes": pushes,
+                     "win_rate": win_rate, "mean_implied_probability": implied, "roi": roi,
+                     "roi_basis": roi_basis if roi is not None else 'unavailable', "suggestion": suggestion})
     return pd.DataFrame(rows).sort_values(["roi", "win_rate", "sample_size"], ascending=[False, False, False])
 
 
@@ -245,8 +273,7 @@ def calibration_audit(cards: pd.DataFrame, *, min_sample: int = 25) -> dict[str,
     frame = apply_learning_layer(cards)
     if frame.empty:
         return {}
-    if 'report_accounting_quarantined' in frame.columns:
-        frame = frame[~frame['report_accounting_quarantined'].fillna(False).astype(bool)].copy()
+    frame = frame[frame["learning_ready"]].copy()
     frame["edge_bucket"] = frame["model_market_edge"].map(edge_bucket) if "model_market_edge" in frame.columns else "unknown"
     frame["model_probability_bucket"] = frame["model_probability"].map(probability_bucket) if "model_probability" in frame.columns else "unknown"
     if "market_type" not in frame.columns:
@@ -259,5 +286,5 @@ def calibration_audit(cards: pd.DataFrame, *, min_sample: int = 25) -> dict[str,
         "by_edge_bucket": summarize_group(frame, "edge_bucket", rule=rule),
         "by_model_probability_bucket": summarize_group(frame, "model_probability_bucket", rule=rule),
         "by_report_lane": summarize_group(frame, "report_lane_v2", rule=rule),
-        "negative_edge_winners": frame[(pd.to_numeric(frame.get("model_market_edge", pd.Series(dtype=float)), errors="coerce") < 0) & frame["result_status"].eq("WIN")].copy(),
+        "negative_edge_winners": frame[(pd.to_numeric(frame.get("model_market_edge", pd.Series(index=frame.index, dtype=float)), errors="coerce") < 0) & frame["result_status"].eq("WIN")].copy(),
     }

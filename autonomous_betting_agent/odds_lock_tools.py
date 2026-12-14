@@ -3,11 +3,18 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
 
 import pandas as pd
 
+from .ledger_types import is_research_or_learning
+from .market_optimizer_preview import calibrated_probability, event_key
+from .market_quote import (
+    MAX_AGE, PRICE_TIMES, START_FIELDS, SUPPORTED_MARKETS, TRUE,
+    decimal_odds, market_name, number, review_quote, utc_time,
+)
+from .report_accounting import GRADE_FIELDS, SETTLED, _grade
 from .value_math import lacks_sports_support, odds_market_fresh, odds_source_verified
 from .row_normalizer import normalize_frame, probability_value, result_status, safe_text
 
@@ -25,6 +32,24 @@ PRIVATE_COLUMNS = [
     'scanner_strength_score', 'stake_units', 'kelly_fraction', 'proof_hash', 'proof_status',
     'result_status', 'profit_units',
 ]
+# Carry only allowlisted evidence when present, never arbitrary upload columns.
+PRIVATE_AUDIT_FIELDS = (
+    'event_id', 'event_start_time', 'line_point', 'graded_at_utc', 'ledger_type', 'decision',
+    'watch_only', 'research_only', 'learning_only', 'backfill', 'official_ev_pick', 'official_lock_ready',
+    'lock_ready', 'lock_blockers', 'official_lock_blockers', 'profit_official_ok', 'local_duplicate_copy',
+    'audit_status', 'odds_audit_status', 'odds_verified', 'price_verified', 'market_verified',
+    'provider_verified', 'current_provider_verified', 'odds_value_supported', 'quote_matched',
+    'provider', 'provider_event_id', 'price_timestamp', 'odds_timestamp', 'expires_at_utc',
+    'manual_attestation', 'verification_method', 'source_mode', 'source_type', 'proof_source_type',
+    'proof_type', 'row_type', 'report_source_mode', 'report_source', 'source_file', 'data_source',
+    'model_probability_source', 'raw_model_probability_source', 'calibrated_probability_source',
+    'probability_source', 'sports_analysis_supported', 'sports_analysis_passed', 'model_supported',
+    'ara_requires_independent_probability', 'is_demo', 'demo', 'demo_data', 'is_demo_data', 'is_fixture',
+    'synthetic', 'synthetic_fixture', 'is_synthetic', 'demonstration_mode', 'fallback_used',
+    'report_accounting_quarantined', 'quarantine', 'duplicate_quote', 'unsupported_market',
+    'final_action', 'source_action', 'final_recommendation_gate', 'final_recommendation', 'final_decision',
+    'recommended_action', 'publish_ready', 'official_publish_ready',
+) + GRADE_FIELDS
 REQUIRED_OFFICIAL_LOCK_FIELDS = ['event', 'prediction', 'model_probability', 'decimal_price']
 ULTRA80_LOCK_CAP_UNITS = 0.35
 MAX_VOLUME_LOCK_CAP_UNITS = 0.25
@@ -47,7 +72,10 @@ def parse_datetime_utc(value: Any) -> datetime | None:
         return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+    try:
+        return parsed.astimezone(timezone.utc)
+    except OverflowError:
+        return None
 
 
 def decimal_to_implied(decimal_price: Any) -> float | None:
@@ -65,95 +93,84 @@ def bookmaker_or_source(row: Mapping[str, Any]) -> str:
 
 
 def _safe_float(value: Any) -> float | None:
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not math.isfinite(parsed):
-        return None
-    return parsed
-
-
-def _first_float(row: Mapping[str, Any], names: list[str]) -> float | None:
-    for name in names:
-        value = _safe_float(row.get(name))
-        if value is not None:
-            return value
-    return None
-
-
-def _probability_like(value: float | None) -> float | None:
-    if value is None:
-        return None
-    if value > 1.0:
-        value = value / 100.0
-    if 0.0 < value < 1.0:
-        return value
-    return None
+    return number(value)
 
 
 def model_edge(row: Mapping[str, Any]) -> float | None:
-    explicit = _first_float(row, ['model_edge', 'model_market_edge', 'edge_probability'])
-    if explicit is not None:
-        if abs(explicit) > 1.0:
-            explicit /= 100.0
-        return round(explicit, 6)
-    probability = probability_value(row, 'model_probability')
-    implied = decimal_to_implied(row.get('decimal_price'))
-    if probability is None or implied is None:
+    probability = probability_value(row)
+    price = _safe_float(row.get('decimal_price'))
+    if probability is None or price is None or price <= 1.0:
         return None
-    return round(probability - implied, 6)
+    return round(probability - 1.0 / price, 6)
 
 
 def expected_value(row: Mapping[str, Any]) -> float | None:
-    explicit = _first_float(row, ['expected_value_per_unit', 'computed_ev_decimal', 'estimated_ev_decimal', 'ev'])
-    if explicit is not None:
-        if abs(explicit) > 1.0:
-            explicit /= 100.0
-        return round(explicit, 6)
-    probability = probability_value(row, 'model_probability')
+    probability = probability_value(row)
     price = _safe_float(row.get('decimal_price'))
     if probability is None or price is None or price <= 1.0:
         return None
     return round(probability * price - 1.0, 6)
 
 
-def robust_expected_value(row: Mapping[str, Any]) -> float | None:
-    explicit = _first_float(row, ['_robust_expected_value', 'robust_expected_value'])
-    if explicit is not None:
-        if abs(explicit) > 1.0:
-            explicit /= 100.0
-        return round(explicit, 6)
-    probability = probability_value(row, 'model_probability')
-    robust_price = _first_float(row, ['_robust_decimal_price', 'robust_decimal_price', 'worst_price', 'average_price', 'decimal_price'])
-    if probability is None or robust_price is None or robust_price <= 1.0:
+def _conservative_price(row: Mapping[str, Any]) -> float | None:
+    """An uploaded robust estimate can never improve on the price being locked."""
+    prices = [_safe_float(row.get('decimal_price'))]
+    for key in ('_robust_decimal_price', 'robust_decimal_price', 'worst_price', 'average_price'):
+        if safe_text(row.get(key)):
+            prices.append(_safe_float(row[key]))
+    if any(value is None or value <= 1 for value in prices):
         return None
-    return round(probability * robust_price - 1.0, 6)
+    return min(prices)
+
+
+def robust_expected_value(row: Mapping[str, Any]) -> float | None:
+    probability = probability_value(row)
+    price = _conservative_price(row)
+    if probability is None or price is None:
+        return None
+    return round(probability * price - 1.0, 6)
 
 
 def robust_profit_at_80(row: Mapping[str, Any]) -> float | None:
-    explicit = _first_float(row, ['_robust_profit_at_80_percent', 'robust_profit_at_80_percent'])
-    if explicit is not None:
-        if abs(explicit) > 1.0:
-            explicit /= 100.0
-        return round(explicit, 6)
-    robust_price = _first_float(row, ['_robust_decimal_price', 'robust_decimal_price', 'worst_price', 'average_price', 'decimal_price'])
-    if robust_price is None or robust_price <= 1.0:
+    price = _conservative_price(row)
+    return None if price is None else round(0.80 * price - 1.0, 6)
+
+
+def price_range_risk(row: Mapping[str, Any]) -> float | None:
+    conservative = _conservative_price(row)
+    if conservative is None:
         return None
-    return round(0.80 * robust_price - 1.0, 6)
+    best = max(_safe_float(row.get('best_price')) or 0, float(row['decimal_price']))
+    spread = round(best - conservative, 12)
+    for key in ('_price_range_risk', 'price_range_risk', 'price_range'):
+        if safe_text(row.get(key)):
+            risk = _safe_float(row[key])
+            if risk is None or risk < 0:
+                return None
+            spread = max(spread, risk)
+    return spread
 
 
-def price_range_risk(row: Mapping[str, Any]) -> float:
-    explicit = _safe_float(row.get('_price_range_risk'))
-    if explicit is None:
-        explicit = _safe_float(row.get('price_range'))
-    if explicit is not None:
-        return max(0.0, float(explicit))
-    best = _first_float(row, ['decimal_price', 'best_price'])
-    conservative = _first_float(row, ['_robust_decimal_price', 'robust_decimal_price', 'worst_price', 'average_price'])
-    if best is None or conservative is None:
-        return 0.0
-    return max(0.0, abs(best - conservative))
+def _refresh_value_columns(item: dict[str, Any]) -> None:
+    # Use only the lock probability and actual quote. A decimal return may
+    # exceed 1, so guessing percentage units from its magnitude is unsafe.
+    edge = model_edge(item)
+    ev = expected_value(item)
+    robust = robust_expected_value(item)
+    profit80 = robust_profit_at_80(item)
+    item.update(implied_probability=decimal_to_implied(item.get('decimal_price')),
+                model_edge=edge, expected_value_per_unit=ev, computed_ev_decimal=ev,
+                _robust_expected_value=robust, _robust_profit_at_80_percent=profit80,
+                _price_range_risk=price_range_risk(item))
+    for fields, value in (
+        (('model_market_edge', 'edge_probability', 'edge'), edge),
+        (('ev', 'estimated_ev_decimal', 'profit_expected_value'), ev),
+        (('robust_expected_value', 'robust_expected_value_per_unit'), robust),
+        (('robust_profit_at_80_percent',), profit80),
+    ):
+        for field in fields:
+            if field in item:
+                item[field] = value
 
 
 def kelly_fraction(probability: float | None, decimal_price: float | None) -> float:
@@ -168,10 +185,10 @@ def kelly_fraction(probability: float | None, decimal_price: float | None) -> fl
 def tier_cap(row: Mapping[str, Any], *, max_units: float) -> float:
     tier = safe_text(row.get('volume_tier')).lower()
     ultra = safe_text(row.get('ultra80_candidate')).lower() in {'true', '1', 'yes', 'pass'}
-    cap = float(max_units)
-    incoming = _first_float(row, ['recommended_stake_units'])
-    if incoming is not None and incoming > 0:
-        cap = min(cap, incoming)
+    cap = _safe_float(max_units) or 0.0
+    for key in ('recommended_stake_units', 'suggested_stake_units'):
+        if safe_text(row.get(key)):
+            cap = min(cap, _safe_float(row[key]) or 0.0)
     if ultra or tier.startswith('a_') or 'strict_ultra80' in tier:
         cap = min(cap, ULTRA80_LOCK_CAP_UNITS)
     elif tier.startswith('b_') or 'max_profitable' in tier:
@@ -181,32 +198,122 @@ def tier_cap(row: Mapping[str, Any], *, max_units: float) -> float:
     return max(0.0, cap)
 
 
+def _declared_quote_issue(row: Mapping[str, Any], now: datetime) -> bool:
+    """Check structured handoffs against the same receipt as subscriber reports."""
+    price = _safe_float(row.get('decimal_price'))
+    if price is None or decimal_odds(row) != price:
+        return True
+    if safe_text(row.get('minimum_playable_odds')):
+        minimum = _safe_float(row['minimum_playable_odds'])
+        if minimum is None or minimum <= 1 or price < minimum:
+            return True
+    if safe_text(row.get('expires_at_utc')):
+        expiry = utc_time(row['expires_at_utc'])
+        if not expiry or expiry <= now:
+            return True
+    # Legacy book/price rows carry no verification claim. A declared receipt
+    # must supply all of its evidence, including an actual observation time.
+    if not any(safe_text(row.get(k)) for k in (
+        'source_mode', 'report_source_mode', 'provider_verified', 'current_provider_verified',
+        'manual_attestation', 'operator_attestation', 'price_attested', 'price_verified', 'odds_verified',
+    )):
+        return False
+    probability = probability_value(row)
+    selected = calibrated_probability({**row, 'model_probability': probability})
+    kind = market_name(row.get('market_type'))
+    if kind not in SUPPORTED_MARKETS or selected is None or selected * price <= 1:
+        return True
+    scored = {
+        'event_id': event_key(row), 'event': safe_text(row.get('event')),
+        'sport': safe_text(row.get('sport')), 'market_type': kind,
+        'sportsbook': safe_text(row.get('bookmaker')), 'selection': safe_text(row.get('prediction')),
+        'decimal_odds': price, 'model_probability': probability, 'calibrated_probability': selected,
+        'calibrated_edge': selected - 1 / price, 'ev': selected * price - 1,
+    }
+    if any(safe_text(row.get(key)) and safe_text(row[key]).casefold() != scored[field].casefold()
+           for field, key in (('sportsbook', 'sportsbook'), ('selection', 'selection'), ('selection', 'pick'))):
+        return True
+    _, issues = review_quote(row, scored, now)
+    return bool(issues)
+
+
+def has_lock_restriction(row: Mapping[str, Any]) -> bool:
+    """Static source vetoes apply both before locking and when auditing old proof."""
+    def token(key: str) -> str:
+        return '_'.join(safe_text(row.get(key)).lower().replace('-', ' ').split())
+
+    if any(token(k) in {'false', '0', '0.0', 'no', 'n', 'off'} for k in (
+        'lock_ready', 'official_lock_ready', 'official_ev_pick', 'profit_official_ok',
+        'market_verified', 'price_verified', 'odds_value_supported', 'quote_matched', 'model_supported',
+        'sports_analysis_passed', 'official_publish_ready', 'publish_ready',
+    )):
+        return True
+    if any(token(k) in TRUE for k in ('watch_only', 'research_only', 'learning_only', 'is_demo',
+            'is_fixture', 'is_synthetic', 'fallback_used', 'report_accounting_quarantined', 'quarantine',
+            'ara_requires_independent_probability', 'unsupported_market', 'duplicate_quote', 'demo',
+            'is_demo_data', 'demo_data', 'synthetic', 'synthetic_fixture', 'demonstration_mode')):
+        return True
+    if any(token(k).startswith(('watch', 'research', 'no_bet', 'no_play', 'skip', 'avoid', 'blocked',
+            'reject', 'data_warning', 'wait_for', 'pass', 'audit_only', 'do_not', 'decline')) for k in (
+        'agent_decision', 'decision', 'final_action', 'source_action', 'final_recommendation_gate',
+        'final_recommendation', 'final_decision', 'recommended_action',
+    )):
+        return True
+    if token('audit_status') not in {'', 'pass', 'ok', 'verified', 'clean'} or token('lock_blockers'):
+        return True
+    if lacks_sports_support(row):
+        return True
+    for key in ('model_probability_source', 'probability_source', 'raw_model_probability_source',
+                'calibrated_probability_source'):
+        source = token(key)
+        if source in {'market', 'price', 'odds'} or any(label in source for label in (
+            'market_baseline', 'market_only', 'market_probability', 'base_market', 'implied', 'price_only',
+            'odds_only', 'consensus', 'no_vig', 'novig', 'fallback', 'confidence',
+        )):
+            return True
+    return False
+
+
 def _watch_only(row: Mapping[str, Any]) -> bool:
-    decision = safe_text(row.get('agent_decision')) or safe_text(row.get('decision'))
-    return (
-        lacks_sports_support(row)
-        or decision.lower() in {'watch_only', 'watch', 'research_watch'}
-        or not odds_source_verified(row, _safe_float(row.get('decimal_price')))
-        or not odds_market_fresh(row)
-    )
+    # Pandas fills optional fields of heterogeneous uploads with NaN or NA.
+    # Remove those cells before testing flags, aliases and timestamps.
+    data = {key: value for key, value in row.items() if safe_text(value)}
+    if has_lock_restriction(data) or not odds_source_verified(data, _safe_float(data.get('decimal_price'))):
+        return True
+    if any(safe_text(data.get(k)).lower() in {'stale', 'expired', 'suspended', 'closed', 'unavailable', 'blocked', 'mismatch'}
+           for k in ('market_status', 'price_status', 'line_status', 'odds_status', 'provider_match_status')):
+        return True
+    now = datetime.now(timezone.utc)
+    timestamps = [utc_time(data[key]) for key in PRICE_TIMES if key in data]
+    if timestamps and (None in timestamps or len(set(timestamps)) != 1
+                       or not timedelta(0) <= now - timestamps[0] < MAX_AGE):
+        return True
+    if not timestamps and safe_text(data.get('prediction_timestamp')) and not utc_time(data['prediction_timestamp']):
+        return True
+    return not odds_market_fresh(data) or _declared_quote_issue(data, now)
 
 
 def recommended_stake_units(row: Mapping[str, Any], *, max_units: float = 0.5, risk_multiplier: float = 0.15) -> float:
-    if _watch_only(row) or (model_edge(row) or 0) <= 0 or (expected_value(row) or 0) <= 0:
+    if _watch_only(row) or is_research_or_learning(row) or _value_blockers(row):
+        return 0.0
+    return _eligible_stake(row, max_units=max_units, risk_multiplier=risk_multiplier)
+
+
+def _eligible_stake(row: Mapping[str, Any], *, max_units: float, risk_multiplier: float = 0.15) -> float:
+    if (_safe_float(risk_multiplier) or 0) <= 0:
         return 0.0
     probability = probability_value(row, 'model_probability')
     price = _safe_float(row.get('decimal_price'))
     fraction = kelly_fraction(probability, price)
     if fraction <= 0:
         return 0.0
-    agent_decision = safe_text(row.get('agent_decision') or row.get('decision')).lower()
+    agent_decision = (safe_text(row.get('agent_decision')) or safe_text(row.get('decision'))).lower()
     agent_score = _safe_float(row.get('agent_score')) or 0.0
     scanner_score = _safe_float(row.get('scanner_strength_score')) or 0.0
     robust_ev = robust_expected_value(row)
-    robust_profit = robust_profit_at_80(row)
     risk = price_range_risk(row)
     cap = tier_cap(row, max_units=max_units)
-    base_units = fraction * 10.0 * risk_multiplier
+    base_units = fraction * 10.0 * float(risk_multiplier)
     if agent_decision == 'play_strong':
         base_units *= 1.15
     elif agent_decision == 'play_small':
@@ -217,19 +324,11 @@ def recommended_stake_units(row: Mapping[str, Any], *, max_units: float = 0.5, r
         base_units *= 1.10
     if scanner_score >= 80:
         base_units *= 1.05
-    if robust_ev is not None and robust_ev <= 0.0:
-        base_units = 0.0
-    elif robust_ev is not None and robust_ev < 0.015:
+    if robust_ev < 0.015:
         base_units *= 0.50
-    if robust_profit is not None and robust_profit <= 0.0:
-        base_units = 0.0
-    if risk > 0.50:
-        base_units = 0.0
-    elif risk > 0.35:
+    if risk > 0.35:
         base_units *= 0.50
-    if base_units <= 0 and agent_decision in {'play_strong', 'play_small'} and cap > 0 and (robust_ev is None or robust_ev > 0) and (robust_profit is None or robust_profit > 0):
-        base_units = min(0.10, cap)
-    return round(max(0.0, min(cap, base_units)), 2)
+    return min(cap, round(base_units, 2))
 
 
 def proof_payload(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -272,71 +371,90 @@ def lock_status(row: Mapping[str, Any], locked_at: datetime | None = None) -> st
     return 'invalid_after_start'
 
 
-def lock_blockers(row: Mapping[str, Any], *, require_future: bool = False, locked_at: datetime | None = None) -> list[str]:
-    blockers: list[str] = []
-    if _watch_only(row):
-        blockers.append('watch_only')
-    for field in REQUIRED_OFFICIAL_LOCK_FIELDS:
-        if not safe_text(row.get(field)):
-            blockers.append(f'missing_{field}')
-    if not bookmaker_or_source(row):
-        blockers.append('missing_bookmaker_or_odds_source')
-    probability = probability_value(row, 'model_probability')
-    if probability is None:
-        blockers.append('invalid_model_probability')
-    if decimal_to_implied(row.get('decimal_price')) is None:
-        blockers.append('invalid_decimal_price')
+def _value_blockers(row: Mapping[str, Any]) -> list[str]:
+    blockers = []
     edge = model_edge(row)
     ev = expected_value(row)
     robust_ev = robust_expected_value(row)
     robust_profit = robust_profit_at_80(row)
     risk = price_range_risk(row)
     tier = safe_text(row.get('volume_tier')).lower()
-    price = _safe_float(row.get('decimal_price'))
-    # A stale uploaded EV or edge column must not overrule the actual quote.
-    if edge == 0.0 or ev == 0.0 or (probability is not None and price is not None and probability * price <= 1.0):
+    if (edge or 0) <= 0 or (ev or 0) <= 0:
         blockers.append('no_positive_value')
-    if edge is not None and edge < 0.0:
+    if edge is not None and edge < 0:
         blockers.append('negative_model_edge')
-    if ev is not None and ev < 0.0:
+    if ev is not None and ev < 0:
         blockers.append('negative_expected_value')
-    if robust_ev is not None and robust_ev <= 0.0:
+    if robust_profit is None and decimal_to_implied(row.get('decimal_price')) is not None:
+        blockers.append('invalid_robust_price')
+    if robust_ev is not None and robust_ev <= 0:
         blockers.append('robust_ev_below_0')
-    if robust_profit is not None and robust_profit <= 0.0:
+    if robust_profit is not None and robust_profit <= 0:
         blockers.append('robust_profit80_below_0')
-    if tier.startswith('a_') and robust_ev is not None and robust_ev < 0.015:
-        blockers.append('strict_robust_ev_below_1_5pct')
-    if risk > 0.50:
+    if tier.startswith('a_') and robust_ev is not None:
+        # Apply the gate before rounding the value for display.
+        raw_ev = probability_value(row) * _conservative_price(row) - 1
+        if raw_ev < 0.015 and not math.isclose(raw_ev, 0.015, rel_tol=0, abs_tol=1e-14):
+            blockers.append('strict_robust_ev_below_1_5pct')
+    if risk is None:
+        if robust_profit is not None:
+            blockers.append('invalid_price_range_risk')
+    elif risk > 0.50:
         blockers.append('price_range_risk_too_high')
     elif tier.startswith(('a_', 'b_')) and risk > 0.35:
         blockers.append('price_range_risk_above_profit_mode_limit')
-    status = lock_status(row, locked_at=locked_at)
-    if require_future and status != 'locked_before_start':
-        blockers.append(status)
+    return blockers
+
+
+def lock_blockers(row: Mapping[str, Any], *, require_future: bool = False, locked_at: datetime | None = None) -> list[str]:
+    blockers = _value_blockers(row)
+    if _watch_only(row):
+        blockers.append('watch_only')
+    if is_research_or_learning(row):
+        blockers.append('research_only')
+    for field in REQUIRED_OFFICIAL_LOCK_FIELDS:
+        if not safe_text(row.get(field)):
+            blockers.append(f'missing_{field}')
+    source = bookmaker_or_source(row)
+    if not source or source == safe_text(row.get('source_file')):
+        blockers.append('missing_bookmaker_or_odds_source')
+    if probability_value(row) is None:
+        blockers.append('invalid_model_probability')
+    if tier_cap(row, max_units=1.0) <= 0:
+        blockers.append('no_eligible_stake')
+    if decimal_to_implied(row.get('decimal_price')) is None:
+        blockers.append('invalid_decimal_price')
+    if require_future:
+        start = utc_time(row.get('event_start_utc'))
+        status = lock_status(row, locked_at=locked_at)
+        if status != 'locked_before_start':
+            blockers.append(status)
+        elif not start or any(utc_time(row[k]) != start for k in START_FIELDS if safe_text(row.get(k))):
+            blockers.append('unverified_event_start')
+        if (result_status(row) in {'win', 'loss', 'void'}
+                or any(_grade(row[k]) in SETTLED for k in GRADE_FIELDS if k != 'outcome' and k in row)
+                or any(safe_text(row.get(k)) for k in ('graded_at_utc', 'final_winner', 'verified_final_result'))):
+            blockers.append('already_graded')
+        if (any(safe_text(row.get(k)).lower() in TRUE for k in ('is_live', 'live', 'in_play'))
+                or any(safe_text(row.get(k)).lower() in {'live', 'in_play', 'in progress', 'started',
+                        'final', 'finished', 'completed', 'settled', 'graded', 'cancelled', 'canceled', 'postponed'}
+                       for k in ('status', 'event_status', 'game_status', 'market_status'))):
+            blockers.append('event_not_upcoming')
     return sorted(set(blockers))
 
 
-def _decision_candidate(row: Mapping[str, Any], *, include_watch: bool) -> bool:
-    if _watch_only(row):
-        return include_watch
-    decision = safe_text(row.get('agent_decision') or row.get('decision')).lower()
+def _decision_candidate(row: Mapping[str, Any]) -> bool:
+    decision = (safe_text(row.get('agent_decision')) or safe_text(row.get('decision'))).lower()
     lock_ready = safe_text(row.get('lock_ready')).lower() in {'true', '1', 'yes', 'y'}
     ultra = safe_text(row.get('ultra80_candidate')).lower() in {'true', '1', 'yes', 'pass'}
     tier = safe_text(row.get('volume_tier')).lower()
-    if ultra or tier.startswith(('a_', 'b_')):
-        return True
-    if lock_ready or decision in {'play_strong', 'play_small'}:
-        return True
-    if include_watch:
-        if decision in {'watch_only', 'watch'} or tier.startswith('c_'):
-            return True
-        return bool(safe_text(row.get('event')) and safe_text(row.get('prediction')))
-    return False
+    return ultra or tier.startswith(('a_', 'b_')) or lock_ready or decision in {'play_strong', 'play_small'}
 
 
 def prepare_lock_candidates(
     frame: pd.DataFrame | list[dict[str, Any]],
     *,
+    max_units: float = 0.5,
     include_watch: bool = False,
     strict: bool = False,
     require_future: bool = False,
@@ -348,26 +466,34 @@ def prepare_lock_candidates(
     now = datetime.now(timezone.utc)
     rows = []
     for row in normalized.to_dict(orient='records'):
-        if not _decision_candidate(row, include_watch=include_watch):
-            continue
         item = dict(row)
-        if _watch_only(item) or (not safe_text(item.get('agent_decision') or item.get('decision')) and include_watch):
+        blockers = lock_blockers(item, require_future=require_future, locked_at=now)
+        if 'watch_only' in blockers or not _decision_candidate(row):
+            if not include_watch:
+                continue
             item['agent_decision'] = 'watch_only'
             item['decision'] = 'watch_only'
+            if 'watch_only' not in blockers:
+                blockers.append('watch_only')
+        if not safe_text(item.get('agent_decision')):
+            item['agent_decision'] = safe_text(item.get('decision'))
         if not safe_text(item.get('bookmaker')) and bookmaker_or_source(item):
             item['bookmaker'] = bookmaker_or_source(item)
-        item['implied_probability'] = decimal_to_implied(item.get('decimal_price'))
-        item['model_edge'] = model_edge(item)
-        item['expected_value_per_unit'] = expected_value(item)
-        item['_robust_expected_value'] = robust_expected_value(item)
-        item['_robust_profit_at_80_percent'] = robust_profit_at_80(item)
-        item['_price_range_risk'] = price_range_risk(item)
-        item['stake_units'] = recommended_stake_units(item)
+        probability = probability_value(item)
+        if probability is not None:
+            item['model_probability'] = probability
         item['prelock_status'] = lock_status(item, locked_at=now)
-        blockers = lock_blockers(item, require_future=require_future, locked_at=now)
+        # Non-strict legacy simulations can lack a source. Never size a blocked
+        # future-only candidate or reinstate a rejected stake via a fallback.
+        legacy = not require_future and not strict and blockers == ['missing_bookmaker_or_odds_source']
+        stake = _eligible_stake(item, max_units=max_units) if not blockers or legacy else 0.0
+        if not blockers and stake <= 0:
+            blockers.append('no_eligible_stake')
+        item['stake_units'] = stake
+        _refresh_value_columns(item)
         item['lock_blockers'] = '; '.join(blockers)
         item['official_lock_ready'] = not blockers
-        item['public_confidence'] = public_confidence(item)
+        item['public_confidence'] = 'Watch' if blockers else _eligible_confidence(item)
         item['public_reason'] = public_reason(item)
         if strict and blockers:
             continue
@@ -384,7 +510,8 @@ def lock_rows(
     strict: bool = False,
     require_future: bool = False,
 ) -> pd.DataFrame:
-    candidates = prepare_lock_candidates(frame, include_watch=include_watch, strict=strict, require_future=require_future)
+    candidates = prepare_lock_candidates(frame, max_units=max_units, include_watch=include_watch,
+                                         strict=strict, require_future=require_future)
     if candidates.empty:
         return pd.DataFrame()
     locked_time = now_utc()
@@ -392,26 +519,22 @@ def lock_rows(
     rows = []
     for row in candidates.to_dict(orient='records'):
         item = dict(row)
-        if not safe_text(item.get('bookmaker')) and bookmaker_or_source(item):
-            item['bookmaker'] = bookmaker_or_source(item)
-        item['implied_probability'] = decimal_to_implied(item.get('decimal_price'))
-        item['model_edge'] = model_edge(item)
-        item['expected_value_per_unit'] = expected_value(item)
-        item['_robust_expected_value'] = robust_expected_value(item)
-        item['_robust_profit_at_80_percent'] = robust_profit_at_80(item)
-        item['_price_range_risk'] = price_range_risk(item)
-        blockers = lock_blockers(item, require_future=require_future, locked_at=locked_dt)
+        blockers = safe_text(item.get('lock_blockers')).split('; ') if safe_text(item.get('lock_blockers')) else []
+        # Never promote a rejected preview. Recheck eligible quotes at lock time.
+        if not blockers:
+            blockers = lock_blockers(item, require_future=require_future, locked_at=locked_dt)
         if strict and blockers:
             continue
         item['locked_at_utc'] = locked_time
         item['analyst'] = analyst or 'private_analyst'
-        item['stake_units'] = recommended_stake_units(item, max_units=max_units)
+        if require_future and blockers:
+            item['stake_units'] = 0.0
         price = _safe_float(item.get('decimal_price'))
-        item['kelly_fraction'] = 0.0 if _watch_only(item) else kelly_fraction(probability_value(item, 'model_probability'), price)
+        item['kelly_fraction'] = 0.0 if blockers else kelly_fraction(probability_value(item), price)
         item['proof_status'] = lock_status(item, locked_at=locked_dt)
         item['lock_blockers'] = '; '.join(blockers)
         item['official_lock_ready'] = not blockers
-        item['public_confidence'] = public_confidence(item)
+        item['public_confidence'] = 'Watch' if blockers else _eligible_confidence(item)
         item['public_reason'] = public_reason(item)
         item['result_status'] = result_status(item)
         item['profit_units'] = profit_units(item)
@@ -455,12 +578,7 @@ def update_profit_columns(frame: pd.DataFrame | list[dict[str, Any]]) -> pd.Data
             item['bookmaker'] = bookmaker_or_source(item)
         item['result_status'] = result_status(item)
         item['profit_units'] = profit_units(item)
-        item['implied_probability'] = decimal_to_implied(item.get('decimal_price'))
-        item['model_edge'] = model_edge(item)
-        item['expected_value_per_unit'] = expected_value(item)
-        item['_robust_expected_value'] = robust_expected_value(item)
-        item['_robust_profit_at_80_percent'] = robust_profit_at_80(item)
-        item['_price_range_risk'] = price_range_risk(item)
+        _refresh_value_columns(item)
         rows.append(item)
     return pd.DataFrame(rows)
 
@@ -521,8 +639,14 @@ def performance_by_group(frame: pd.DataFrame | list[dict[str, Any]], group_col: 
 
 
 def public_confidence(row: Mapping[str, Any]) -> str:
+    if _watch_only(row) or is_research_or_learning(row) or _value_blockers(row) or tier_cap(row, max_units=1) <= 0:
+        return 'Watch'
+    return _eligible_confidence(row)
+
+
+def _eligible_confidence(row: Mapping[str, Any]) -> str:
     tier = safe_text(row.get('volume_tier')).lower()
-    decision = safe_text(row.get('agent_decision') or row.get('decision')).lower()
+    decision = (safe_text(row.get('agent_decision')) or safe_text(row.get('decision'))).lower()
     edge = model_edge(row)
     score = _safe_float(row.get('agent_score')) or 0.0
     robust_ev = robust_expected_value(row)
@@ -549,7 +673,7 @@ def public_reason(row: Mapping[str, Any]) -> str:
     book = bookmaker_or_source(row)
     if book:
         parts.append(f'price/source: {book}')
-    decision = safe_text(row.get('agent_decision') or row.get('decision'))
+    decision = safe_text(row.get('agent_decision')) or safe_text(row.get('decision'))
     if decision:
         parts.append(decision.replace('_', ' '))
     blockers = safe_text(row.get('lock_blockers'))
@@ -559,14 +683,23 @@ def public_reason(row: Mapping[str, Any]) -> str:
 
 
 def client_view(frame: pd.DataFrame | list[dict[str, Any]], *, public_only: bool = True) -> pd.DataFrame:
-    raw = update_profit_columns(frame)
+    if public_only:
+        raw = update_profit_columns(frame)
+        columns = PUBLIC_COLUMNS
+    else:
+        # Do not deduplicate proof IDs, infer a grade, or overwrite conflicting
+        # settlement fields in an audit export. The reviewer needs each input.
+        raw = pd.DataFrame(frame)
+        rows = raw.to_dict(orient='records')
+        for item in rows:
+            _refresh_value_columns(item)
+            if not safe_text(item.get('profit_units')) and safe_text(item.get('stake_units')):
+                item['profit_units'] = profit_units(item)
+        raw = pd.DataFrame(rows)
+        columns = PRIVATE_COLUMNS + [key for key in PRIVATE_AUDIT_FIELDS if key in raw and key not in PRIVATE_COLUMNS]
     if raw.empty:
         return pd.DataFrame()
-    columns = PUBLIC_COLUMNS if public_only else PRIVATE_COLUMNS
-    for column in columns:
-        if column not in raw.columns:
-            raw[column] = ''
-    return raw[columns]
+    return raw.reindex(columns=columns, fill_value='')
 
 
 def daily_report(frame: pd.DataFrame | list[dict[str, Any]], *, language: str = 'English', public_only: bool = True, max_picks: int = 8) -> str:

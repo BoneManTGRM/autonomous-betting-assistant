@@ -5,6 +5,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+from autonomous_betting_agent.local_access import clear_subscriber_session, require_streamlit_access
 from autonomous_betting_agent.ui_language import render_language_selector
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -21,6 +22,8 @@ SESSION_KEYS = [
     'market_optimizer_source_key',
     'market_optimizer_draft',
     'market_optimizer_preview_report',
+    'aba_subscriber_profiles',
+    'aba_subscriber_ledgers',
     'subscriber_intelligence_report',
     'subscriber_source_fingerprint',
     'subscriber_ledger_report',
@@ -49,6 +52,7 @@ SESSION_KEYS = [
 
 st.set_page_config(page_title='Reset Data', layout='wide')
 LANG = render_language_selector(key='reset_data_language')
+require_streamlit_access(st, allow_roles={"admin"})
 
 TEXT = {
     'en': {
@@ -56,7 +60,7 @@ TEXT = {
         'caption': 'Clear old session rows, proof ledger rows, or learning memory before starting a cleaner forward test.',
         'warning': 'Use this when the system has changed enough that older rows should not be mixed with the new validation period. Download backups before clearing anything important.',
         'session': 'Clear session rows',
-        'session_help': 'Removes temporary rows from Scanner Pro, Pro Predictor, Ultra 80, Simulation Lab, What Are the Odds, Game Intelligence, Command Center, Odds Lock Pro, and handoff state. It does not delete downloaded CSV files.',
+        'session_help': 'Removes temporary rows from Scanner Pro, Pro Predictor, Ultra 80, Simulation Lab, What Are the Odds, Game Intelligence, Command Center, Odds Lock Pro, subscriber profiles and ledgers for all workspaces in this session. It does not delete downloaded CSV files.',
         'clear_session': 'Clear current session rows',
         'session_done': 'Session rows cleared.',
         'ledger': 'Clear persistent proof ledger',
@@ -79,7 +83,7 @@ TEXT = {
         'caption': 'Borra filas viejas de sesión, ledger de prueba o memoria de aprendizaje antes de empezar una validación limpia.',
         'warning': 'Úsalo cuando el sistema cambió bastante y no quieres mezclar filas viejas con el nuevo periodo de validación. Descarga respaldos antes de borrar algo importante.',
         'session': 'Borrar filas de sesión',
-        'session_help': 'Quita filas temporales de Scanner Pro, Predictor Pro, Ultra 80, Laboratorio de Simulación, What Are the Odds, Game Intelligence, Command Center, Odds Lock Pro y handoff. No borra CSVs descargados.',
+        'session_help': 'Quita filas temporales de Scanner Pro, Predictor Pro, Ultra 80, Laboratorio de Simulación, What Are the Odds, Game Intelligence, Command Center, Odds Lock Pro y los perfiles e historiales de suscriptores de todos los espacios de esta sesión. No borra CSVs descargados.',
         'clear_session': 'Borrar filas actuales de sesión',
         'session_done': 'Filas de sesión borradas.',
         'ledger': 'Borrar ledger persistente de prueba',
@@ -134,6 +138,7 @@ st.subheader(t('session'))
 st.info(t('session_help'))
 st.metric(t('rows'), session_item_count())
 if st.button(t('clear_session'), use_container_width=True):
+    clear_subscriber_session(st.session_state)
     for key in SESSION_KEYS:
         st.session_state.pop(key, None)
     st.success(t('session_done'))

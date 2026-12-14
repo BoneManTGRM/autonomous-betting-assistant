@@ -14,6 +14,8 @@ from autonomous_betting_agent.report_product_layer import (
     cards_to_json,
     event_text,
     grouped_report,
+    market_read,
+    why_it_matters,
     pick_text,
     render_consumer_magazine_html,
     render_markdown_summary,
@@ -22,7 +24,8 @@ from autonomous_betting_agent.report_product_layer import (
 )
 from autonomous_betting_agent.report_summary import build_report_summary_bundle
 from autonomous_betting_agent.two_page_decision_export import build_two_page_decision_export
-from autonomous_betting_agent.report_verification_gate import VERSION as VERIFICATION_GATE_VERSION, classify_report_row
+from autonomous_betting_agent.report_display_contract import tr as display_tr
+from autonomous_betting_agent.report_verification_gate import VERSION as VERIFICATION_GATE_VERSION, VERIFIED_BUYER_PICK, classify_report_row
 
 
 @dataclass(frozen=True)
@@ -79,9 +82,21 @@ def _render_summary_html(markdown: str) -> str:
     return "\n".join(lines)
 
 
-def _verified_cards(cards: pd.DataFrame) -> pd.DataFrame:
+def verified_report_cards(cards: pd.DataFrame, language: str = "en") -> pd.DataFrame:
     source = cards.copy(deep=True) if isinstance(cards, pd.DataFrame) else pd.DataFrame(cards)
-    return pd.DataFrame([classify_report_row(row) for row in source.to_dict("records")])
+    if source.empty:
+        return source
+    records = []
+    for raw in source.to_dict("records"):
+        row = classify_report_row(raw)
+        verified = row["report_verification_class"] == VERIFIED_BUYER_PICK
+        # Do not reuse a positive market note from before the final quote check.
+        if "market_read" in row:
+            row["market_read"] = market_read(verified, row.get("model_probability"), row.get("market_probability"), row.get("model_market_edge"), language)
+        if "why_it_matters" in row:
+            row["why_it_matters"] = why_it_matters(row, verified, row.get("model_market_edge"), language)
+        records.append(row)
+    return pd.DataFrame(records)
 
 
 def _records_sha256(cards: pd.DataFrame) -> str:
@@ -126,7 +141,7 @@ def render_whatsapp_report(cards: pd.DataFrame, brand: MagazineBrand | Mapping[s
             item = row.to_dict()
             event = event_text(item.get("public_event") or item.get("event") or "Matchup", language)
             pick = pick_text(item.get("public_pick") or item.get("prediction"), language)
-            action = value_text(item.get("consumer_action") or item.get("recommended_action"), language)
+            action = display_tr(value_text(item.get("consumer_action") or item.get("recommended_action"), language), language)
             result = value_text(safe_text(item.get("result_status")) or "PENDING", language)
             learning = value_text(item.get("learning_status"), language)
             market = value_text(item.get("market_read"), language)
@@ -146,7 +161,7 @@ def render_whatsapp_report(cards: pd.DataFrame, brand: MagazineBrand | Mapping[s
 def build_report_export_bundle(cards: pd.DataFrame, brand: MagazineBrand | Mapping[str, Any], *, mode: str = "consumer", public: bool = False) -> ReportExportBundle:
     cards = apply_learning_layer_compat(cards)
     input_sha256 = _records_sha256(cards)
-    cards = _verified_cards(cards)
+    cards = verified_report_cards(cards, _brand_from(brand).language)
     manifest = _verification_manifest(cards, input_sha256=input_sha256)
     decision = build_two_page_decision_export(cards)
     cards_with_decisions = decision.cards

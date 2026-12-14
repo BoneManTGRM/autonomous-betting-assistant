@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-from functools import partial
 
 import streamlit as st
 
@@ -9,6 +8,7 @@ from autonomous_betting_agent.commercial_platform_tools import normalize_workspa
 from autonomous_betting_agent.security import sanitize_filename
 from autonomous_betting_agent.sidebar_nav import render_app_sidebar
 from autonomous_betting_agent.local_access import require_streamlit_access
+from autonomous_betting_agent.subscriber_exposure import LEDGERS, active_ledger
 from autonomous_betting_agent.subscriber_export_center import (
     BLOCKED, READY,
     build_subscriber_export_center_from_text,
@@ -22,6 +22,7 @@ from autonomous_betting_agent.subscriber_export_center import (
     export_plan_distribution_csv,
     export_risk_distribution_csv,
     export_subscriber_export_center_json,
+    export_subscriber_html,
     export_subscriber_text,
     stable_hash,
     subscriber_package,
@@ -59,7 +60,11 @@ TEXT = {
         "no_report": "Build a preview in Subscriber Intelligence or paste its JSON above.",
         "ledger": "Include ledger history", "no_ledger": "No matching ledger. Historical results are unavailable.",
         "report": "Download report · TXT", "rows": "Selections · CSV", "history": "Ledger · CSV",
-        "blocked": "No export. Check the workspace, active profiles and full source reports. Rebuild edited or blocked reports.",
+        "print": "Printable report · HTML",
+        "print_help": "Open the HTML file in your browser to print or save as PDF. Saved prices never refresh.",
+        "limits": "The active ledger still counts toward limits when history is hidden.",
+        "hidden": "These downloads exclude ledger history.",
+        "blocked": "No export. Check the workspace, profiles and ledger. Rebuild the subscriber preview with the current ledger after any changes.",
         "expired": "At least one price or selection no longer qualifies. Refresh the source before using it.",
         "privacy": "These downloads combine all selected subscribers. Keep them private.",
         "review": "Check these results before sharing. Missing values stay unavailable.",
@@ -84,7 +89,11 @@ TEXT = {
         "no_report": "Crea un análisis por suscriptor o pega su archivo JSON arriba.",
         "ledger": "Incluir historial", "no_ledger": "Sin historial correspondiente. No hay resultados históricos disponibles.",
         "report": "Descargar informe · TXT", "rows": "Selecciones · CSV", "history": "Historial · CSV",
-        "blocked": "No se puede exportar. Revisa el espacio, los perfiles activos y los informes completos. Vuelve a generar los informes modificados o bloqueados.",
+        "print": "Informe para imprimir · HTML",
+        "print_help": "Abre el archivo HTML en tu navegador para imprimirlo o guardarlo como PDF. Las cuotas guardadas no se actualizan.",
+        "limits": "El historial activo cuenta para los límites aunque lo ocultes.",
+        "hidden": "Estas descargas no incluyen el historial.",
+        "blocked": "No se puede exportar. Revisa el espacio, los perfiles y el historial. Si hubo cambios, vuelve a generar la vista previa con el historial actual.",
         "expired": "Al menos una cuota o selección ya no cumple los requisitos. Actualiza los datos antes de usarla.",
         "privacy": "Estas descargas reúnen a todos los suscriptores seleccionados. Mantenlas privadas.",
         "review": "Revisa los resultados antes de compartirlos. Los datos faltantes quedan sin valor.",
@@ -115,7 +124,7 @@ def _download(label, data, filename, mime):
     # Older Streamlit installations only accept bytes at render time.
     if not hasattr(st, "App"):
         data = data()
-    st.download_button(t(label), data, file_name=filename, mime=mime, key=f"{label}_{filename}")
+    st.download_button(t(label), data, file_name=filename, mime=mime, key=f"{label}_{filename}", on_click="ignore")
 
 
 st.title(t("title"))
@@ -136,13 +145,38 @@ with st.expander(t("advanced")):
     profiles_csv = st.text_area(t("profiles_csv"), key="subscriber_export_profiles_csv")
 
 intelligence = intelligence_json.strip() or _session_json("subscriber_intelligence_report", workspace_id)
-ledger = ledger_json.strip() or _session_json("subscriber_ledger_report", workspace_id)
-if ledger and not st.checkbox(t("ledger"), value=True, key="subscriber_export_include_ledger"):
-    ledger = ""
-saved = st.session_state.get("aba_subscriber_profiles", {}).get(workspace_id)
+# Download callbacks run outside the Streamlit script thread. Keep references to
+# the two in-session maps so an edit also invalidates outstanding downloads.
+ledgers = {LEDGERS: st.session_state.setdefault(LEDGERS, {})}
+profiles = st.session_state.setdefault("aba_subscriber_profiles", {})
+current = active_ledger(ledgers, workspace_id)
+ledger = ledger_json.strip() or (json.dumps(current) if current is not None
+                                 else _session_json("subscriber_ledger_report", workspace_id))
+include_history = True
+if ledger:
+    include_history = st.checkbox(t("ledger"), value=True, key="subscriber_export_include_ledger")
+    if current is not None:
+        st.caption(t("limits"))
 sources = (workspace_id, intelligence, ledger, profiles_csv)
-source_hash = stable_hash("sources", [sources, saved])
-build = partial(build_subscriber_export_center_from_text, *sources, current_profiles=saved)
+
+
+def _revision(snapshot):
+    return stable_hash("revision", [profiles.get(workspace_id), (snapshot or {}).get("ledger_hash")])
+
+
+revision = _revision(current)
+source_hash = stable_hash("sources", [sources, revision, include_history])
+
+
+def build():
+    snapshot = active_ledger(ledgers, workspace_id)
+    if _revision(snapshot) != revision:
+        raise ValueError(t("changed"))
+    return build_subscriber_export_center_from_text(
+        *sources, current_profiles=profiles.get(workspace_id), current_ledger=snapshot, include_history=include_history
+    )
+
+
 if not intelligence:
     st.info(t("no_report"))
     st.page_link("pages/subscriber_intelligence.py", label="Análisis por suscriptor" if LANG == "es" else "Subscriber Intelligence")
@@ -159,6 +193,7 @@ st.session_state[REPORT_KEY] = report
 st.session_state["subscriber_export_sources"] = source_hash
 if report["export_status"] == BLOCKED:
     st.error(t("blocked"))
+    st.page_link("pages/subscriber_intelligence.py", label="Análisis por suscriptor" if LANG == "es" else "Subscriber Intelligence")
     st.json(report["errors"])
     st.stop()
 
@@ -170,7 +205,9 @@ recipient = st.selectbox(
 package = subscriber_package(report, recipient)
 if package["rejected_count"]:
     st.warning(t("expired"))
-if not package["has_ledger"]:
+if not include_history:
+    st.caption(t("hidden"))
+elif not package["has_ledger"]:
     st.caption(t("no_ledger"))
 elif report["export_status"] != READY:
     st.caption(t("review"))
@@ -178,13 +215,16 @@ elif report["export_status"] != READY:
 with st.container(border=True):
     st.text(export_subscriber_text(report, recipient, LANG))
     suffix = f'{sanitize_filename(recipient)[:48]}_{package["package_id"][-10:]}'
+    _download("print", lambda: export_subscriber_html(build(), recipient, LANG),
+              f"aba_{suffix}_{LANG}.html", "text/html")
+    st.caption(t("print_help"))
     _download("report", lambda: export_subscriber_text(build(), recipient, LANG),
               f"aba_{suffix}_{LANG}.txt", "text/plain")
     if package["client_safe_rows"]:
         _download("rows", lambda: csv_from_rows(subscriber_package(build(), recipient)["client_safe_rows"]),
                   f"aba_selections_{suffix}.csv", "text/csv")
     if package["has_ledger"]:
-        _download("history", lambda: csv_from_rows(package["ledger_rows"]),
+        _download("history", lambda: csv_from_rows(subscriber_package(build(), recipient)["ledger_rows"]),
                   f"aba_ledger_{suffix}.csv", "text/csv")
 
 with st.expander(t("admin")):

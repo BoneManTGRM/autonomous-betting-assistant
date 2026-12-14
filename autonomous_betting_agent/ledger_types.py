@@ -81,6 +81,27 @@ def event_start_value(row: Mapping[str, Any]) -> str:
     )
 
 
+def storage_proof_key(row: Mapping[str, Any]) -> str:
+    """Shared cross-ledger identity for SQLite writes and CSV import checks."""
+    def first(*names: str) -> str:
+        for name in names:
+            value = str(row.get(name) or "").strip()
+            if value:
+                return value
+        return ""
+
+    proof_id = str(row.get("proof_id") or "").strip()
+    if proof_id:
+        return proof_id
+    parts = [
+        first("event_name", "event", "matchup"),
+        first("prediction", "pick", "selection"),
+        first("market", "market_type"),
+        event_start_value(row),
+    ]
+    return "|".join(parts)
+
+
 def parse_dt(value: Any) -> datetime | None:
     """Parse common timestamp strings into timezone-aware UTC datetimes."""
     raw = _text(value)

@@ -11,9 +11,12 @@ from typing import Any, Mapping, Sequence
 
 from autonomous_betting_agent.commercial_platform_tools import normalize_workspace_id
 from autonomous_betting_agent.market_optimizer_preview import safe_float as _parse_float
-from autonomous_betting_agent.report_accounting import GRADE_FIELDS, PRICE_FIELDS, STAKE_FIELDS, accounting_result
-from autonomous_betting_agent.row_normalizer import safe_text
-from autonomous_betting_agent.security import MAX_CSV_COLUMNS, MAX_CSV_ROWS, escape_csv_formula_value
+from autonomous_betting_agent.market_quote import number
+from autonomous_betting_agent.report_accounting import (
+    FEE_FIELDS, GRADE_FIELDS, INPUT_FIELD, NET_FIELDS, PRICE_FIELDS, STAKE_FIELDS, accounting_result,
+)
+from autonomous_betting_agent.row_normalizer import clean_key, safe_text
+from autonomous_betting_agent.security import FORMULA_PREFIXES, MAX_CSV_COLUMNS, MAX_CSV_ROWS
 
 SCHEMA_VERSION = "subscriber_ledger_v1"
 PREVIEW_ONLY = "PREVIEW ONLY"
@@ -32,6 +35,12 @@ RESULT_CANCEL = "cancel"
 RESULT_PENDING = "pending"
 RESULT_UNKNOWN = "unknown"
 SETTLED_RESULTS = {RESULT_WIN, RESULT_LOSS, RESULT_PUSH, RESULT_CANCEL}
+WORKSPACE_FIELDS = ("workspace_id", "test_window_id", "aba_test_window_id", "workspace")
+EVENT_IDS = ("event_id", "manual_event_id", "provider_event_id", "game_id", "match_id",
+             "verified_event_id", "matched_event_id", "quote_event_id")
+DECIMAL_FIELDS = ("odds_taken", *PRICE_FIELDS, "odds")
+AMERICAN_FIELDS = ("american_odds", "odds_american", "american_price")
+ESCAPED_PREFIXES = ("'", *FORMULA_PREFIXES)
 
 
 def _now() -> str:
@@ -68,7 +77,7 @@ def parse_csv_text(csv_text: str | None) -> list[dict[str, str]]:
     if not text:
         return []
     reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff")), strict=True)
-    headers = [_text(key).lower() for key in reader.fieldnames or []]
+    headers = [clean_key(_text(key)) for key in reader.fieldnames or []]
     if len(headers) > MAX_CSV_COLUMNS or not all(headers) or len(headers) != len(set(headers)):
         raise ValueError("Missing or duplicate ledger column")
     reader.fieldnames = headers
@@ -76,6 +85,15 @@ def parse_csv_text(csv_text: str | None) -> list[dict[str, str]]:
     for row in reader:
         if len(rows) >= MAX_CSV_ROWS or None in row or None in row.values():
             raise ValueError("Row width differs from header")
+        marker = row.pop("aba_csv_escaping", "").strip()
+        if marker and marker != "apostrophe_v1":
+            raise ValueError("Unknown ledger CSV escaping")
+        if marker:
+            # External CSVs may contain literal leading apostrophes. Undo our own
+            # encoding only on marked rows, including doubled literal apostrophes.
+            for key, value in row.items():
+                if value.startswith("'") and value[1:].startswith(ESCAPED_PREFIXES):
+                    row[key] = value[1:]
         # Keep explicit invalid amounts such as NaN distinct from blank cells.
         rows.append({key: value.strip() for key, value in row.items()})
     return rows
@@ -96,16 +114,22 @@ def csv_from_rows(rows: Sequence[Mapping[str, Any]]) -> str:
     row_list = [dict(row) for row in rows or []]
     fieldnames: list[str] = []
     for row in row_list:
-        for key in row:
+        escaped = False
+        for key, value in row.items():
             if str(key) not in fieldnames:
                 fieldnames.append(str(key))
+            if isinstance(value, str) and value.startswith(ESCAPED_PREFIXES):
+                escaped = True
+                row[key] = "'" + value
+        if escaped:
+            row["aba_csv_escaping"] = "apostrophe_v1"
+            if "aba_csv_escaping" not in fieldnames:
+                fieldnames.append("aba_csv_escaping")
     output = io.StringIO()
     writer = csv.DictWriter(output, fieldnames=fieldnames, extrasaction="ignore")
     if fieldnames:
         writer.writeheader()
-        for row in row_list:
-            writer.writerow({field: escape_csv_formula_value(value) if isinstance(value, str) else value
-                             for field, value in row.items()})
+        writer.writerows(row_list)
     return output.getvalue()
 
 
@@ -155,38 +179,67 @@ def _first(row: Mapping[str, Any], *keys: str) -> str:
     return ""
 
 
-def _settlement(row: Mapping[str, Any]) -> dict[str, Any]:
-    """Adapt subscriber CSV fields to the same settlement contract as Report Studio."""
-    source = dict(row)
-    legacy_labels = {"-1": "loss", "-1.0": "loss", "unsettled": "pending", "no action": "cancel"}
-    for key in GRADE_FIELDS:
-        if key in source:
-            label = _text(source[key]).lower()
-            source[key] = legacy_labels.get(label, source[key])
-    # Alias receipt fields only. Suggested stakes never document actual exposure.
-    for alias, targets in (("stake", STAKE_FIELDS), ("amount", STAKE_FIELDS),
-                           ("unit_profit", ("profit_units", "net_units", "pnl_units"))):
-        if source.get(alias) is None or not str(source[alias]).strip():
+def _present(value: Any) -> bool:
+    return value is not None and bool(str(value).strip())
+
+
+def _amount(row: Mapping[str, Any], fields: tuple[str, ...]) -> float | str | None:
+    """Resolve aliases without silently treating percentages or decimal commas as units."""
+    amounts = set()
+    for field in fields:
+        value = row.get(field)
+        if not _present(value):
             continue
-        target = next((key for key in targets if source.get(key) is None or source[key] == ""), None)
-        if target:
-            source[target] = source[alias]
-        elif safe_float(source[alias]) != safe_float(source[targets[0]]):
-            source[targets[0]] = "conflicting"
+        raw = str(value).strip()
+        parsed = number(raw)
+        if parsed is None or "_" in raw:
+            return "invalid"
+        amounts.add(parsed)
+    if len(amounts) > 1:
+        return "conflicting"
+    return amounts.pop() if amounts else None
+
+
+def _settlement(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Adapt only visible receipt fields to Report Studio's settlement contract."""
+    legacy_labels = {"-1": "loss", "-1.0": "loss", "unsettled": "pending", "no action": "cancel"}
+    source = {key: legacy_labels.get(_text(row[key]).lower(), row[key]) for key in GRADE_FIELDS if key in row}
+    # A derived CSV amount is a cross-check, never a replacement net receipt.
+    derived = row.get("profit_basis") in ("derived_after_explicit_fees", "derived_before_unspecified_fees")
+    net_fields = tuple(k for k in (*NET_FIELDS, "unit_profit") if not derived or k != "profit_loss")
     price = decimal_odds(row)
-    if price is not None:
-        source["odds_at_pick"] = price
-    elif any(_text(row.get(k)) for k in ("odds_taken", "odds", *PRICE_FIELDS)):
-        source["odds_at_pick"] = "invalid"
-    # Do not turn calculated profit into a net receipt on CSV round-trip.
-    if row.get("profit_basis") in {"derived_after_explicit_fees", "derived_before_unspecified_fees"}:
-        calculated = source.pop("profit_loss", None)
-        receipt = accounting_result(source)
-        if _text(calculated) and safe_float(calculated) != receipt["profit_units"]:
-            receipt.update(profit_units=None, report_profit_basis="unavailable",
-                           report_accounting_issues="derived_profit_mismatch", report_accounting_quarantined=True)
-        return receipt
-    return accounting_result(source)
+    source.update(stake_units=_amount(row, (*STAKE_FIELDS, "stake", "amount")),
+                  profit_units=_amount(row, net_fields), fees_units=_amount(row, FEE_FIELDS),
+                  odds_at_pick=price)
+    receipt = accounting_result(source)
+    issues = []
+    if price is None and any(_present(row.get(k)) for k in (*DECIMAL_FIELDS, *AMERICAN_FIELDS)):
+        issues.append("invalid_or_conflicting_odds")
+    if derived:
+        expected = _amount(row, ("profit_loss",))
+        if (source["profit_units"] is not None or
+                (expected is not None and (expected != receipt["profit_units"]
+                                            or receipt["report_profit_basis"] != row["profit_basis"]))):
+            issues.append("derived_profit_mismatch")
+    elif receipt["result_status"] == "PENDING" and source["profit_units"] not in (None, 0):
+        issues.append("unsettled_net_profit")
+    # The reporting engine normally honors a cached input snapshot. A worksheet
+    # can be edited afterwards, so an embedded copy must never override the cells.
+    if _present(row.get(INPUT_FIELD)):
+        try:
+            snapshot = json.loads(row[INPUT_FIELD])
+            if not isinstance(snapshot, dict) or INPUT_FIELD in snapshot:
+                raise ValueError
+            previous = accounting_result(snapshot)
+            if any(previous[k] != receipt[k] for k in ("result_status", "profit_units", "report_stake_units",
+                                                        "report_profit_basis", "report_accounting_quarantined")):
+                raise ValueError
+        except (ValueError, TypeError, RecursionError):
+            issues.append("inconsistent_accounting_snapshot")
+    if issues:
+        receipt.update(profit_units=None, report_profit_basis="unavailable", report_accounting_quarantined=True,
+                       report_accounting_issues="; ".join(filter(None, [receipt["report_accounting_issues"], *issues])))
+    return receipt
 
 
 def result_status(value: Any) -> str:
@@ -195,15 +248,18 @@ def result_status(value: Any) -> str:
 
 
 def event_key(row: Mapping[str, Any]) -> str:
-    for key in ("event_id", "event_key", "game_id", "match_id"):
-        value = _text(row.get(key))
-        if value:
-            return value
-    event = _first(row, "event", "matchup", "game", "event_name")
-    date = _first(row, "event_start_utc", "event_date", "start_time", "date")
-    if not event or not date:
+    key = _first(row, *EVENT_IDS, "event_key")
+    if key.casefold() in {"unknown", "-", "no pick", "unavailable"}:
         return ""
-    return stable_hash("event", {"event": event.casefold(), "date": date, "sport": _text(row.get("sport")).lower()}, 16)
+    # Recognize a synthetic ID from a previous worksheet, without guessing
+    # that every provider ID starting with "event_" was generated locally.
+    if key.startswith("event_"):
+        event = _first(row, "event", "matchup", "game", "event_name")
+        date = _first(row, "event_start_utc", "event_date", "start_time", "date")
+        identity = {"event": event.casefold(), "date": date, "sport": _text(row.get("sport")).lower()}
+        if event and date and key == stable_hash("event", identity, 16):
+            return ""
+    return key
 
 
 def subscriber_id(row: Mapping[str, Any]) -> str:
@@ -214,25 +270,25 @@ def subscriber_id(row: Mapping[str, Any]) -> str:
 
 
 def matches_workspace(row: Mapping[str, Any], workspace_id: str, *, require_id: bool = False) -> bool:
-    labels = [_text(row.get(key)) for key in ("test_window_id", "workspace_id") if _text(row.get(key))]
-    return (bool(labels) or not require_id) and all(normalize_workspace_id(v) == workspace_id for v in labels)
+    labels = [_text(row.get(key)) for key in WORKSPACE_FIELDS if _text(row.get(key))]
+    return (bool(labels) or not require_id) and all(v.lower() == workspace_id for v in labels)
 
 
 def decimal_odds(row: Mapping[str, Any]) -> float | None:
-    for key in ("odds_taken", *PRICE_FIELDS, "odds"):
-        value = row.get(key)
-        if value is None or not str(value).strip():
-            continue
-        try:
-            decimal = float(value)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        return decimal if math.isfinite(decimal) and decimal > 1 else None
-    american = safe_float(_first(row, "american_odds", "odds_american"))
-    if american is None or abs(american) < 100:
+    decimal = _amount(row, DECIMAL_FIELDS)
+    american = _amount(row, AMERICAN_FIELDS)
+    if isinstance(decimal, str) or isinstance(american, str):
         return None
-    decimal = 1.0 + (american / 100.0 if american > 0 else 100.0 / abs(american))
-    return decimal if decimal > 1 else None
+    if american is not None:
+        if abs(american) < 100:
+            return None
+        converted = 1.0 + (american / 100.0 if american > 0 else 100.0 / abs(american))
+        # The optimizer rounds converted American prices to six decimal places.
+        if converted <= 1 or (decimal is not None and round(decimal, 6) != round(converted, 6)):
+            return None
+        if decimal is None:
+            decimal = converted
+    return decimal if decimal is not None and decimal > 1 else None
 
 
 def stake(row: Mapping[str, Any]) -> float | None:
@@ -249,10 +305,10 @@ def normalize_ledger_row(row: Mapping[str, Any], index: int = 0) -> dict[str, An
     source_id = _first(row, "source_recommendation_id", "recommendation_id", "proof_id", "tracking_id")
     normalized = {
         "ledger_id": _text(row.get("ledger_id")) or stable_hash("ledger", source_id or row, 18),
-        "workspace_id": normalize_workspace_id(_first(row, "workspace_id", "test_window_id")),
+        "workspace_id": normalize_workspace_id(_first(row, *WORKSPACE_FIELDS)),
         "subscriber_id": subscriber_id(row),
         "subscriber_name": _first(row, "subscriber_name", "name"),
-        "date": _first(row, "date", "event_date", "event_start_utc", "start_time", "locked_at_utc", "created_at"),
+        "date": _first(row, "event_start_utc", "start_time", "event_date", "date"),
         "sport": _text(row.get("sport")).lower(),
         "league": _text(row.get("league")).lower(),
         "event_id": event_key(row),
@@ -312,7 +368,10 @@ def _settled_totals(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         amounts = [safe_float(row.get(key)) for row in settled]
         if any(value is None or (key == "stake" and value <= 0) for value in amounts):
             return None
-        amount = sum(amounts)
+        try:
+            amount = math.fsum(amounts)
+        except OverflowError:
+            return None
         return amount if math.isfinite(amount) else None
 
     amount, net = total("stake"), total("profit_loss")
@@ -326,9 +385,7 @@ def _settled_totals(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             basis = "explicit_net_profit"
         else:
             basis = "reported_or_derived"
-    return {"profit_loss": round(net, 6) if net is not None else None,
-            "stake": round(amount, 6) if amount is not None else None,
-            "roi": round(ratio, 6) if ratio is not None else None, "roi_basis": basis}
+    return {"profit_loss": net, "stake": amount, "roi": ratio, "roi_basis": basis}
 
 
 def roi(rows: Sequence[Mapping[str, Any]]) -> float | None:
@@ -336,7 +393,7 @@ def roi(rows: Sequence[Mapping[str, Any]]) -> float | None:
 
 
 def _event_count(rows: Sequence[Mapping[str, Any]]) -> int:
-    return len({row["event_id"] for row in rows if row.get("event_id")})
+    return len({row["event_id"].casefold() for row in rows if row.get("event_id")})
 
 
 def group_performance(rows: Sequence[Mapping[str, Any]], field: str) -> list[dict[str, Any]]:
@@ -406,16 +463,18 @@ def build_subscriber_ledger_reports(workspace_id: str | None = None, ledger_rows
     for row in ledger_rows or []:
         if not matches_workspace(row, workspace):
             rejected["workspace_mismatch"] += 1
-        elif subscriber_id(row).lower() in {"", "global", "unknown_subscriber"}:
+        elif len({_text(row.get(k)).casefold() for k in EVENT_IDS if _text(row.get(k))}) > 1:
+            rejected["conflicting_event_ids"] += 1
+        elif subscriber_id(row).casefold() in {"", "global", "unknown_subscriber"}:
             rejected["missing_subscriber_id"] += 1
         else:
             accepted.append(normalize_ledger_row({**row, "workspace_id": workspace}))
 
     # An identifier is unique within a subscriber, not across the whole workspace.
-    identities = Counter((r["subscriber_id"], r["ledger_id"]) for r in accepted)
+    identities = Counter((r["subscriber_id"].casefold(), r["ledger_id"]) for r in accepted)
     normalized = []
     for row in accepted:
-        if identities[(row["subscriber_id"], row["ledger_id"])] > 1:
+        if identities[(row["subscriber_id"].casefold(), row["ledger_id"])] > 1:
             rejected["duplicate_ledger_id"] += 1
         else:
             normalized.append(row)
@@ -506,7 +565,7 @@ def validate_ledger(rows: Sequence[Mapping[str, Any]], summaries: Sequence[Mappi
     missing_roi = sum(s["settled_row_count"] > 0 and s["roi"] is None for s in summaries)
     if missing_roi or (any(s["settled_row_count"] for s in summaries) and roi(rows) is None):
         checks.append(check_row("incomplete_receipt", "ROI unavailable for incomplete settlement accounting", WARN))
-    keys = {(r.get("subscriber_id"), r.get("ledger_id")) for r in rows}
+    keys = {(r["subscriber_id"].casefold(), r["ledger_id"]) for r in rows}
     checks.append(check_row("ledger_ids_unique", "Ledger IDs unique within subscriber", PASS if len(keys) == len(rows) else FAIL))
     return checks
 

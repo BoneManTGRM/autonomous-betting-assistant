@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any, Mapping, Sequence
+import math
 
 RESEARCH = 'Research only'
 DO_NOT_COMBINE = 'Do not combine'
@@ -33,18 +34,19 @@ def _row(value: Any) -> Mapping[str, Any]:
 
 
 def clean(value: Any) -> str:
-    return str(value or '').replace('_', ' ').strip()
+    return ('' if value is None else str(value)).replace('_', ' ').strip()
 
 
 def safe_float(value: Any) -> float | None:
     if value is None:
         return None
-    text = str(value).strip().replace(',', '')
+    text = str(value).strip().replace(',', '.')
     if not text or text.lower() in {'nan', 'none', 'null', 'n/a', 'na'}:
         return None
     try:
-        return float(text.replace('%', ''))
-    except Exception:
+        parsed = float(text.removesuffix('%'))
+        return parsed if math.isfinite(parsed) else None
+    except (ValueError, OverflowError):
         return None
 
 
@@ -52,18 +54,16 @@ def normalize_probability(value: Any) -> float | None:
     parsed = safe_float(value)
     if parsed is None:
         return None
-    if parsed > 1.0:
+    if parsed > 1.0 or str(value).strip().endswith('%'):
         parsed /= 100.0
-    if parsed < 0:
-        return None
-    return min(parsed, 1.0)
+    return parsed if 0 <= parsed <= 1 else None
 
 
 def _signed_decimal(value: Any) -> float | None:
     parsed = safe_float(value)
     if parsed is None:
         return None
-    if abs(parsed) > 1.0:
+    if abs(parsed) > 1.0 or str(value).strip().endswith('%'):
         parsed /= 100.0
     return parsed
 
@@ -79,7 +79,7 @@ def normalize_ev(value: Any) -> float | None:
 def _first(row: Mapping[str, Any], *keys: str) -> Any:
     for key in keys:
         value = row.get(key)
-        if value not in (None, ''):
+        if clean(value).casefold() not in {'', 'nan', 'none', '<na>'}:
             return value
     return None
 
@@ -93,11 +93,10 @@ def _status(row: Mapping[str, Any]) -> str:
     return ' '.join(clean(row.get(key)).upper() for key in keys if clean(row.get(key)))
 
 
-def _confidence_low(row: Mapping[str, Any]) -> bool:
+def _confidence_low(row: Mapping[str, Any], probability: float | None) -> bool:
     confidence = clean(_first(row, 'confidence', 'confidence_tier', 'tier')).upper()
     if 'LOW' in confidence or 'WEAK' in confidence:
         return True
-    probability = normalize_probability(_first(row, 'learned_model_probability', 'model_probability_clean', 'model_probability', 'final_probability'))
     return probability is not None and probability < 0.52
 
 
@@ -125,10 +124,19 @@ def _explicit_notes(row: Mapping[str, Any]) -> list[str]:
 
 def chain_score(row_like: Any) -> dict[str, Any]:
     row = _row(row_like)
+    from .report_verification_gate import VERIFIED_BUYER_PICK, classify_report_row
+
     status = _status(row)
+    checked = classify_report_row(row)
+    verified = checked["report_verification_class"] == VERIFIED_BUYER_PICK
     edge = normalize_edge(_first(row, 'model_market_edge', 'edge'))
     ev = normalize_ev(_first(row, 'expected_value', 'expected_value_per_unit', 'profit_expected_value', 'ev'))
     probability = normalize_probability(_first(row, 'learned_model_probability', 'model_probability', 'model_probability_clean', 'final_probability'))
+    if verified:
+        # Quote checks return fractions, even for returns greater than one unit.
+        probability = checked["model_probability"]
+        edge = checked["model_market_edge"]
+        ev = checked["expected_value_per_unit"]
     corr = detect_correlation_warning(row, existing_legs=None, language='en')
     score = 0.0
     if probability is not None:
@@ -139,13 +147,13 @@ def chain_score(row_like: Any) -> dict[str, Any]:
         score += ev * 50.0
     if _any(status, RESEARCH_TERMS):
         score -= 50.0
-    if _confidence_low(row):
+    if _confidence_low(row, probability):
         score -= 12.0
     if _data_poor(row):
         score -= 12.0
     if corr:
         score -= 8.0
-    return {'score': round(score, 3), 'probability': probability, 'edge': edge, 'ev': ev, 'status': status, 'confidence_low': _confidence_low(row), 'data_poor': _data_poor(row), 'market_volatile': _market_volatile(row), 'correlation_warning': corr}
+    return {'verified': verified, 'score': round(score, 3) if verified else 0.0, 'probability': probability, 'edge': edge, 'ev': ev, 'status': status, 'confidence_low': _confidence_low(row, probability), 'data_poor': _data_poor(row), 'market_volatile': _market_volatile(row), 'correlation_warning': corr}
 
 
 def _classification_en(row_like: Any) -> str:
@@ -160,7 +168,9 @@ def _classification_en(row_like: Any) -> str:
         return PASS
     if _any(status, RESEARCH_TERMS):
         return RESEARCH
-    if negative_value or 'HIGH' in status or score['confidence_low'] or score['data_poor']:
+    if not score['verified'] or negative_value or 'HIGH' in status or score['confidence_low'] or score['data_poor']:
+        return DO_NOT_COMBINE
+    if score['correlation_warning']:
         return DO_NOT_COMBINE
     if 'THIN EDGE' in status or 'WATCHLIST' in status or score['market_volatile']:
         return STRAIGHT_ONLY
@@ -184,17 +194,18 @@ def leg_quality(row: Any, language: str = 'en') -> str:
 
 def notes(row_like: Any, language: str = 'en') -> list[str]:
     row = _row(row_like)
-    explicit = _explicit_notes(row)
-    if explicit:
-        return explicit
     lang = 'es' if str(language or 'en').lower().startswith('es') else 'en'
     classification = _classification_en(row)
+    if classification in {ANCHOR, SMALL_COMBO}:
+        explicit = _explicit_notes(row)
+        if explicit:
+            return explicit
     corr = detect_correlation_warning(row, existing_legs=None, language=lang)
     if lang == 'es':
         if classification == RESEARCH:
-            return ['Solo directa: investigación', 'No combinar sin verificación oficial', 'Esperar mejor contexto, momio o selección verificada']
+            return ['Solo investigación', 'Sin directa ni combinada', 'Falta verificación del momio o la selección']
         if classification in {DO_NOT_COMBINE, PASS}:
-            return ['No agregar a una combinada', 'La ventaja/VE no justifica otra selección', 'Esperar mejor momio o señal más fuerte']
+            return ['No agregar a una combinada', corr or 'Revisar el riesgo y la vigencia del momio', 'Verificar el valor de cada selección']
         if classification == STRAIGHT_ONLY:
             return ['Mejor como directa pequeña', 'Ventaja delgada: el movimiento del momio puede borrar valor', 'No sumar selecciones débiles']
         if classification == ANCHOR:
@@ -204,9 +215,9 @@ def notes(row_like: Any, language: str = 'en') -> list[str]:
             return ['Combinada pequeña solamente', 'Combinar solo con valor independiente más fuerte', 'Reducir exposición']
         return ['Directa preferida', 'Solo combinar con otra ventaja verificada', 'No perseguir pago con selecciones débiles']
     if classification == RESEARCH:
-        return ['Straight only: research', 'Do not combine without official verification', 'Wait for better context or price']
+        return ['Research only', 'No straight or combination play', 'Verify the selection and price']
     if classification in {DO_NOT_COMBINE, PASS}:
-        return ['Do not add to a combination', 'Current edge/EV does not support another leg', 'Wait for a better price or stronger signal']
+        return ['Do not add to a combination', corr or 'Review risk and price freshness', 'Verify the value of each selection']
     if classification == STRAIGHT_ONLY:
         return ['Better as a small straight read', 'Thin edge: line movement can erase value', 'Do not add weak legs']
     if classification == ANCHOR:

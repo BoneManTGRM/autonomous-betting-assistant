@@ -1,6 +1,16 @@
 from __future__ import annotations
 
 import importlib
+from datetime import datetime, timedelta, timezone
+
+
+def _current_receipt():
+    now = datetime.now(timezone.utc)
+    return {
+        "price_timestamp": now.isoformat(),
+        "event_start_utc": (now + timedelta(hours=1)).isoformat(),
+        "provider": "Fixture feed",
+    }
 
 
 def test_report_gate_imports_and_classifies_row():
@@ -15,7 +25,7 @@ def test_report_gate_imports_and_classifies_row():
         "model_market_edge": 0.06,
         "expected_value_per_unit": 0.12,
         "provider_verified": "true",
-        "timestamp": "now",
+        **_current_receipt(),
         "book": "Book A",
     }
     out = gate.classify_report_row(row)
@@ -34,7 +44,7 @@ def test_report_gate_requires_provider_match_for_default_report():
         "model_probability": 0.56,
         "model_market_edge": 0.06,
         "expected_value_per_unit": 0.12,
-        "timestamp": "now",
+        **_current_receipt(),
         "book": "Book A",
     }
     status = gate.classify_report_row(row)["report_verification_class"]
@@ -55,7 +65,7 @@ def test_report_gate_rejects_negative_value():
         "model_market_edge": -0.02,
         "expected_value_per_unit": -0.04,
         "provider_verified": "true",
-        "timestamp": "now",
+        **_current_receipt(),
         "book": "Book A",
     }
     out = gate.classify_report_row(row)
@@ -76,7 +86,7 @@ def test_report_gate_requires_exact_market_line():
         "model_market_edge": 0.06,
         "expected_value_per_unit": 0.12,
         "provider_verified": "true",
-        "timestamp": "now",
+        **_current_receipt(),
         "book": "Book A",
     }
     assert gate.classify_report_row(row)["report_verification_class"] == gate.RESEARCH_ONLY
@@ -96,7 +106,7 @@ def test_report_gate_top_hundred_limit():
             "model_market_edge": 0.06,
             "expected_value_per_unit": 0.12 + index / 1000,
             "provider_verified": "true",
-            "timestamp": "now",
+            **_current_receipt(),
             "book": "Book A",
         })
     assert len(gate.build_report_rows(rows)) == 100
@@ -114,7 +124,7 @@ def test_report_gate_page_two_requires_verified_advanced_market():
         "model_market_edge": 0.06,
         "expected_value_per_unit": 0.12,
         "provider_verified": "true",
-        "timestamp": "now",
+        **_current_receipt(),
         "book": "Book A",
     }
     assert not gate.should_render_page_two(row)

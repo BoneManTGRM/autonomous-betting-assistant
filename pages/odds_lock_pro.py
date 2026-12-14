@@ -264,7 +264,7 @@ TEXT = {
 }
 
 RESEARCH_TEST_IGNORED_BLOCKERS = {
-    'watch_only', 'no_positive_value',
+    'watch_only', 'research_only', 'no_positive_value', 'no_eligible_stake', 'invalid_robust_price', 'invalid_price_range_risk',
     'missing_decimal_price', 'missing_bookmaker_or_odds_source', 'invalid_decimal_price',
     'negative_model_edge', 'negative_expected_value', 'robust_ev_below_0', 'robust_profit80_below_0',
     'strict_robust_ev_below_1_5pct', 'price_range_risk_too_high', 'price_range_risk_above_profit_mode_limit',
@@ -450,7 +450,7 @@ def research_lock_rows(frame: pd.DataFrame, *, analyst: str, max_units: float, w
     locked_dt = parse_datetime_utc(locked_time)
     rows = []
     for row in frame.to_dict(orient='records'):
-        if research_remaining_blockers(row):
+        if research_remaining_blockers(row) or lock_status(row, locked_at=locked_dt) != 'locked_before_start':
             continue
         item = dict(row)
         original_blockers = split_blockers(item.get('lock_blockers'))
@@ -680,7 +680,7 @@ if not normalized.empty:
         min_shortlist_prob = c3.number_input(t('min_shortlist_prob'), min_value=0.0, max_value=0.99, value=0.00, step=0.01)
         min_shortlist_score = c4.number_input(t('min_shortlist_score'), min_value=0.0, max_value=100.0, value=0.0, step=1.0)
     working = shortlist_frame(normalized, use_shortlist=bool(use_shortlist), max_rows=int(max_shortlist), min_probability=float(min_shortlist_prob), min_score=float(min_shortlist_score))
-    review_rows = prepare_lock_candidates(working, include_watch=include_watch, strict=False, require_future=True)
+    review_rows = prepare_lock_candidates(working, max_units=float(max_units), include_watch=include_watch, strict=False, require_future=True)
     review_rows = apply_research_mode(review_rows)
 else:
     working = pd.DataFrame()

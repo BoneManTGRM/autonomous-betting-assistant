@@ -12,7 +12,7 @@ from autonomous_betting_agent.ledger_types import LEDGER_TYPES
 from autonomous_betting_agent.license_status import load_license_records, make_license_record, upsert_license_record
 from autonomous_betting_agent.local_access import require_streamlit_access
 from autonomous_betting_agent.local_alerts import sqlite_fallback_alert
-from autonomous_betting_agent.local_calibration import brier_score, calibration_buckets, odds_band_summary
+from autonomous_betting_agent.local_calibration_view import render_calibration
 from autonomous_betting_agent.local_storage_import import import_rows_to_local_storage, parse_uploaded_csv_bytes
 from autonomous_betting_agent.sidebar_nav import render_app_sidebar, safe_csv_download
 from autonomous_betting_agent.storage import LocalStorage
@@ -49,7 +49,7 @@ col2.metric(tr(LANG, "Official rows", "Filas oficiales"), ledger_counts.get("off
 col3.metric(tr(LANG, "Research rows", "Filas de investigacion"), ledger_counts.get("research", 0))
 col4.metric(tr(LANG, "Quarantine rows", "Filas en cuarentena"), ledger_counts.get("quarantine", 0))
 
-tabs = st.tabs([tr(LANG, "Storage/Admin", "Almacenamiento/Admin"), tr(LANG, "Calibration", "Calibracion"), tr(LANG, "Bankroll Risk", "Riesgo de bankroll"), tr(LANG, "License Tracking", "Licencias"), tr(LANG, "Learning Safety", "Seguridad de aprendizaje"), tr(LANG, "Workflow Guide", "Guia de flujo"), tr(LANG, "Alerts/Status", "Alertas/estado")])
+tabs = st.tabs([tr(LANG, "Storage/Admin", "Almacenamiento/Admin"), tr(LANG, "Calibration", "Calibración"), tr(LANG, "Bankroll Risk", "Riesgo de bankroll"), tr(LANG, "License Tracking", "Licencias"), tr(LANG, "Learning Safety", "Seguridad de aprendizaje"), tr(LANG, "Workflow Guide", "Guia de flujo"), tr(LANG, "Alerts/Status", "Alertas/estado")])
 
 with tabs[0]:
     st.subheader(tr(LANG, "Local storage/admin", "Almacenamiento/Admin local"))
@@ -135,21 +135,7 @@ with tabs[0]:
         st.info(tr(LANG, "No local audit events found yet.", "Todavia no hay eventos locales de auditoria."))
 
 with tabs[1]:
-    st.subheader(tr(LANG, "Calibration", "Calibracion"))
-    resolved = [row for row in rows if str(row.get("grade") or row.get("result") or "").strip().lower() in {"win", "won", "w", "loss", "lost", "l"}]
-    score = brier_score(resolved)
-    c1, c2, c3 = st.columns(3)
-    c1.metric(tr(LANG, "Rows", "Filas"), len(rows))
-    c2.metric(tr(LANG, "Resolved win/loss rows", "Filas resueltas ganadas/perdidas"), len(resolved))
-    c3.metric(tr(LANG, "Brier score", "Puntaje Brier"), "N/A" if score is None else f"{score:.4f}")
-    buckets = calibration_buckets(resolved)
-    if buckets:
-        bucket_df = pd.DataFrame(buckets)
-        st.dataframe(localize_dataframe(bucket_df, LANG), use_container_width=True)
-        st.bar_chart(bucket_df.set_index("bucket")[["expected_win_rate", "actual_win_rate"]])
-    else:
-        st.info(tr(LANG, "No graded rows with usable probabilities were found.", "No se encontraron filas calificadas con probabilidades utiles."))
-    st.dataframe(localize_dataframe(pd.DataFrame(odds_band_summary(resolved)), LANG), use_container_width=True)
+    render_calibration(rows, LANG)
 
 with tabs[2]:
     st.subheader(tr(LANG, "Bankroll risk", "Riesgo de bankroll"))

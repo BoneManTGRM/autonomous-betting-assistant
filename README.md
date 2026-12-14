@@ -18,7 +18,7 @@ python -m pip install -r requirements.txt
 python -m streamlit run streamlit_app.py --server.address=127.0.0.1
 ```
 
-Open **Compare odds** to enter prices or import a CSV. **Manage subscribers** opens the profile editor. Follow the [local subscriber guide](docs/LOCAL_SUBSCRIBERS.md) to compare books, create an individual English or Spanish report, and review outcomes. Save profile and ledger CSVs privately before closing the session.
+Open **Compare odds** to enter prices or import a CSV. **Manage subscribers** opens the profile editor. Follow the [local subscriber guide](docs/LOCAL_SUBSCRIBERS.md) to compare books, create an individual English or Spanish report, and review outcomes. Use **Backup and restore** to save profiles and recorded results in one private JSON file before closing the session. Download an individual report as mobile-friendly HTML, TXT or CSV.
 
 The default app has no login. Keep it local. See [owner-only deployment](docs/OWNER_DEPLOYMENT.md) for the separate gated entrypoint. A price-only scan produces research rows. Independent analysis and a current verified quote are required for subscriber eligibility.
 
@@ -41,7 +41,9 @@ No cloud server is required for the local-first layer. The app keeps no-login mo
 | **Report Studio Local Export** | Local Markdown, print-to-PDF-ready HTML, and messenger report output. |
 | **Proof ID Verification** | Local proof ID lookup for proof hash, lock time, event start time, grade, ledger type, and client-safe explanation. |
 | **Local First Admin** | Local storage/admin overview, ledger counts, row-level/event-level summaries, audit log, and CSV exports. |
-| **Local Calibration Dashboard** | Brier score, expected vs actual win rate, confidence buckets, and odds-band performance from local graded rows. |
+| **Local Calibration Dashboard** | Compares original forecasts and recorded prices on the same eligible results. Shows Brier scores, sample sizes, missing result times and reasons for excluding rows. |
+| **Subscriber Ledger** | Record a receipt, settle an open entry and review outcomes. Active entries count toward the recipient’s event-day and bankroll limits. |
+| **Subscriber Export Center** | Download a report for one recipient in English or Mexican Spanish. Print the offline HTML from a browser. |
 | **Local Bankroll Risk** | Conservative risk-management review, stake suggestions, and correlation warnings. |
 | **Learning Memory Safety** | Learning-safe row export, import preview, reset/version placeholders, and blocked-row review. |
 | **Adaptive Repair Simulation** | Dashboard/control page for the internal Adaptive Repair Runner. Simulation-only. |
@@ -93,7 +95,17 @@ Purpose:
 - count watchlist-only pattern and repair candidates
 - explain why every candidate remains blocked
 
-Expected future benefit after validation: **5–20% improvement in calibration, drift resistance, and learning quality**. That future range requires simulation evidence and Shadow Mode comparison against historical graded data.
+### Review forecast accuracy
+
+An admin can open **Show advanced tools → Forecast Accuracy** or **Local Control Center → Calibration**. Import the graded private Odds Lock CSV through **Storage/Admin**. Keep the original price and probability text intact. Select the actual ledger, retain the original lock ID and hash, record a win or loss, and include a timezone-aware `graded_at_utc` when known. Duplicate headers and ragged CSV rows are rejected. Reimporting an existing proof ID cannot be used to replace a grade.
+
+**Download accuracy report** produces a printable English or Mexican Spanish HTML file. It includes aggregate results and exclusion counts. Event names, selections, proof IDs and individual prices stay in the local review. The report groups events by sport, event name and UTC start. A repeated selection for the same event and market is excluded across ledgers before checking outcomes. Research, demo, blocked, inconsistent and unresolved records are excluded.
+
+- The Brier score averages squared probability errors. Lower is better. The comparison uses the same rows and the reciprocal of the recorded decimal price, including the bookmaker margin. A second comparison averages within each event first to avoid giving more weight to games with many selections.
+- Probability bands span ten percentage points. The gap is the observed win rate minus the mean forecast. The average absolute gap weights bands by their row counts.
+- The historical replay uses only results recorded strictly before each lock. It needs 50 earlier events in the sport and market, including 20 in the same probability band. Each prior event supplies one mean outcome within that band. The simulated estimate combines those outcomes with a prior weight of 25 at the original probability. All three replay scores use the same qualifying events. Rows with no grade time contribute only to descriptive scores.
+
+A local checksum cannot authenticate sources, timestamps or outcomes. Historical scores do not establish gains in future accuracy. The separate offline calibration command retains the raw estimate for thin or absent history and uses five-point probability bands by default. Its input history must be separate from the evaluation data. The walk-forward command enforces time order, excludes closing-line and post-result features, and counts each test selection only once across overlapping windows.
 
 Live mutation remains **forbidden** until simulation and Shadow Mode prove measurable improvement without adding hidden risk.
 

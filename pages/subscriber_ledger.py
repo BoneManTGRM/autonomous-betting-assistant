@@ -9,6 +9,8 @@ from autonomous_betting_agent.commercial_platform_tools import load_persistent_l
 from autonomous_betting_agent.security import MAX_UPLOAD_BYTES
 from autonomous_betting_agent.sidebar_nav import render_app_sidebar
 from autonomous_betting_agent.local_access import require_streamlit_access
+from autonomous_betting_agent.subscriber_exposure import LEDGERS, active_ledger
+from autonomous_betting_agent.subscriber_entry import render_entry
 from autonomous_betting_agent.subscriber_ledger import (
     BLOCKED, REVIEW, build_subscriber_ledger_reports_from_text, matches_workspace,
     results_worksheet, select_subscriber_ledger, subscriber_id,
@@ -36,7 +38,15 @@ TEXT = {
         "workspace_id": "Workspace ID", "source": "Saved rows with subscriber IDs", "run": "Build ledger reports",
         "advanced": "Import CSV", "ledger_csv": "Paste ledger CSV", "upload": "Upload ledger CSV",
         "template": "Download blank CSV template", "invalid": "Choose one source. Upload a nonempty UTF-8 CSV up to 10 MB or paste the CSV below.",
-        "manual": "Imported rows replace the saved rows in this preview only.",
+        "manual": "Import the full history. Building a valid report sets the activity used for limits in this session.",
+        "date": "Use the event ID from the market. Enter the event date as YYYY-MM-DD in Mexico City or a timestamp with an offset. Mark open entries pending and enter the recorded stake.",
+        "active": "Entries used for limits in this workspace",
+        "save": "Save a private backup in Subscriber Intelligence before closing this session.",
+        "return": "Open Subscriber Intelligence",
+        "replace": "Replace the history used for limits with these rows",
+        "old": "Your previous history remains active. To change it, review the rows and confirm replacement.",
+        "updated": "History updated. Rebuild the subscriber preview to apply current limits.",
+        "entry": "Record a receipt or settle a pending entry",
         "scope": "View and download", "all": "All subscribers", "summary": "Summary", "global": "All results",
         "subs": "Subscribers", "rows": "Ledger rows", "sports": "Sports", "markets": "Markets",
         "books": "Sportsbooks", "patterns": "Mistake patterns", "checks": "Checks", "safety": "Technical details",
@@ -64,7 +74,15 @@ TEXT = {
         "workspace_id": "ID del espacio de trabajo", "source": "Filas guardadas con ID de suscriptor", "run": "Generar informes",
         "advanced": "Importar CSV", "ledger_csv": "Pega el historial en formato CSV", "upload": "Subir archivo CSV",
         "template": "Descargar plantilla CSV en blanco", "invalid": "Elige una sola fuente. Sube un CSV UTF-8 con datos de hasta 10 MB o pega el texto.",
-        "manual": "Las filas importadas sustituyen a las guardadas solo en esta vista previa.",
+        "manual": "Importa el historial completo. Al generar un informe válido, los límites de la sesión usarán estos registros.",
+        "date": "Usa el ID del evento del mercado. Anota la fecha del evento como AAAA-MM-DD en horario de la Ciudad de México o incluye el huso horario. Usa pending para registros abiertos e indica el monto real.",
+        "active": "Registros que cuentan para los límites de este espacio",
+        "save": "Guarda un respaldo privado en Análisis por suscriptor antes de cerrar la sesión.",
+        "return": "Abrir análisis por suscriptor",
+        "replace": "Sustituir el historial que se usa para los límites por estos registros",
+        "old": "El historial anterior sigue activo. Para cambiarlo, revisa los registros y confirma la sustitución.",
+        "updated": "Historial actualizado. Vuelve a generar la vista previa para aplicar los límites actuales.",
+        "entry": "Registrar un comprobante o liquidar un registro pendiente",
         "scope": "Ver y descargar", "all": "Todos los suscriptores", "summary": "Resumen", "global": "Resultados generales",
         "subs": "Suscriptores", "rows": "Registros", "sports": "Deportes", "markets": "Mercados",
         "books": "Casas de apuestas", "patterns": "Patrones de errores", "checks": "Revisión", "safety": "Detalles técnicos",
@@ -113,6 +131,18 @@ def _clear_report() -> None:
     st.session_state.pop("subscriber_ledger_scope", None)
 
 
+def _activate(report):
+    # Replace only the selected workspace, leaving historical proof storage untouched.
+    st.session_state.setdefault(LEDGERS, {})[workspace_id] = report
+    st.session_state["aba_subscriber_workspace"] = workspace_id
+    for key in ("subscriber_intelligence_report", "subscriber_source_fingerprint",
+                "subscriber_export_center_report", "subscriber_ledger_scope"):
+        st.session_state.pop(key, None)
+    st.session_state[REPORT_KEY] = report
+    st.session_state["subscriber_ledger_updated"] = True
+    st.rerun()
+
+
 def _display(amount: float | None, fmt: str) -> str:
     return format(amount, fmt) if amount is not None else "—"
 
@@ -130,14 +160,27 @@ if st.session_state.get("subscriber_ledger_active_workspace") != workspace_id:
     st.session_state.pop("subscriber_ledger_csv", None)
     _clear_report()
 
+active = active_ledger(st.session_state, workspace_id)
+preview = st.session_state.get("subscriber_intelligence_report") or {}
+if st.session_state.pop("subscriber_ledger_updated", False):
+    st.success(t("updated"))
+if active:
+    st.caption(f"{t('active')} · {active['ledger_row_count']}")
+    st.caption(t("save"))
+st.page_link("pages/subscriber_intelligence.py", label=t("return"))
+with st.expander(t("entry"), expanded=bool(preview) or bool(active and active["global_summary"]["pending"])):
+    update = render_entry(st, workspace_id, LANG, preview, active)
+    if update is not None:
+        _activate(update)
+
 auto_csv, auto_rows = _auto_ledger_csv(workspace_id)
 st.caption(f"{t('source')} · {auto_rows}")
 with st.expander(t("advanced"), expanded=not auto_rows):
     st.caption(t("help"))
     st.download_button(t("template"), TEMPLATE, file_name="aba_subscriber_ledger.csv", mime="text/csv",
                        key="subscriber_ledger_template")
-    preview = st.session_state.get("subscriber_intelligence_report") or {}
-    if preview.get("workspace_id") == workspace_id:
+    st.caption(t("date"))
+    if preview.get("workspace_id") == workspace_id and preview.get("exposure_ledger_hash") == (active or {}).get("ledger_hash"):
         profiles = st.session_state.get("aba_subscriber_profiles", {}).get(workspace_id, [])
         saved = {p["subscriber_id"]: p for p in profiles}
         recipients = [p["subscriber_id"] for p in preview.get("profiles", [])
@@ -168,7 +211,7 @@ except ValueError:
 
 if pasted:
     st.caption(t("manual"))
-elif not auto_rows:
+elif not auto_rows and not active:
     st.info(t("no_source"))
 source = pasted or auto_csv
 signature = hashlib.sha256(source.encode("utf-8")).hexdigest()
@@ -177,10 +220,11 @@ if signature != st.session_state.get("subscriber_ledger_input_hash"):
     _clear_report()
 
 if st.button(t("run"), key="subscriber_ledger_run", type="primary", disabled=not source):
-    st.session_state[REPORT_KEY] = build_subscriber_ledger_reports_from_text(workspace_id, source)
-    if st.session_state[REPORT_KEY]["ledger_status"] != BLOCKED:
-        st.session_state["aba_subscriber_workspace"] = workspace_id
-report = st.session_state.get(REPORT_KEY)
+    candidate = build_subscriber_ledger_reports_from_text(workspace_id, source)
+    if candidate["ledger_status"] != BLOCKED and active is None:
+        _activate(candidate)
+    st.session_state[REPORT_KEY] = candidate
+report = st.session_state.get(REPORT_KEY) or (active if not pasted else None)
 if not report:
     st.caption(t("no_report"))
     st.stop()
@@ -193,6 +237,10 @@ if report["ledger_status"] == BLOCKED:
         st.dataframe(pd.DataFrame(invalid), hide_index=True)
     st.stop()
 
+if active and report["ledger_hash"] != active["ledger_hash"]:
+    st.warning(t("old"))
+    if st.button(t("replace"), key=f"subscriber_ledger_replace_{report['ledger_hash']}"):
+        _activate(report)
 options = [""] + [row["subscriber_id"] for row in report["subscriber_summaries"]]
 selected = st.selectbox(t("scope"), options, format_func=lambda sid: sid or t("all"), key="subscriber_ledger_scope")
 if selected:
