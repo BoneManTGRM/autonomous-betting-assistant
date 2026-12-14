@@ -490,6 +490,16 @@ def _candidate(item: Mapping[str, Any], parent: dict[str, Any], sport: str) -> M
     ev_value = _num(_get(item, "ev", "expected_value", "expected_value_per_unit", default=_get(parent, "expected_value_per_unit", "expected_value", "ev")))
     if ev_value is None and prob is not None and dec is not None:
         ev_value = prob * dec - 1.0
+    # Report Studio verifies the anchor before this renderer runs. Recheck it
+    # at render time and require an independent receipt for each extra leg.
+    studio_verified = None
+    if parent.get("report_verification_class"):
+        from .report_verification_gate import classify_report_row, VERIFIED_BUYER_PICK
+        receipt = classify_report_row(parent if anchor else item, now=datetime.now(timezone.utc))
+        studio_verified = receipt["report_verification_class"] == VERIFIED_BUYER_PICK
+        if studio_verified:
+            dec, prob = receipt["verified_price"], receipt["model_probability"]
+            implied, edge, ev_value = receipt["market_probability"], receipt["model_market_edge"], receipt["expected_value_per_unit"]
     fair = 1.0 / prob if prob and prob > 0 else None
     target = fair + 0.02 if fair else None
     manual_verified = is_manual_verified_input(merged)
@@ -522,7 +532,7 @@ def _candidate(item: Mapping[str, Any], parent: dict[str, Any], sport: str) -> M
         badge, reason = BLOCKED, "Accounting review required before report publication."
     elif repair in {"drift detected in observation mode", "protected observation mode"} and "blocked" in _clean(parent.get("data_issue_reason")).lower():
         badge, reason = BLOCKED, "Reparodynamics remains in protected observation mode"
-    elif not source_ok:
+    elif not source_ok or studio_verified is False:
         badge, reason = WATCHLIST, "Provider match required before verified status"
     elif timestamp and not _quote_timestamp_is_fresh(timestamp):
         badge, reason = WATCHLIST, "Provider timestamp is stale or invalid"

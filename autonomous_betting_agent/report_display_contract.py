@@ -225,12 +225,12 @@ def canonical_market_row(row: Mapping[str, Any]) -> dict[str, Any]:
     out = dict(row)
     prior = row.get('report_field_conflicts')
     conflicts = list(prior) if isinstance(prior, (list, tuple)) else []
-    market_values = [(key, text(row.get(key))) for key in MARKET_FIELDS if text(row.get(key))]
+    market_values = [(key, text(row.get(key))) for key in (*MARKET_FIELDS, 'verified_market', 'provider_market', 'quote_market') if text(row.get(key))]
     families = {family for _, value in market_values if (family := _market_family(value))}
     if len(families) > 1:
         conflicts.append('market type')
     selected_market = first(row, *MARKET_FIELDS)
-    selections = [(key, _selection_tokens(row.get(key))) for key in SELECTION_FIELDS if text(row.get(key))]
+    selections = [(key, _selection_tokens(row.get(key))) for key in (*SELECTION_FIELDS, 'verified_selection', 'provider_selection', 'quote_selection') if text(row.get(key))]
     selected = first(row, *SELECTION_FIELDS)
     sides, participants, lines = set(), set(), []
     explicit_line = False
@@ -240,7 +240,7 @@ def canonical_market_row(row: Mapping[str, Any]) -> dict[str, Any]:
             sides.add(match.group(1))
         line_match = re.search(r'\b(?:over|under)\s+([+-]?\d+(?:\.\d+)?)\b', value)
         if line_match is None and families & {'spread', 'run_line'}:
-            line_match = re.search(r'(?<![\w.])([+-]\d+(?:\.\d+)?)(?![\w.])', value)
+            line_match = re.search(r'(?<![\d.])([+-]\d+(?:\.\d+)?)(?![\w.])', value)
         if line_match:
             lines.append((key, float(line_match.group(1))))
             explicit_line = True
@@ -248,16 +248,23 @@ def canonical_market_row(row: Mapping[str, Any]) -> dict[str, Any]:
         if families & {'moneyline', 'spread', 'run_line', 'team_total', 'player_prop'}:
             named = re.sub(r'\b(?:game total|team total|moneyline|money line|ml|spread|point spread|run line|puck line|player prop)\b[: ]*', '', value)
             named = re.sub(r'\b(?:over|under)\s*(?:[+-]?\d+(?:\.\d+)?)?', '', named)
-            named = re.sub(r'(?<![\w.])[+-]\d+(?:\.\d+)?(?![\w.])', '', named).strip(' -:|/')
+            named = re.sub(r'(?<![\d.])[+-]\d+(?:\.\d+)?(?![\w.])', '', named).strip(' -:|/')
+            named = re.sub(r'\(\s*\)', '', named).strip()
             if 'player_prop' in families:
                 for key in ('prop_name', 'stat_type', *MARKET_FIELDS):
                     stat = _selection_tokens(row.get(key)).replace('_', ' ')
                     if stat:
                         named = re.sub(r'(?:\s|:)+' + re.escape(stat) + r'$', '', named).strip()
             if named in {'home', 'away'}:
-                named = _selection_tokens(row.get(named + '_team'))
+                named = _selection_tokens(row.get(named + '_team')) or named
             if named and named not in {'selection', 'no pick', 'sin selección', 'sin seleccion'}:
                 participants.add(named)
+        elif 'total' in families and match:
+            # A named team total cannot confirm a game total for the same line.
+            if not re.fullmatch(r'(?:(?:game )?totals?[ :]+)?(?:over|under)(?: [+-]?\d+(?:\.\d+)?)?', value):
+                conflicts.append('selection side or participant')
+    if 'team_total' in families:
+        participants.update(_selection_tokens(row.get(key)) for key in ('team', 'selection_team') if text(row.get(key)))
     if 'player_prop' in families:
         participants.update(_selection_tokens(row.get(key)) for key in ('player', 'player_name', 'participant') if text(row.get(key)))
     if len(sides) > 1 or len(participants) > 1:

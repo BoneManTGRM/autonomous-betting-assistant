@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
-from .accuracy_calibration import apply_calibration
+from .accuracy_calibration import apply_calibration, read_csv_rows
 from .bankroll_exposure import BankrollPolicy, apply_bankroll_exposure, summarize_bankroll
 from .ensemble_agreement import apply_ensemble_scoring, summarize_ensemble
 from .line_movement_model import enrich_line_movement_rows, summarize_line_movement
@@ -39,11 +39,6 @@ class FinalPickReport:
     outputs: FinalPickOutputs
     warnings: list[str]
     notes: list[str]
-
-
-def read_csv_rows(path: str | Path) -> list[dict[str, Any]]:
-    with Path(path).open("r", encoding="utf-8-sig", newline="") as handle:
-        return list(csv.DictReader(handle))
 
 
 def write_csv_rows(rows: list[Mapping[str, Any]], path: str | Path) -> None:

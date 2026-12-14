@@ -95,7 +95,17 @@ Purpose:
 - count watchlist-only pattern and repair candidates
 - explain why every candidate remains blocked
 
-Calibration is measured locally. The comparison uses the original locked forecast and the reciprocal of the recorded decimal price, including the bookmaker margin. The dashboard excludes repeated selections for the same event and market, inconsistent locks, research rows and missing or conflicting outcomes. A local checksum cannot authenticate results. These measurements do not establish a gain in future accuracy.
+### Review forecast accuracy
+
+An admin can open **Show advanced tools → Forecast Accuracy** or **Local Control Center → Calibration**. Import the graded private Odds Lock CSV through **Storage/Admin**. Keep the original price and probability text intact. Select the actual ledger, retain the original lock ID and hash, record a win or loss, and include a timezone-aware `graded_at_utc` when known. Duplicate headers and ragged CSV rows are rejected. Reimporting an existing proof ID cannot be used to replace a grade.
+
+**Download accuracy report** produces a printable English or Mexican Spanish HTML file. It includes aggregate results and exclusion counts. Event names, selections, proof IDs and individual prices stay in the local review. The report groups events by sport, event name and UTC start. A repeated selection for the same event and market is excluded across ledgers before checking outcomes. Research, demo, blocked, inconsistent and unresolved records are excluded.
+
+- The Brier score averages squared probability errors. Lower is better. The comparison uses the same rows and the reciprocal of the recorded decimal price, including the bookmaker margin. A second comparison averages within each event first to avoid giving more weight to games with many selections.
+- Probability bands span ten percentage points. The gap is the observed win rate minus the mean forecast. The average absolute gap weights bands by their row counts.
+- The historical replay uses only results recorded strictly before each lock. It needs 50 earlier events in the sport and market, including 20 in the same probability band. Each prior event supplies one mean outcome within that band. The simulated estimate combines those outcomes with a prior weight of 25 at the original probability. All three replay scores use the same qualifying events. Rows with no grade time contribute only to descriptive scores.
+
+A local checksum cannot authenticate sources, timestamps or outcomes. Historical scores do not establish gains in future accuracy. The separate offline calibration command retains the raw estimate for thin or absent history and uses five-point probability bands by default. Its input history must be separate from the evaluation data. The walk-forward command enforces time order, excludes closing-line and post-result features, and counts each test selection only once across overlapping windows.
 
 Live mutation remains **forbidden** until simulation and Shadow Mode prove measurable improvement without adding hidden risk.
 

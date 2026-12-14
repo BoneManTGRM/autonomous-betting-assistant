@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta, timezone
+
 import pandas as pd
 
 from autonomous_betting_agent.pdf_report import render_report_pdf
@@ -54,10 +56,24 @@ def test_render_report_pdf_can_include_summary_markdown_text():
 
 
 def test_report_export_bundle_pdf_includes_generated_report_summary():
-    bundle = build_report_export_bundle(_cards(), MagazineBrand(report_title="PDF Bundle Test"))
+    now = datetime.now(timezone.utc)
+    verified = _cards().assign(
+        provider="The Odds API", provider_verified=True, provider_event_id="fixture-1",
+        price_timestamp=now.isoformat(), event_start_utc=(now + timedelta(hours=2)).isoformat(),
+        sport="WNBA", publish_ready=True,
+    )
+    bundle = build_report_export_bundle(verified, MagazineBrand(report_title="PDF Bundle Test"))
 
     assert bundle.pdf_bytes.startswith(b"%PDF-1.4")
     assert b"Report Summary / Explanations" in bundle.pdf_bytes
     assert b"Executive Summary" in bundle.pdf_bytes
     assert b"REPORT_READY_WITH_PLAYABLE_ROWS" in bundle.pdf_bytes
     assert b"report_summary_status" in bundle.csv_text.encode("latin-1", errors="replace")
+
+
+def test_unverified_self_declared_playable_card_cannot_promote_itself_in_pdf():
+    bundle = build_report_export_bundle(_cards(), MagazineBrand(report_title="Unchecked PDF"))
+    assert b"ALL_ROWS_BLOCKED" in bundle.pdf_bytes
+    assert b"REPORT_READY_WITH_PLAYABLE_ROWS" not in bundle.pdf_bytes
+    assert bundle.summary_table["report_summary_playable_count"] == 0
+    assert bundle.verification_manifest["classification_counts"] == {"AUDIT_ONLY": 1}

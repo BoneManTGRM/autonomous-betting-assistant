@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-import csv
 import hashlib
 import io
 import json
 from typing import Any, Mapping, Sequence
 
-from autonomous_betting_agent.ledger_types import LEDGER_TYPES, RESEARCH_LEDGER
+from autonomous_betting_agent.forecast_csv import read_forecast_csv
+from autonomous_betting_agent.ledger_types import LEDGER_TYPES, RESEARCH_LEDGER, is_research_or_learning, storage_proof_key
+from autonomous_betting_agent.security import MAX_UPLOAD_BYTES
 from autonomous_betting_agent.storage import LocalStorage
 
 LOCAL_STORAGE_SAFETY_DETAIL = "local storage only; no model mutation; no live learning activation; no Reparodynamics repair activation"
@@ -18,6 +19,7 @@ _IDENTITY_FIELDS: tuple[tuple[str, ...], ...] = (
     ("event", "game", "match", "event_name", "matchup"),
     ("prediction", "pick", "selection"),
     ("market_type", "market", "bet_type"),
+    ("event_start_utc", "event_start_time", "commence_time", "start_time"),
     ("decimal_price", "odds", "best_price"),
     ("result", "grade", "result_status"),
 )
@@ -42,10 +44,12 @@ def _first_value(row: Mapping[str, Any], keys: Sequence[str]) -> str:
 def parse_uploaded_csv_bytes(file_bytes: bytes) -> list[dict[str, Any]]:
     """Parse an uploaded CSV into dictionaries without saving or learning."""
 
-    text = (file_bytes or b"").decode("utf-8-sig", errors="replace")
+    if len(file_bytes or b"") > MAX_UPLOAD_BYTES:
+        raise ValueError("CSV exceeds the upload limit")
+    text = (file_bytes or b"").decode("utf-8-sig")
     if not text.strip():
         return []
-    return [dict(row) for row in csv.DictReader(io.StringIO(text))]
+    return read_forecast_csv(io.StringIO(text, newline=""), normalize_headers=True)
 
 
 def stable_row_identity(row: Mapping[str, Any]) -> str:
@@ -84,12 +88,10 @@ def _storage_or_default(storage: object | None) -> Any:
     return storage if storage is not None else LocalStorage()
 
 
-def _existing_identities(storage: Any, ledger_type: str) -> set[str]:
-    try:
-        existing = storage.load_rows(ledger_type)
-    except Exception:
-        existing = []
-    return {stable_row_identity(row) for row in existing}
+def _identities(row: Mapping[str, Any]) -> set[str]:
+    # The SQLite key is global across ledgers, and for legacy rows excludes
+    # both price and grade. A changed result must never overwrite an old lock.
+    return {stable_row_identity(row), "storage:" + storage_proof_key(row)}
 
 
 def _import_copy(row: Mapping[str, Any], identity: str, index: int) -> dict[str, Any]:
@@ -111,13 +113,16 @@ def _dedupe_rows(rows: Sequence[Mapping[str, Any]], existing: set[str], *, dedup
     skipped = 0
     for index, row in enumerate(rows, start=1):
         identity = stable_row_identity(row)
-        if identity in seen:
+        if seen.intersection(_identities(row)):
             if dedupe:
                 skipped += 1
                 continue
-            output.append(_import_copy(row, identity, index))
-            continue
-        seen.add(identity)
+            duplicate = _import_copy(row, identity, index)
+            while seen.intersection(_identities(duplicate)):
+                index += 1
+                duplicate = _import_copy(row, identity, index)
+            row = duplicate
+        seen.update(_identities(row))
         output.append(dict(row))
     return output, skipped
 
@@ -159,7 +164,12 @@ def import_rows_to_local_storage(
         )
 
     store = _storage_or_default(storage)
-    existing = _existing_identities(store, ledger)
+    # Never assume a failed read means an empty ledger.
+    existing = {key for row in store.load_rows() for key in _identities(row)}
+    for row in safe_rows:
+        # Preserve a source restriction even if imported into another ledger.
+        if is_research_or_learning(row) or _normalized(row.get("ledger_type")) in {"quarantine", "review", "review_only"}:
+            row["research_only"] = True
     importable_rows, skipped = _dedupe_rows(safe_rows, existing, dedupe=dedupe)
 
     if preview_only:

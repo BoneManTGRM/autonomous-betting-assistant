@@ -12,7 +12,7 @@ from autonomous_betting_agent.security import redact_secret_text
 from autonomous_betting_agent.subscriber_intelligence import csv_from_rows, parse_csv_text, stable_hash
 from autonomous_betting_agent import subscriber_ledger as ledger_service
 from autonomous_betting_agent.subscriber_exposure import validate_export_limits
-from autonomous_betting_agent.subscriber_report import current_picks, render_html, risk_label, selection_label
+from autonomous_betting_agent.subscriber_report import render_html, render_text
 
 SCHEMA_VERSION = "subscriber_export_center_v1"
 PREVIEW_ONLY = "PREVIEW ONLY"
@@ -540,45 +540,11 @@ def export_subscriber_html(report: Mapping[str, Any], subscriber_id: str, lang: 
     """Portable, printable report with no administrative or ledger records."""
     package = subscriber_package(report, subscriber_id)
     return render_html(package["subscriber_name"], subscriber_id, report["generated_at_utc"],
-                       package["client_safe_rows"], lang == "es")
+                       package["client_safe_rows"], lang.lower().split("-")[0] == "es")
 
 
 def export_subscriber_text(report: Mapping[str, Any], subscriber_id: str, lang: str = "en") -> str:
     """Plain text for phones and messaging, with no admin or ledger fields."""
     package = subscriber_package(report, subscriber_id)
-    es = lang == "es"
-    lines = [
-        "ABA Signal Pro  ·  " + ("Vista previa" if es else "Preview"),
-        f'{package["subscriber_name"]}  ({subscriber_id})',
-        report["generated_at_utc"],
-        "",
-    ]
-    picks = current_picks(package["client_safe_rows"])
-    if not picks:
-        lines.append("SIN APUESTA · Ninguna selección cumple todos los criterios actuales."
-                     if es else "NO BET · No selection meets all current criteria.")
-    for i, row in enumerate(picks, 1):
-        contract = selection_label(row, es)
-        price, minimum = row["decimal_odds"], row["minimum_playable_odds"]
-        model = row.get("calibrated_probability") or row["model_probability"]
-        implied, value, stake = row["implied_probability"], row["ev"], row["recommended_stake"]
-        risk = risk_label(row, es)
-        lines.extend([
-            f'{i}. {row["event"]}  ·  {row["event_start_utc"]}',
-            contract,
-            f'{row["sportsbook"]}  ·  {price}  ·  ' + ("Mínimo " if es else "Minimum ") + str(minimum),
-            (f"Probabilidad estimada {model:.1%} frente a {implied:.1%} implícita"
-             if es else f"Estimated probability {model:.1%} vs. {implied:.1%} implied"),
-            (f"Valor esperado {value:+.1%}  ·  Riesgo {risk}  ·  Monto sugerido {stake:g}"
-             if es else f"Expected value {value:+.1%}  ·  Risk {risk}  ·  Suggested stake {stake:g}"),
-            ("Precio observado " if es else "Price observed ") + str(row["price_timestamp"]),
-            ("Vence " if es else "Expires ") + str(row["expires_at_utc"]),
-            "",
-        ])
-    lines.extend([
-        ("Si cambia la cuota o vence el precio, vuelve a evaluar la selección."
-         if es else "Recheck the selection if the price changes or expires."),
-        ("Análisis informativo. Sin apuestas automáticas ni ganancias garantizadas."
-         if es else "Research preview. No automatic wagering or guaranteed returns."),
-    ])
-    return "\n".join(lines)
+    return render_text(package["subscriber_name"], subscriber_id, report["generated_at_utc"],
+                       package["client_safe_rows"], lang.lower().split("-")[0] == "es")

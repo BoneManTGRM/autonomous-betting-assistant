@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from .ledger_types import classify_ledger_type, event_start_value
+from .ledger_types import classify_ledger_type, event_start_value, storage_proof_key as _proof_key
 from .grading_rules import PENDING, normalize_grade
 
 DEFAULT_DB_PATH = Path("data/aba_signal_pro.sqlite")
@@ -47,19 +47,6 @@ def _grade_value(row: Mapping[str, Any]) -> str:
         "result",
         "outcome",
     )
-
-
-def _proof_key(row: Mapping[str, Any]) -> str:
-    proof_id = str(row.get("proof_id") or "").strip()
-    if proof_id:
-        return proof_id
-    parts = [
-        _first(row, "event_name", "event", "matchup"),
-        _first(row, "prediction", "pick", "selection"),
-        _first(row, "market", "market_type"),
-        event_start_value(row),
-    ]
-    return "|".join(parts)
 
 
 class SQLiteStore:

@@ -7,32 +7,7 @@ import pandas as pd
 import streamlit as st
 
 from .local_calibration_review import review_calibration
-
-
-REASONS = {
-    "included": ("Scored", "Evaluado"),
-    "ledger": ("Research, demo, audit issue or unsupported ledger", "Investigación, demo, auditoría pendiente o historial incompatible"),
-    "copy": ("Import copy", "Copia de importación"),
-    "blocked": ("Watch only or blocked lock", "Solo observación o bloqueo inválido"),
-    "identity": ("Incomplete event, market, selection or source", "Falta el evento, mercado, selección o fuente"),
-    "digest": ("Missing or inconsistent lock ID or hash", "Falta el ID o el hash del registro, o no coincide"),
-    "chronology": ("Invalid lock time or event has yet to start", "Hora de registro inválida o evento aún sin iniciar"),
-    "values": ("Invalid probability, price or price source", "Probabilidad, cuota o fuente inválida"),
-    "repeat": ("Repeated selection for the same event and market", "Selección repetida para el mismo evento y mercado"),
-    "conflict": ("Conflicting results", "Resultados contradictorios"),
-    "unresolved": ("No explicit win or loss", "Sin victoria o derrota explícita"),
-    "grade_time": ("Invalid result time", "Hora del resultado inválida"),
-}
-
-LEDGERS = {
-    "all": ("All local records", "Todos los registros locales"),
-    "official": ("Official", "Oficial"),
-    "client": ("Client", "Cliente"),
-    "all_high_confidence": ("High confidence", "Alta confianza"),
-    "research": ("Research", "Investigación"),
-    "quarantine": ("Quarantine", "Cuarentena"),
-    "learning_only": ("Learning only", "Solo aprendizaje"),
-}
+from .forecast_report import LEDGERS, REASONS, accuracy_sections, render_accuracy_html
 
 
 def render_calibration(rows: Sequence[Mapping[str, Any]], language: str) -> None:
@@ -61,35 +36,43 @@ def render_calibration(rows: Sequence[Mapping[str, Any]], language: str) -> None
     cols[1].metric(t("Events scored", "Eventos evaluados"), report["events"])
     cols[2].metric(t("Excluded rows", "Filas excluidas"), report["rows"] - report["scored"])
 
+    if report["rows"]:
+        st.download_button(
+            t("Download accuracy report", "Descargar informe de precisión"),
+            render_accuracy_html(report, language).encode("utf-8"),
+            file_name=f"aba-accuracy-{ledger}-{language}.html", mime="text/html",
+            key="aba_calibration_export", on_click="ignore",
+        )
+        st.caption(t("Print the HTML report or save it as a PDF in your browser. It omits individual records.",
+                     "Imprime el informe HTML o guárdalo como PDF en tu navegador. Omite los registros individuales."))
+
     if report["scored"]:
+        compare, bands, groups, replay = accuracy_sections(report, language)
         cols = st.columns(2)
         cols[0].metric(t("Model Brier score", "Brier del modelo"), f"{report['brier']:.4f}")
         cols[1].metric(t("Price Brier score", "Brier de las cuotas"), f"{report['price_brier']:.4f}")
-        st.caption(t(
-            "Lower scores mean smaller squared errors. Both scores use the same rows. The price comparison uses 1 ÷ decimal odds, including the bookmaker margin. "
-            "Small samples and related selections can distort the comparison. It cannot establish future performance.",
-            "Una puntuación menor indica menor error cuadrático. Ambos cálculos usan las mismas filas. La referencia usa 1 ÷ cuota decimal e incluye el margen de la casa. "
-            "Las muestras pequeñas y las selecciones relacionadas pueden distorsionar la comparación. No predice el rendimiento futuro.",
-        ))
+        st.caption(compare.note)
+        st.caption(t("Historical scores do not predict future performance.",
+                     "Las puntuaciones históricas no predicen el rendimiento futuro."))
+        st.dataframe(pd.DataFrame(compare.rows, columns=compare.headers), hide_index=True)
         if report["missing_grade_times"]:
             st.caption(t("Scored rows without a recorded result time", "Filas evaluadas sin hora de resultado")
                        + f" · {report['missing_grade_times']}")
 
-        st.markdown(t("**Forecasts and results**", "**Pronósticos y resultados**"))
-        bucket = t("Probability range", "Rango de probabilidad")
-        count = t("Rows", "Filas")
-        observed = t("Observed", "Observado")
-        expected = t("Expected", "Esperado")
-        gap = t("Observed − expected", "Observado − esperado")
+        st.markdown(f"**{bands.title}**")
+        st.caption(bands.note)
+        bucket, count, expected, observed, _ = bands.headers
         frame = pd.DataFrame(report["buckets"]).rename(columns={
-            "bucket": bucket, "sample_size": count, "expected_win_rate": expected,
-            "actual_win_rate": observed, "gap": gap,
+            "bucket": bucket, "expected_win_rate": expected, "actual_win_rate": observed,
         })
         st.bar_chart(frame.set_index(bucket)[[expected, observed]] * 100, stack=False, sort=False,
                      y_label=t("Win rate (%)", "Aciertos (%)"))
-        for col in (expected, observed, gap):
-            frame[col] = frame[col].map("{:.1%}".format)
-        st.dataframe(frame, hide_index=True)
+        st.dataframe(pd.DataFrame(bands.rows, columns=bands.headers), hide_index=True)
+        for section in (groups, replay):
+            st.markdown(f"**{section.title}**")
+            st.caption(section.note)
+            if section.rows:
+                st.dataframe(pd.DataFrame(section.rows, columns=section.headers), hide_index=True)
         with st.expander(t("Results by decimal odds", "Resultados por cuota decimal")):
             odds = pd.DataFrame(report["odds_bands"])
             odds["win_rate"] = odds["win_rate"].map("{:.1%}".format)
@@ -114,6 +97,10 @@ def render_calibration(rows: Sequence[Mapping[str, Any]], language: str) -> None
             ))
             st.dataframe(pd.DataFrame([
                 {t("Proof ID", "ID de prueba"): row["proof_id"], t("Event", "Evento"): row["event"],
-                 t("Review", "Revisión"): t(*REASONS[row["reason"]])}
+                 t("Review", "Revisión"): t(*REASONS[row["reason"]]),
+                 t("Result", "Resultado"): {"WIN": t("Win", "Victoria"), "LOSS": t("Loss", "Derrota")}.get(row.get("grade"), ""),
+                 t("Model", "Modelo"): f"{row['forecast']:.2%}" if "forecast" in row else "",
+                 t("Implied", "Implícita"): f"{row['implied']:.2%}" if "implied" in row else "",
+                 t("Squared error", "Error cuadrático"): f"{row['error']:.4f}" if "error" in row else ""}
                 for row in report["decisions"]
             ]), hide_index=True)

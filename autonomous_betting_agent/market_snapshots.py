@@ -6,7 +6,7 @@ from typing import Any, Iterable
 
 import pandas as pd
 
-from .live_odds import LiveEventSummary
+from .live_odds import LiveEventSummary, outcome_overround
 
 SNAPSHOT_COLUMNS = [
     "snapshot_time_utc",
@@ -74,7 +74,7 @@ def event_snapshot_rows(summary: LiveEventSummary, snapshot_time_utc: str | None
             "best_bookmaker": outcome.best_bookmaker,
             "source_count": outcome.source_count,
             "bookmaker_count": summary.bookmaker_count,
-            "market_overround": summary.market_overround,
+            "market_overround": outcome_overround(summary, outcome),
         })
     return rows
 
@@ -118,7 +118,9 @@ def _movement_signal(probability_move: float | None) -> tuple[str, str]:
 
 def _confidence_score(row: pd.Series) -> int:
     score = 50
-    books = row.get("bookmaker_count")
+    books = row.get("source_count")
+    if pd.isna(books):
+        books = row.get("bookmaker_count")
     overround = row.get("market_overround")
     price_range = row.get("price_range")
     movement = row.get("probability_move_abs")

@@ -1,43 +1,122 @@
-"""Offline presentation for one subscriber's current, client-safe selections."""
+"""Offline presentation of one recipient's rechecked offers, in HTML and text."""
 
 from __future__ import annotations
 
+import re
+from collections import Counter
 from datetime import datetime, timezone
+from decimal import Decimal
 from html import escape
 from typing import Any, Mapping, Sequence
 
-from .market_quote import MAX_AGE, utc_time
-from .subscriber_intelligence import BET
+from .market_quote import HANDICAP, MAX_AGE, selection_key, utc_time
+from .report_product_layer import sport_text
+from .subscriber_intelligence import BET, WAIT, WATCH
+
+
+# Never echo free-form diagnostic strings, blocked events or ledger details.
+_REASONS = {
+    "expired": ("Expired quote or event started", "Cuota vencida o evento iniciado"),
+    "profile": ("Profile filters", "Filtros del perfil"),
+    "limit": ("Account limits or recorded activity", "Límites del perfil o actividad registrada"),
+    "duplicate": ("Other offer for the same event", "Otra oferta para el mismo evento"),
+    "price": ("Price below the required minimum", "Cuota inferior al mínimo"),
+    "estimate": ("Missing independent estimate", "Falta una estimación independiente"),
+    "watch": ("Observation only", "Solo seguimiento"),
+    "review": ("Offer needs verification", "Falta verificar la oferta"),
+}
+
+
+def _excluded(row: Mapping[str, Any], now: datetime) -> str:
+    action = row.get("personal_action")
+    reason = str(row.get("filter_reason") or "")
+    if action != BET:
+        if reason in {"sport not preferred", "sportsbook unavailable to subscriber", "bet type not preferred",
+                      "subscriber avoid-list match", "risk level not allowed"} or reason.startswith("parlay only"):
+            return "profile"
+        if reason in {"max daily bet limit", "stake limit reached", "subscriber bankroll exhausted",
+                      "event already in ledger", "pending stake missing"}:
+            return "limit"
+        if reason in {"another selection for this event ranked higher", "better or equivalent subscriber quote"}:
+            return "duplicate"
+        if "independent sports model probability required" in reason:
+            return "estimate"
+        if action == WAIT and "price below minimum" in str(row.get("why_not") or ""):
+            return "price"
+        if action in (WATCH, WAIT):
+            return "watch"
+    observed = utc_time(row.get("price_timestamp"))
+    start = utc_time(row.get("event_start_utc"))
+    expiry = utc_time(row.get("expires_at_utc"))
+    if (start and now >= start) or (expiry and now >= expiry) or (observed and now - observed >= MAX_AGE):
+        return "expired"
+    if (action != BET or not observed or not start or not expiry or not observed <= now < expiry <= start
+            or expiry - observed > MAX_AGE):
+        return "review"
+    return ""
+
+
+def _review(rows: Sequence[Mapping[str, Any]], es: bool) -> tuple[list[Mapping[str, Any]], list[str]]:
+    """Check the complete snapshot at one instant, even if the package has sat idle."""
+    now = datetime.now(timezone.utc)
+    picks, counts = [], Counter()
+    for row in rows:
+        reason = _excluded(row, now)
+        if reason:
+            counts[reason] += 1
+        else:
+            picks.append(row)
+    notes = [f"{_REASONS[reason][es]} · {n}" for reason, n in counts.most_common()]
+    return sorted(picks, key=lambda row: row["ev"], reverse=True), notes
 
 
 def current_picks(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    """A package could have sat idle even after the source was rechecked."""
-    now = datetime.now(timezone.utc)
-    picks = []
-    for row in rows:
-        if row.get("personal_action") != BET:
-            continue
-        observed = utc_time(row.get("price_timestamp"))
-        start = utc_time(row.get("event_start_utc"))
-        expiry = utc_time(row.get("expires_at_utc"))
-        if (observed and start and expiry and observed <= now < expiry <= start
-                and expiry - observed <= MAX_AGE):
-            picks.append(row)
-    return sorted(picks, key=lambda row: row["ev"], reverse=True)
+    return _review(rows, False)[0]
+
+
+_MARKETS = {
+    "moneyline": ("Moneyline", "Ganador"),
+    "spread": ("Spread", "Hándicap"),
+    "run_line": ("Run line", "Línea de carreras"),
+    "team_total": ("Team total", "Total del equipo"),
+    "total": ("Game total", "Total del partido"),
+    "player_prop": ("Player prop", "Mercado de jugador"),
+}
+_PREFIX = {
+    "moneyline": r"money ?line|ml|ganador",
+    "spread": r"point spread|spread|h[áa]ndicap",
+    "run_line": r"run ?line|puck line|línea de carreras?",
+}
+
+
+def _amount(value: float) -> str:
+    # Preserve the quoted price, threshold and amount even beyond six significant digits.
+    return format(Decimal(str(value)), "f").removesuffix(".0")
 
 
 def selection_label(row: Mapping[str, Any], es: bool) -> str:
-    market = row["market_type"]
-    if es:
-        market = {
-            "moneyline": "Ganador", "spread": "Hándicap", "run_line": "Línea de carreras",
-            "total": "Total", "team_total": "Total del equipo", "player_prop": "Jugador",
-        }.get(market, market)
+    """Use the contract's exact line once, whether supplied in text or as a column."""
+    kind = row["market_type"]
+    parts = [_MARKETS[kind][es]]
+    if kind in _PREFIX:
+        name = row["selection"].translate(str.maketrans("−–—", "---"))
+        name = re.sub(rf"^(?:{_PREFIX[kind]})\b[ :]*", "", name, flags=re.I)
+        participant = re.sub(r"\(\s*\)|\[\s*\]", "", HANDICAP.sub("", name)).strip()
+        parts.append(row.get("team") or participant)
+        if kind != "moneyline":
+            line = row["line"]
+            parts.append(("+" if line > 0 else "") + _amount(line))
     else:
-        market = market.replace("_", " ").capitalize()
-    return " · ".join(str(v) for v in (
-        market, row.get("team"), row.get("player"), row.get("prop_name"), row["selection"], row.get("line")
-    ) if v not in (None, ""))
+        if row.get("team"):
+            parts.append(row["team"])
+        if kind == "player_prop":
+            parts.extend([row["player"], row["prop_name"]])
+        side = selection_key(row)
+        # Include the book's side name as well as the Spanish term.
+        if es:
+            side = {"Over": "Más de / Over", "Under": "Menos de / Under"}[side]
+        parts.extend([side, _amount(row["line"])])
+    return " · ".join(parts)
 
 
 def risk_label(row: Mapping[str, Any], es: bool) -> str:
@@ -45,6 +124,103 @@ def risk_label(row: Mapping[str, Any], es: bool) -> str:
     if es:
         return {"low": "bajo", "medium": "medio", "high": "alto"}.get(risk.lower(), risk)
     return risk
+
+
+def _source(row: Mapping[str, Any], es: bool) -> str:
+    method = str(row.get("verification_method", "")).lower()
+    if method in {"manual", "operator", "manual_entry", "manual_verified"}:
+        source = "Cuota manual" if es else "Manual quote"
+    elif method == "automated_provider":
+        source = "Cuota de proveedor" if es else "Provider quote"
+    else:
+        source = "Cuota registrada" if es else "Recorded quote"
+    sport = sport_text(row.get("sport"), "es" if es else "en")
+    return " · ".join(part for part in (sport, row["sportsbook"], source) if part)
+
+
+def _probability(value: float) -> str:
+    # A rounded display must not turn a small chance into impossibility or certainty.
+    if 0 < value < .001:
+        return "<0.1%"
+    if .999 < value < 1:
+        return ">99.9%"
+    return f"{value:.1%}"
+
+
+def _metrics(row: Mapping[str, Any], es: bool) -> list[tuple[str, str]]:
+    """Show the estimate that drives EV, alongside the original when it differs."""
+    raw = row["model_probability"]
+    used = row.get("calibrated_probability") or raw
+    implied = row["implied_probability"]
+    gap = row.get("edge", used - implied)
+    fields = [
+        ("Cuota decimal" if es else "Decimal odds", _amount(row["decimal_odds"])),
+        ("Cuota mínima" if es else "Minimum odds", _amount(row["minimum_playable_odds"])),
+        ("Monto sugerido" if es else "Suggested stake", _amount(row["recommended_stake"])),
+        ("Valor esperado" if es else "Expected value", f'{row["ev"]:+.1%}'),
+        ("Modelo original" if es else "Original model", _probability(raw)),
+    ]
+    if used != raw:
+        fields.append(("Estimación ajustada" if es else "Adjusted estimate", _probability(used)))
+    fields.extend([
+        ("Prob. implícita" if es else "Implied probability", _probability(implied)),
+        ("Diferencia" if es else "Model gap", f"{gap * 100:+.1f} pp"),
+    ])
+    return fields
+
+
+def _times(row: Mapping[str, Any], es: bool) -> list[tuple[str, str]]:
+    return [
+        ("Inicio" if es else "Event starts", row["event_start_utc"]),
+        ("Cuota observada" if es else "Price observed", row["price_timestamp"]),
+        ("Vence" if es else "Expires", row["expires_at_utc"]),
+    ]
+
+
+def _notes(es: bool, picks: bool) -> list[str]:
+    notes = []
+    if picks:
+        notes.extend([
+            ("Vuelve a evaluar si cambia la cuota o la línea. Descarta la selección por debajo del mínimo, "
+             "al vencer el plazo o al iniciar el evento."
+             if es else "Recheck any price or line change. The selection no longer qualifies below the minimum odds, "
+             "at expiry or once the event starts."),
+            ("La diferencia en puntos porcentuales (pp) compara la estimación con la probabilidad implícita. "
+             "El valor esperado y la diferencia usan la estimación ajustada cuando aparece."
+             if es else "The gap in percentage points (pp) compares the estimate with the implied probability. "
+             "Expected value and gap use the adjusted estimate when shown."),
+            ("El cálculo supone victoria o derrota y omite las comisiones. El riesgo se basa en reglas internas. "
+             "Los montos están en las unidades del perfil."
+             if es else "The calculation assumes a win or loss and excludes fees. Risk labels reflect screening rules. "
+             "Stakes use the units in your profile."),
+        ])
+    notes.append("Análisis informativo. No hay apuestas automáticas ni ganancias garantizadas."
+                 if es else "Research preview. No automatic wagering or guaranteed returns.")
+    return notes
+
+
+def render_text(name: str, subscriber_id: str, generated: str, rows: Sequence[Mapping[str, Any]], es: bool) -> str:
+    picks, excluded = _review(rows, es)
+    lines = ["ABA Signal Pro  ·  " + ("Vista previa" if es else "Preview"), f"{name}  ({subscriber_id})", generated, ""]
+    if not picks:
+        lines.append("SIN APUESTA · Ninguna selección cumple todos los criterios actuales."
+                     if es else "NO BET · No selection meets all current criteria.")
+    for index, row in enumerate(picks, 1):
+        lines.extend([
+            f'{index}. {row["event"]}',
+            selection_label(row, es),
+            f'{_source(row, es)}  ·  {"Riesgo" if es else "Risk"} {risk_label(row, es)}',
+        ])
+        fields = _metrics(row, es)
+        for i in range(0, len(fields), 2):
+            lines.append("  ·  ".join(f"{label} {value}" for label, value in fields[i:i+2]))
+        lines.extend(f"{label} {stamp}" for label, stamp in _times(row, es))
+        lines.append("")
+    if excluded:
+        lines.extend(["Ofertas excluidas" if es else "Excluded offers", *excluded, ""])
+    lines.append("Las cuotas no se actualizan en este archivo." if es else "Prices do not update in this file.")
+    lines.extend(_notes(es, bool(picks)))
+    return "\n".join(lines)
 
 
 _STYLE = """
@@ -59,16 +235,18 @@ header { border-top:4px solid #006756; padding-top:1rem; margin-bottom:1.25rem }
 h1 { font:normal clamp(2rem,6vw,2.8rem)/1.12 Georgia,serif; margin:1.2rem 0 .35rem }
 h2 { margin:0; font-size:1.2rem; line-height:1.25 }
 p, dl, dd { margin:0 }
-.meta, dt, footer { font-size:.875rem; color:#455e6b }
+.meta, dt, footer, aside { font-size:.875rem; color:#455e6b }
 article { background:white; border:1px solid #c2d0d6; border-radius:1rem; margin-bottom:1rem;
           padding:clamp(1rem,4vw,1.6rem); break-inside:avoid }
 .head { font-size:.85rem; color:#455e6b; margin-bottom:.6rem }
 .selection { margin:.3rem 0 1rem; color:#006756; font-weight:650 }
-dl { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.95rem .75rem;
+dl { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:.95rem .75rem;
      border-top:1px solid #d5dfe3; padding:1rem 0 }
 dd { font-weight:650; font-size:1.1rem }
 .row { padding:.55rem 0; font-size:.875rem; border-top:1px solid #d5dfe3 }
 .expiry { font-weight:700; color:#8b3c02; padding-bottom:0 }
+aside { margin:1rem 0; break-inside:avoid }
+aside ul { margin:.4rem 0; padding-left:1rem }
 footer { border-top:1px solid #c2d0d6; padding-top:1rem; break-inside:avoid }
 footer p + p, article p + p { margin-top:.4rem }
 @media (max-width:34rem) { dl { grid-template-columns:repeat(2,minmax(0,1fr)) } }
@@ -78,7 +256,7 @@ footer p + p, article p + p { margin-top:.4rem }
   main { max-width:none; padding:0 }
   header { break-after:avoid }
   article { padding:12pt; border-radius:0 }
-  dl { grid-template-columns:repeat(3,minmax(0,1fr)) }
+  dl { grid-template-columns:repeat(4,minmax(0,1fr)) }
 }
 """
 
@@ -91,35 +269,30 @@ def _time(value: str) -> str:
 
 
 def _card(row: Mapping[str, Any], index: int, es: bool) -> str:
-    model = row.get("calibrated_probability") or row["model_probability"]
-    fields = [
-        ("Cuota decimal" if es else "Decimal odds", row["decimal_odds"]),
-        ("Cuota mínima" if es else "Minimum odds", row["minimum_playable_odds"]),
-        ("Monto sugerido" if es else "Suggested stake", row["recommended_stake"]),
-        ("Prob. estimada" if es else "Model estimate", f"{model:.1%}"),
-        ("Prob. implícita" if es else "Implied probability", f'{row["implied_probability"]:.1%}'),
-        ("Valor esperado" if es else "Expected value", f'{row["ev"]:+.1%}'),
-    ]
-    metrics = "".join(f"<div><dt>{label}</dt><dd>{escape(str(value))}</dd></div>" for label, value in fields)
+    metrics = "".join(f"<div><dt>{label}</dt><dd>{escape(value)}</dd></div>" for label, value in _metrics(row, es))
+    times = "".join(f'<div class="row{cls}">{label} {_time(stamp)}</div>'
+                    for (label, stamp), cls in zip(_times(row, es), ("", "", " expiry")))
     return f"""<article>
-<div class="head"><bdi>{index:02} / {escape(row['sportsbook'])}</bdi>
+<div class="head"><bdi>{index:02} / {escape(_source(row, es))}</bdi>
 <span>{"Riesgo" if es else "Risk"} · {escape(risk_label(row, es).capitalize())}</span></div>
 <h2><bdi>{escape(row['event'])}</bdi></h2>
 <p class="selection"><bdi>{escape(selection_label(row, es))}</bdi></p>
 <dl>{metrics}</dl>
-<div class="row">{"Inicio" if es else "Event starts"} {_time(row['event_start_utc'])}</div>
-<div class="row">{"Cuota observada" if es else "Price observed"} {_time(row['price_timestamp'])}</div>
-<div class="row expiry">{"Vence" if es else "Expires"} {_time(row['expires_at_utc'])}</div>
+{times}
 </article>"""
 
 
 def render_html(name: str, subscriber_id: str, generated: str, rows: Sequence[Mapping[str, Any]], es: bool) -> str:
     """Render only the selected recipient's public fields, without script or external assets."""
-    picks = current_picks(rows)
+    picks, excluded = _review(rows, es)
     cards = "".join(_card(row, i, es) for i, row in enumerate(picks, 1))
     if not picks:
         cards = ("<article><h2>SIN APUESTA</h2><p>Ninguna selección cumple todos los criterios actuales.</p></article>"
                  if es else "<article><h2>NO BET</h2><p>No selection meets all current criteria.</p></article>")
+    if excluded:
+        items = "".join(f"<li>{escape(item)}</li>" for item in excluded)
+        cards += f'<aside><strong>{"Ofertas excluidas" if es else "Excluded offers"}</strong><ul>{items}</ul></aside>'
+    notes = "".join(f"<p>{escape(note)}</p>" for note in _notes(es, bool(picks)))
     title = "Informe de mercados" if es else "Market brief"
     return f"""<!doctype html>
 <html lang="{'es-MX' if es else 'en'}">
@@ -142,9 +315,8 @@ def render_html(name: str, subscriber_id: str, generated: str, rows: Sequence[Ma
 {cards}
 <footer>
 <p><strong>{"Las cuotas no se actualizan en este archivo." if es else "Prices do not update in this file."}</strong>
-{"Revisa la selección si cambia la cuota o al vencer el plazo." if es else "Recheck each selection when its price changes or expires."}</p>
-<p>{"Análisis informativo. Los montos están en las unidades del perfil. No hay apuestas automáticas ni ganancias garantizadas."
-     if es else "Research preview. Stakes use the units in your profile. No automatic wagering or guaranteed returns."}</p>
+</p>
+{notes}
 </footer>
 </main>
 </body>

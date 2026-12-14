@@ -4,19 +4,19 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from math import isfinite
 from typing import Any, Mapping
 
 from .report_accounting import GRADE_FIELDS, SETTLED, _grade
 from .report_display_contract import LINE_FIELDS, _selection_tokens, canonical_market_row
 from .report_public_quality import first_value, has_exact_market_line, is_manual_verified_input, normalize_side
-from .report_verification_gate import verify_current_provider_match
 from .row_normalizer import safe_text
 
 MAX_AGE = timedelta(minutes=15)
 START_FIELDS = ("event_start_utc", "commence_time", "start_time", "scheduled_start")
-PRICE_TIMES = ("price_timestamp", "provider_timestamp", "odds_timestamp", "verified_timestamp")
-HANDICAP = re.compile(r"(?<![\w.])[+-]\d+(?:\.\d+)?(?![\w.])")
+PRICE_TIMES = ("price_timestamp", "provider_timestamp", "odds_timestamp", "verified_timestamp", "captured_at_utc")
+HANDICAP = re.compile(r"(?<![\d.])[+-]\d+(?:\.\d+)?(?![\w.])")
 PARTICIPANT_PREFIX = {
     "moneyline": re.compile(r"^(?:money ?line|ml)\b[ :]*"),
     "spread": re.compile(r"^(?:point spread|spread|handicap)\b[ :]*"),
@@ -32,13 +32,17 @@ QUOTE_FIELDS = (
     "source_mode", "manual_attestation", "verification_method", "provider", "provider_event_id",
     "provider_verified", "price_timestamp", "event_start_utc", "expires_at_utc", "model_probability_source",
     "line", "player", "prop_name", "team", "sports_analysis_supported",
+    "segment_risk_score", "segment_sample_size", "segment_risk_reasons",
 )
 TRUE = {"true", "1", "yes", "y", "verified", "confirmed", "attested", "matched", "pass"}
 
 
 def number(value: Any) -> float | None:
     try:
-        parsed = float(safe_text(value))
+        text = safe_text(value)
+        if "_" in text:  # Python numeric literal separators are ambiguous in a quote.
+            return None
+        parsed = float(text)
     except (ValueError, OverflowError):
         return None
     return parsed if isfinite(parsed) else None
@@ -49,12 +53,41 @@ def numeric_input_present(value: Any) -> bool:
     return value is not None and bool(str(value).strip())
 
 
+def decimal_odds(row: Mapping[str, Any]) -> float | None:
+    """Accept one consistent quote across supplied decimal and American prices."""
+    aliases = ("decimal_odds", "decimal_price", "odds_decimal", "odds_at_pick", "current_price",
+               "verified_price", "quote_price", "best_price", "price", "odds")
+    prices = [number(row[k]) for k in aliases if numeric_input_present(row.get(k))]
+    if any(price is None or price <= 1 or price != prices[0] for price in prices):
+        return None
+    # A six-place rendering is allowed alongside the original American
+    # price. Rounding that rendering upward must never improve the quote.
+    american_price = None
+    for key in ("american_odds", "odds_american", "american_price"):
+        if not numeric_input_present(row.get(key)):
+            continue
+        american = number(row[key])
+        if american is None or abs(american) < 100:
+            return None
+        value = Decimal(str(american))
+        converted = float(1 + (value / 100 if value > 0 else 100 / abs(value)))
+        if converted <= 1 or (prices and round(prices[0], 6) != round(converted, 6)):
+            return None
+        if american_price is not None and american_price != converted:
+            return None
+        american_price = converted
+    if american_price is not None:
+        prices.append(american_price)
+    return min(prices) if prices else None
+
+
 def probability(value: Any) -> float | None:
     """Use fractions or explicitly marked percentages, never confidence labels."""
     text = safe_text(value)
     parsed = number(text.removesuffix("%"))
     if parsed is not None and text.endswith("%"):
-        parsed /= 100.0
+        # Convert before binary division so 52.06% and 0.5206 reconcile across books.
+        parsed = float(Decimal(str(parsed)) / 100)
     return parsed if parsed is not None and 0 < parsed < 1 else None
 
 
@@ -90,7 +123,7 @@ def selection_key(row: Mapping[str, Any]) -> str:
         return normalize_side(selection)
     if row["market_type"] in PARTICIPANT_PREFIX:
         participant = PARTICIPANT_PREFIX[row["market_type"]].sub("", selection)
-        return HANDICAP.sub("", participant).strip()
+        return re.sub(r"\(\s*\)", "", HANDICAP.sub("", participant)).strip()
     return selection
 
 
@@ -101,12 +134,14 @@ def _market_issues(row: Mapping[str, Any], scored: Mapping[str, Any],
     if any(safe_text(scored[k]).lower() in {"", "unknown", "-", "no pick", "unavailable"}
            for k in ("sport", "event", "event_id", "selection", "sportsbook")):
         reasons.append("event, explicit event ID, sport, selection and sportsbook required")
-    if (_contradicts(row, event_id, "manual_event_id", "verified_event_id", "matched_event_id", "quote_event_id", "provider_event_id")
-            or _contradicts(row, book, "bookmaker", "book", "verified_book", "provider_book", "quote_book")
+    if (_contradicts(row, event_id, "manual_event_id", "verified_event_id", "matched_event_id",
+                     "quote_event_id", "provider_event_id", "game_id", "match_id")
+            or _contradicts(row, book, "bookmaker", "book", "verified_book", "provider_book", "quote_book", "site")
             or _contradicts(row, scored["selection"], "verified_selection", "provider_selection", "quote_selection")
             or canonical.get("report_market_issue")):
         reasons.append("conflicting event, sportsbook, selection or line")
-    if any(market_name(row[k]) != kind for k in ("verified_market", "provider_market", "quote_market") if safe_text(row.get(k))):
+    market_keys = ("market", "bet_type", "selected_market", "type", "verified_market", "provider_market", "quote_market")
+    if any(market_name(row[k]) != kind for k in market_keys if safe_text(row.get(k))):
         reasons.append("conflicting market type")
     selection = _selection_tokens(scored["selection"])
     direction = normalize_side(selection)
@@ -117,12 +152,16 @@ def _market_issues(row: Mapping[str, Any], scored: Mapping[str, Any],
         reasons.append("moneyline cannot include a handicap or total")
     if kind in PARTICIPANT_PREFIX:
         participant = selection_key(scored)
+        if re.search(r"(?<![\w.+-])\d+\.\d+(?![\w.])", participant):
+            reasons.append("embedded handicap must have an explicit sign")
         if (direction in {"Over", "Under"} or not participant or len(HANDICAP.findall(selection)) > 1
                 or _contradicts(row, participant, "team", "selection_team")):
             reasons.append("one matching participant and at most one handicap required")
     if kind in {"total", "team_total", "player_prop"}:
         if len(re.findall(r"\b(?:over|under)\b", selection)) != 1 or re.search(r"\bo\s*/\s*u", selection):
             reasons.append("exactly one over or under side required")
+    if kind == "total" and fields["team"]:
+        reasons.append("team-specific selection requires a team total")
     if kind == "total" and not re.fullmatch(r"(?:(?:game )?total[ :]+)?(?:over|under)(?: \+?\d+(?:\.\d+)?)?", selection):
         reasons.append("game total requires an unqualified side and line")
     if kind in SUPPORTED_MARKETS and kind != "moneyline":
@@ -166,8 +205,10 @@ def _timing_issues(row: Mapping[str, Any], fields: dict[str, Any], observed: dat
 
 def review_quote(row: Mapping[str, Any], scored: Mapping[str, Any], now: datetime) -> tuple[dict[str, Any], list[str]]:
     """Validate the original receipt before retaining a narrow, re-checkable set of fields."""
+    from .report_verification_gate import verify_current_provider_match
+
     canonical = canonical_market_row(row)
-    observed = utc_time(first_value(row, *PRICE_TIMES, "captured_at_utc"))
+    observed = utc_time(first_value(row, *PRICE_TIMES))
     start = utc_time(first_value(row, *START_FIELDS))
     manual = is_manual_verified_input(row)
     provider = first_value(row, "provider", "odds_provider", "api_provider")
@@ -194,8 +235,15 @@ def review_quote(row: Mapping[str, Any], scored: Mapping[str, Any], now: datetim
     reasons = []
     reasons.extend(_market_issues(row, scored, canonical, fields))
     reasons.extend(_timing_issues(row, fields, observed, start, now))
-    manual_ok = manual and not _denied(row, "manual_attestation", "operator_attestation", "price_attested")
-    provider_ok = (source == "provider" and provider and provider_id and verified
+    modes = {safe_text(row[k]).lower().replace("-", "_").replace(" ", "_")
+             for k in ("source_mode", "report_source_mode") if safe_text(row.get(k))}
+    methods = {safe_text(row[k]).lower() for k in ("verification_method", "price_verification_method")
+               if safe_text(row.get(k))}
+    manual_ok = (manual and modes <= {"manual_verified", "manually_verified", "manual_verified_input"}
+                 and methods <= {"manual", "operator", "manual_entry", "manual_verified"}
+                 and not _denied(row, "manual_attestation", "operator_attestation", "price_attested"))
+    provider_ok = (source == "provider" and modes <= {"provider"} and provider and provider_id and verified
+                   and not _contradicts(row, provider, "odds_provider", "api_provider")
                    and not _denied(row, "provider_verified", "current_provider_verified"))
     if not manual_ok and not provider_ok:
         reasons.append("operator attestation or verified provider receipt required")
@@ -231,7 +279,7 @@ def review_quote(row: Mapping[str, Any], scored: Mapping[str, Any], now: datetim
     # price math takes precedence over any pre-filled edge and EV columns.
     if not reasons and scored["ev"] is not None and scored["ev"] > 0:
         candidate = {**row, **fields, **scored, "model_market_edge": scored["calibrated_edge"],
-                     "expected_value_per_unit": scored["ev"]}
+                     "expected_value_per_unit": scored["ev"], "decimal_odds": row.get("decimal_odds")}
         receipt = verify_current_provider_match(candidate, now=now)
         if not receipt["verified"]:
             reasons.extend(receipt["reasons"])

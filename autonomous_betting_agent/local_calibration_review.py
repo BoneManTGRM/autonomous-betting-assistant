@@ -9,13 +9,14 @@ from collections import Counter
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 
+from .forecast_evaluation import BAND_WIDTH, Forecast, evaluate_forecasts
 from .ledger_types import has_clean_audit, is_research_or_learning
 from .local_calibration import brier_score, calibration_buckets, odds_band_summary
 from .market_quote import TRUE, market_name, number, utc_time
-from .odds_lock_tools import bookmaker_or_source, proof_hash, proof_id_from_hash
+from .odds_lock_tools import bookmaker_or_source, has_lock_restriction, proof_hash, proof_id_from_hash
 from .report_accounting import GRADE_FIELDS, accounting_result
 from .row_normalizer import safe_text
-from .value_math import lacks_sports_support, odds_source_verified
+from .value_math import odds_source_verified
 
 
 def _key(value: Any) -> str:
@@ -40,10 +41,10 @@ def _check_lock(row: Mapping[str, Any], start: datetime | None, now: datetime) -
     if (_key(row.get("local_duplicate_copy")) in TRUE
             or _key(row.get("proof_id")).startswith("local-import-")):
         return "copy"
-    if (lacks_sports_support(row) or safe_text(row.get("lock_blockers"))
-            or any(_key(row.get(k)) in {"false", "0", "0.0", "no"} for k in ("official_ev_pick", "official_lock_ready"))
-            or _key(row.get("proof_status")) not in {"", "locked_before_start"}
-            or any(_key(row.get(k)) in {"watch_only", "watch", "research_watch"} for k in ("agent_decision", "decision"))):
+    if (has_lock_restriction(row)
+            or any(_key(row.get(k)) in {"false", "0", "0.0", "no", "n", "off"}
+                   for k in ("provider_verified", "current_provider_verified", "sports_analysis_supported"))
+            or _key(row.get("proof_status")) not in {"", "locked_before_start"}):
         return "blocked"
     if (not all(safe_text(row.get(k)) for k in ("sport", "event", "market_type", "prediction"))
             or not bookmaker_or_source(row)):
@@ -89,9 +90,11 @@ def review_calibration(
     sample = []
     baseline = []
     events = set()
+    forecasts = []
     missing_grade_times = 0
     for row, selection, reason in checked:
-        event, _, _ = selection
+        event, market, _ = selection
+        evidence = {}
         _, _, start = event
         if not reason and counts[selection] > 1:
             reason = "repeat"
@@ -108,18 +111,26 @@ def review_calibration(
                 reason = "grade_time"
             else:
                 price = number(row["decimal_price"])
-                sample.append({"grade": grade, "model_probability": number(row["model_probability"]), "decimal_price": price})
+                probability = number(row["model_probability"])
+                outcome = int(grade == "WIN")
+                forecasts.append(Forecast(event, market, utc_time(row["locked_at_utc"]), graded_at,
+                                          probability, 1 / price, outcome))
+                evidence = {"grade": grade, "forecast": probability, "implied": 1 / price,
+                            "error": (probability - outcome) ** 2}
+                sample.append({"grade": grade, "model_probability": probability, "decimal_price": price})
                 baseline.append({"grade": grade, "model_probability": 1 / price})
                 events.add(event)
                 missing_grade_times += graded_at is None
         decisions.append({"proof_id": safe_text(row.get("proof_id")), "event": safe_text(row.get("event")),
-                          "reason": reason or "included"})
+                          "reason": reason or "included", **evidence})
 
+    buckets = calibration_buckets(sample, BAND_WIDTH)
     return {
+        "as_of": now.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"), "ledger": ledger,
         "rows": len(decisions), "scored": len(sample), "events": len(events),
         "decisions": decisions, "missing_grade_times": missing_grade_times,
         "exclusions": dict(Counter(d["reason"] for d in decisions if d["reason"] != "included")),
         "brier": brier_score(sample), "price_brier": brier_score(baseline),
-        "buckets": calibration_buckets(sample),
+        "buckets": buckets, **evaluate_forecasts(forecasts, buckets),
         "odds_bands": [band for band in odds_band_summary(sample) if band["sample_size"]],
     }

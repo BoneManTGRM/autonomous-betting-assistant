@@ -135,7 +135,8 @@ def _team_text(row: Mapping[str, Any]) -> str:
         named = re.sub(r"\b(?:over|under)\s*[+-]?\d+(?:\.\d+)?|\b(?:game total|team total|total|over|under)\b", "", selection, flags=re.I).strip(" -:|/")
         return named or first_value(row, "team", "selection_team", "participant")
     cleaned = re.sub(r"\b(?:moneyline|ml|spread|point spread|run line|over|under|game total|total)\b", "", selection, flags=re.I)
-    cleaned = re.sub(r"(?<![\w.])[+\-]\d+(?:\.\d+)?(?![\w.])", "", cleaned).strip(" -:|/")
+    cleaned = re.sub(r"(?<![\d.])[+\-]\d+(?:\.\d+)?(?![\w.])", "", cleaned).strip(" -:|/")
+    cleaned = re.sub(r"\(\s*\)", "", cleaned).strip()
     return cleaned or first_value(row, "team", "selection_team", "participant", "home_team", "away_team")
 
 
@@ -232,32 +233,22 @@ def provider_state(row: Mapping[str, Any]) -> str:
     return "Provider not matched"
 
 
-def _value_numbers(row: Mapping[str, Any]) -> tuple[float | None, float | None, float | None, float | None]:
-    ev = next((to_float(row.get(key)) for key in ("expected_value_per_unit", "profit_expected_value", "expected_value", "ev", "EV", "raw_EV", "two_page_raw_EV") if to_float(row.get(key)) is not None), None)
-    edge = next((to_float(row.get(key)) for key in ("model_market_edge", "edge", "raw_edge", "two_page_raw_edge") if to_float(row.get(key)) is not None), None)
-    if edge is not None and abs(edge) > 1.0 and abs(edge) <= 100.0:
-        edge /= 100.0
-    price = next((to_float(row.get(key)) for key in ("decimal_price", "decimal_odds", "best_price", "odds_decimal", "odds_at_pick", "odds") if to_float(row.get(key)) is not None), None)
-    prob = next((probability(row.get(key)) for key in ("learned_model_probability", "final_adjusted_probability", "adjusted_model_probability", "model_probability_clean", "model_probability", "probability") if probability(row.get(key)) is not None), None)
-    return ev, edge, price, prob
-
-
 def public_recommendation_status(row: Mapping[str, Any]) -> str:
-    ev, edge, price, prob = _value_numbers(row)
-    event_status = " ".join(public_text(row.get(key)).lower() for key in ("event_status", "status", "game_status", "odds_freshness_status", "price_status"))
-    if any(token in event_status for token in ("started", "in progress", "live", "final", "stale", "expired")):
-        return "Blocked / Do not publish as pick"
-    if ev is not None and edge is not None and (ev <= 0 or edge <= 0):
+    # The presentation wrappers must use the same quote and decision as exports.
+    from . import report_verification_gate as gate
+    result = gate.classify_report_row(row)
+    status = result["report_verification_class"]
+    if status == gate.NO_PRICE_REJECTED:
         return "No bet / Research only / Price rejected"
-    if price is None or prob is None:
-        return "Research only - missing independent model probability or current provider price"
+    if status == gate.AUDIT_ONLY:
+        return "Blocked / Do not publish as pick"
+    if status == gate.VERIFIED_BUYER_PICK:
+        return "Verified candidate / Playable value"
+    if status == gate.WATCHLIST_VERIFY_PRICE:
+        return "Watchlist / Verify price"
     if not has_exact_market_line(row):
         return "Research only - missing exact market line"
-    if ev is None or edge is None:
-        return "Research only - missing edge or EV"
-    if is_saved_source(row) or provider_state(row) not in {"Provider matched", "Manual input verified"}:
-        return "Watchlist / Verify price"
-    return "Verified candidate / Playable value"
+    return "Research only"
 
 
 def public_action_label(row: Mapping[str, Any]) -> str:

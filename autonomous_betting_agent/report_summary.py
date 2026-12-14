@@ -1,5 +1,6 @@
 from collections import Counter
 from dataclasses import dataclass
+import math
 from typing import Any, Iterable, Mapping, Sequence
 
 import pandas as pd
@@ -28,7 +29,7 @@ SAFETY_NOTES = (
 )
 
 STATUS_COLUMNS = (
-    "advisory_status", "report_summary_status", "official_status_label",
+    "advisory_status", "official_status_label", "report_verification_class",
     "official_publish_status", "publish_status", "report_lane", "report_lane_v2",
     "recommended_action", "consumer_action", "public_action", "learning_status",
 )
@@ -75,11 +76,11 @@ FRESH_SLATE_COLUMNS = (
     "schema_mapper_ready_for_advisory_pipeline",
 )
 
-_PLAYABLE_MARKERS = ("playable", "best play", "official +ev", "official ev", "publish ready", "client ready", "green")
+_PLAYABLE_MARKERS = ("playable", "best play", "official +ev", "official ev", "publish ready", "green")
 _WATCHLIST_MARKERS = ("watchlist", "price watch", "watch", "monitor", "seguimiento")
 _PREDICTION_ONLY_MARKERS = ("prediction only", "prediction-only", "research", "learning", "analysis only", "informational", "not official")
-_BLOCKED_MARKERS = ("blocked", "no play", "removed", "do not play", "not playable", "red flag", "unsafe", "missing")
-_TRUE_VALUES = {"1", "true", "yes", "y", "ready", "published", "pass", "passed", "complete", "completed"}
+_BLOCKED_MARKERS = ("blocked", "no play", "no bet", "audit only", "removed", "do not play", "not playable", "unplayable", "red flag", "unsafe", "missing")
+_TRUE_VALUES = {"1", "1.0", "true", "yes", "y", "ready", "published", "pass", "passed", "complete", "completed"}
 _FALSE_VALUES = {"0", "false", "no", "n", "", "none", "nan", "null", "nat"}
 
 
@@ -107,13 +108,12 @@ def _truthy(value: Any) -> bool:
 
 
 def _to_float(value: Any) -> float | None:
-    text = _text(value)
-    if not text:
-        return None
+    text = str(value).strip()
     try:
-        return float(text.replace("%", "").replace(",", ""))
-    except (TypeError, ValueError):
+        number = float(text[:-1]) / 100 if text.endswith("%") else float(text)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return number if math.isfinite(number) else None
 
 
 def _first_present(row: Mapping[str, Any], columns: Sequence[str]) -> str:
@@ -129,7 +129,7 @@ def _row_text(row: Mapping[str, Any], columns: Sequence[str]) -> str:
 
 
 def _has_marker(row: Mapping[str, Any], columns: Sequence[str], markers: Sequence[str]) -> bool:
-    text = _row_text(row, columns).lower()
+    text = _row_text(row, columns).lower().replace("_", " ")
     return any(marker in text for marker in markers)
 
 
@@ -167,12 +167,20 @@ def _count_values(rows: Iterable[Mapping[str, Any]], columns: Sequence[str], lim
 
 
 def _event_key(row: Mapping[str, Any]) -> str:
-    return _first_present(row, ("public_event", "event", "event_name", "matchup", "game", "fixture"))
+    event_id = _first_present(row, ("event_id", "provider_event_id", "game_id", "fixture_id"))
+    if event_id:
+        return "id:" + event_id
+    label = _first_present(row, ("public_event", "event", "event_name", "matchup", "game", "fixture"))
+    return " ".join(label.casefold().split())
 
 
 def _is_playable(row: Mapping[str, Any]) -> bool:
-    if _truthy(row.get("official_publish_ready")) or _truthy(row.get("publish_ready")) or _truthy(row.get("client_report_ready")):
-        return True
+    if _is_blocked(row) or _is_watchlist(row) or _is_prediction_only(row):
+        return False
+    for column in ("official_publish_ready", "publish_ready"):
+        value = row.get(column)
+        if str(value).strip().lower() not in {"", "none", "nan", "null", "<na>"}:
+            return _truthy(value)
     return _has_marker(row, STATUS_COLUMNS, _PLAYABLE_MARKERS)
 
 
@@ -185,7 +193,7 @@ def _is_prediction_only(row: Mapping[str, Any]) -> bool:
 
 
 def _is_blocked(row: Mapping[str, Any]) -> bool:
-    if _truthy(row.get("tennis_blocked")) or _truthy(row.get("blocked")):
+    if any(_truthy(row.get(key)) for key in ("tennis_blocked", "blocked", "report_accounting_quarantined")):
         return True
     if _row_text(row, BLOCKER_COLUMNS):
         return True
@@ -251,7 +259,7 @@ def _clv_summary(rows: list[Mapping[str, Any]]) -> str:
                 values.append(value)
                 break
     if values:
-        avg = sum(values) / len(values)
+        avg = math.fsum(value / len(values) for value in values)
         return f"manual/available CLV values on {len(values)} rows; average={avg:.3f}; statuses: {statuses}"
     if statuses != "none":
         return statuses
@@ -295,7 +303,7 @@ def build_report_summary_table(frame: pd.DataFrame | Sequence[Mapping[str, Any]]
     return {
         "report_summary_status": _status_from_counts(row_count, playable, watchlist, blocked),
         "report_summary_rows": row_count,
-        "report_summary_unique_events": len(event_keys) if event_keys else row_count,
+        "report_summary_unique_events": len(event_keys),
         "report_summary_playable_count": int(playable),
         "report_summary_watchlist_count": int(watchlist),
         "report_summary_prediction_only_count": int(prediction_only),
@@ -336,6 +344,7 @@ def render_report_summary_markdown(table: Mapping[str, Any]) -> str:
         f"- Status: {table.get('report_summary_status')}",
         f"- Rows: {table.get('report_summary_rows')} | Unique events: {table.get('report_summary_unique_events')}",
         f"- Playable: {table.get('report_summary_playable_count')} | Watchlist: {table.get('report_summary_watchlist_count')} | Prediction-only: {table.get('report_summary_prediction_only_count')} | Blocked: {table.get('report_summary_blocked_count')}",
+        "- Blocked rows can also appear in watchlist or prediction-only counts.",
         "", "## Fresh Slate Readiness Summary", f"- {table.get('fresh_slate_readiness_summary')}",
         "", "## Advisory Status Counts", f"- {table.get('advisory_status_counts')}",
         "", "## Threshold Summary", f"- {table.get('threshold_summary')}",
