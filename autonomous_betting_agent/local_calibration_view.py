@@ -9,18 +9,9 @@ import streamlit as st
 
 from .forecast_report import LEDGERS, REASONS, accuracy_sections, render_accuracy_html
 from .forecast_settlement import can_settle, settle_forecast
-from .local_access import local_access_required
+from .local_access import authenticated_admin
 from .local_calibration_review import review_calibration
 from .storage import LocalStorage
-
-
-def _authenticated_admin() -> bool:
-    # Legacy local mode defaults to an open admin profile. Do not grant it writes.
-    if local_access_required():
-        session = st.session_state.get("aba_local_access_session")
-        return isinstance(session, dict) and session.get("active") is True and session.get("role") == "admin"
-    from owner_auth import SESSION_COOKIE, owner_session_active
-    return owner_session_active(st.context.cookies.get(SESSION_COOKIE, ""))
 
 
 def _render_settlement(rows: Sequence[Mapping[str, Any]], report: dict, store: LocalStorage, t) -> None:
@@ -39,7 +30,7 @@ def _render_settlement(rows: Sequence[Mapping[str, Any]], report: dict, store: L
         st.info(t("Recording a final result requires local SQLite storage.",
                   "Para registrar el resultado final se necesita almacenamiento local SQLite."))
         return
-    if not _authenticated_admin():
+    if not authenticated_admin(st):
         st.info(t("Sign in as an administrator to record a final result.",
                   "Inicia sesión como administrador para registrar el resultado final."))
         return
@@ -88,7 +79,7 @@ def _render_settlement(rows: Sequence[Mapping[str, Any]], report: dict, store: L
                          "Selecciona un resultado y confirma que lo verificaste."))
             return
         try:
-            saved = _authenticated_admin() and settle_forecast(
+            saved = authenticated_admin(st) and settle_forecast(
                 store, selected, grade, source_name=source, source_url=url, confirmed=confirmed,
             )
         except ValueError:

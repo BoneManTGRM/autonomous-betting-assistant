@@ -1,24 +1,33 @@
 from __future__ import annotations
 
+import builtins
 import os
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 import pandas as pd
 
+from .api_registry_runtime_patch import BALLDONTLIE_SECRET_NAMES
 from .commercial_platform_tools import DEFAULT_LEDGER_PATH, load_persistent_ledger, proof_audit_summary
 from .live_odds import looks_like_placeholder_key
+from .magazine_api_sources import API_SECRET_DEFS
+from .sidebar_nav import CORE_TOOLS
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CORE_PAGES = [
-    'pages/scanner_pro.py',
-    'pages/pro_predictor.py',
+    *(path for _, _, path in CORE_TOOLS),
+    'pages/live_scanner.py',
     'pages/what_are_the_odds.py',
-    'pages/odds_lock_pro.py',
     'pages/public_proof_dashboard.py',
-    'pages/learn_memory.py',
+    'pages/learn_memory_safe.py',
+    'pages/subscriber_intelligence.py',
+    'pages/subscriber_ledger.py',
+    'pages/subscriber_export_center.py',
+    'pages/local_calibration_dashboard.py',
 ]
 OPTIONAL_PAGES = [
+    'pages/pro_predictor.py',
+    'pages/learn_memory.py',
     'pages/00_start_here.py',
     'pages/01_tool_command_center.py',
     'pages/02_daily_operator_checklist.py',
@@ -27,16 +36,20 @@ OPTIONAL_PAGES = [
     'pages/language_settings.py',
     'pages/reset_data.py',
     'pages/deployment_health.py',
-    'pages/auto_result_grading.py',
+    'pages/auto_result_grader.py',
     'pages/daily_workflow.py',
     'pages/buyer_demo_mode.py',
     'pages/monthly_license_readiness.py',
 ]
 KEY_GROUPS = {
-    'Odds data': ['THE_ODDS_API_KEY', 'ODDS_API_KEY'],
-    'Sports context': ['SPORTSDATAIO_API_KEY'],
-    'Weather context': ['WEATHERAPI_KEY', 'WEATHER_API_KEY'],
-    'Repository save': ['GITHUB_TOKEN', 'GH_TOKEN'],
+    'Odds data': API_SECRET_DEFS['Odds API'],
+    'SportsDataIO': API_SECRET_DEFS['SportsDataIO'],
+    'BallDontLie (BDL)': BALLDONTLIE_SECRET_NAMES,
+    'WeatherAPI': API_SECRET_DEFS['WeatherAPI'],
+    'API-Football': API_SECRET_DEFS['API-Football'],
+    'NewsAPI': API_SECRET_DEFS['NewsAPI'],
+    'Perplexity': API_SECRET_DEFS['Perplexity'],
+    'Repository save': ('GITHUB_PROOF_TOKEN', 'PROOF_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN'),
 }
 
 
@@ -49,20 +62,39 @@ def secret_status(value: Any) -> str:
     return 'configured'
 
 
-def _configured(names: list[str], getter: Callable[[str], Any] | None = None) -> tuple[str, str]:
+def _runtime_value(name: str) -> Any:
+    # Streamlit Cloud may load the app without the optional sitecustomize bridge.
+    bridge = getattr(builtins, 'get_secret', None)
+    if callable(bridge):
+        try:
+            value = bridge(name)
+            if value:
+                return value
+        except Exception:
+            pass
+    try:
+        import streamlit as st
+        return st.secrets.get(name, '')
+    except Exception:
+        return ''
+
+
+def _configured(names: Sequence[str], getter: Callable[[str], Any] | None = None) -> tuple[str, str]:
+    # Only return a fixed alias and a status. Never put values or exceptions in the UI.
+    lookup = _runtime_value if getter is None else getter
     for name in names:
-        value = ''
-        if getter is not None:
-            try:
-                value = str(getter(name) or '').strip()
-            except Exception:
-                value = ''
-        if not value:
-            value = os.getenv(name, '').strip()
-        status = secret_status(value)
+        try:
+            value = str(lookup(name) or '').strip()
+        except Exception:
+            value = ''
+        status = secret_status(value or os.getenv(name, ''))
         if status != 'missing':
             return name, status
     return names[0], 'missing'
+
+
+def balldontlie_key_status() -> str:
+    return _configured(BALLDONTLIE_SECRET_NAMES)[1]
 
 
 def api_status_frame(getter: Callable[[str], Any] | None = None) -> pd.DataFrame:
@@ -76,7 +108,7 @@ def api_status_frame(getter: Callable[[str], Any] | None = None) -> pd.DataFrame
 def file_status_frame(root: Path = REPO_ROOT) -> pd.DataFrame:
     rows = []
     for path in CORE_PAGES + OPTIONAL_PAGES:
-        rows.append({'path': path, 'status': 'present' if (root / path).exists() else 'missing', 'core': path in CORE_PAGES})
+        rows.append({'path': path, 'status': 'present' if (root / path).is_file() else 'missing', 'core': path in CORE_PAGES})
     return pd.DataFrame(rows)
 
 
@@ -96,7 +128,12 @@ def deployment_summary(getter: Callable[[str], Any] | None = None, root: Path = 
     api = api_status_frame(getter)
     files = file_status_frame(root)
     ledger = ledger_status(ledger_path)
-    missing_core = int(files[(files['core'] == True) & (files['status'] != 'present')].shape[0])
+    return summarize_checks(api, files, ledger)
+
+
+def summarize_checks(api: pd.DataFrame, files: pd.DataFrame, ledger: Mapping[str, Any]) -> dict[str, Any]:
+    """Score the same local snapshot displayed on the page without repeating reads."""
+    missing_core = int((files['core'] & files['status'].ne('present')).sum())
     odds_status = str(api.loc[api['component'].eq('Odds data'), 'status'].iloc[0]) if not api.empty else 'missing'
     score = 100
     if odds_status != 'configured':
@@ -109,20 +146,24 @@ def deployment_summary(getter: Callable[[str], Any] | None = None, root: Path = 
     return {'deployment_status': status, 'deployment_score': score, 'odds_data_status': odds_status, 'missing_core_pages': missing_core, **ledger}
 
 
-def action_items(summary: Mapping[str, Any]) -> list[str]:
+def action_items(summary: Mapping[str, Any], language: str = 'en') -> list[str]:
     items = []
+    es = language == 'es'
     if summary.get('odds_data_status') != 'configured':
-        items.append('Add the real odds-data key in Streamlit secrets before running live scans.')
+        items.append('Configura la clave de cuotas en los secretos de Streamlit antes de consultar cuotas en vivo.'
+                     if es else 'Set the odds key in Streamlit secrets before scanning live prices.')
     if int(summary.get('missing_core_pages', 0)) > 0:
-        items.append('Restore missing core pages.')
+        items.append('Restaura las páginas principales que faltan.' if es else 'Restore missing core pages.')
     if int(summary.get('hash_mismatch', 0)) > 0:
-        items.append('Review proof hash mismatches in the proof audit tab.')
-    if int(summary.get('locked_rows', 0)) == 0:
-        items.append('Create and save locked proof rows.')
-    elif int(summary.get('locked_rows', 0)) < 25:
-        items.append('Keep collecting future-only locked proof rows before charging monthly clients.')
-    if float(summary.get('proof_quality_score', 0.0) or 0.0) < 90 and int(summary.get('locked_rows', 0)) > 0:
-        items.append('Improve proof quality before using the dashboard in a paid client pitch.')
+        items.append('Revisa las discrepancias de hash en la auditoría.'
+                     if es else 'Review hash mismatches in the proof audit.')
+    if not summary.get('locked_rows'):
+        items.append('El CSV local no contiene registros bloqueados. Guarda los pronósticos antes de cada evento.'
+                     if es else 'The local CSV has no locked rows. Lock forecasts before each event.')
+    elif summary.get('needs_review') or float(summary.get('proof_quality_score') or 0) < 90:
+        items.append('Revisa los registros señalados antes de evaluar los resultados.'
+                     if es else 'Review flagged locks before evaluating results.')
     if not items:
-        items.append('Deployment looks ready for the no-password daily workflow and monthly-license review.')
+        items.append('Verifica el acceso a los proveedores antes de usar datos en vivo.'
+                     if es else 'Verify provider access before using live data.')
     return items
