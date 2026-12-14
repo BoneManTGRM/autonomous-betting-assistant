@@ -77,7 +77,10 @@ def normalized_mapping(row: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def first_value(row: Mapping[str, Any], aliases: tuple[str, ...]) -> Any:
-    normalized = normalized_mapping(row)
+    return _first_value(normalized_mapping(row), aliases)
+
+
+def _first_value(normalized: Mapping[str, Any], aliases: tuple[str, ...]) -> Any:
     for alias in aliases:
         value = normalized.get(clean_key(alias))
         if safe_text(value):
@@ -94,7 +97,10 @@ def numeric_value(row: Mapping[str, Any], canonical_name: str) -> float | None:
 
 
 def probability_value(row: Mapping[str, Any], canonical_name: str = 'model_probability') -> float | None:
-    value = numeric_value(row, canonical_name)
+    return _probability(numeric_value(row, canonical_name))
+
+
+def _probability(value: float | None) -> float | None:
     if value is None:
         return None
     if 1.0 < value <= 100.0:
@@ -102,8 +108,7 @@ def probability_value(row: Mapping[str, Any], canonical_name: str = 'model_proba
     return value if 0.0 < value < 1.0 else None
 
 
-def _mapped_status_values(row: Mapping[str, Any]) -> list[str]:
-    normalized = normalized_mapping(row)
+def _mapped_status_values(normalized: Mapping[str, Any]) -> list[str]:
     statuses: list[str] = []
     for alias in ALIASES['result_status']:
         raw = safe_text(normalized.get(clean_key(alias))).lower()
@@ -113,7 +118,10 @@ def _mapped_status_values(row: Mapping[str, Any]) -> list[str]:
 
 
 def has_void_label(row: Mapping[str, Any]) -> bool:
-    normalized = normalized_mapping(row)
+    return _has_void_label(normalized_mapping(row))
+
+
+def _has_void_label(normalized: Mapping[str, Any]) -> bool:
     for alias in ALIASES['result_status'] + ALIASES['final_score']:
         value = safe_text(normalized.get(clean_key(alias))).lower()
         if not value:
@@ -125,8 +133,12 @@ def has_void_label(row: Mapping[str, Any]) -> bool:
 
 
 def result_status(row: Mapping[str, Any]) -> str:
-    statuses = _mapped_status_values(row)
-    if has_void_label(row):
+    return _result_status(normalized_mapping(row))
+
+
+def _result_status(normalized: Mapping[str, Any]) -> str:
+    statuses = _mapped_status_values(normalized)
+    if _has_void_label(normalized):
         return 'void'
     for status in statuses:
         if status in {'win', 'loss'}:
@@ -134,25 +146,28 @@ def result_status(row: Mapping[str, Any]) -> str:
     for status in statuses:
         if status and status not in PENDING_RESULT_STATUSES:
             return status
-    pick = first_text(row, 'prediction').lower()
-    winner = first_text(row, 'winner').lower()
+    pick = safe_text(_first_value(normalized, ALIASES['prediction'])).lower()
+    winner = safe_text(_first_value(normalized, ALIASES['winner'])).lower()
     if pick and winner:
         return 'win' if pick == winner else 'loss'
     return 'pending' if statuses else ''
 
 
 def normalize_row(row: Mapping[str, Any]) -> dict[str, Any]:
-    out = {name: first_text(row, name) for name in ALIASES}
-    prob = probability_value(row, 'model_probability')
+    # A per-call snapshot preserves last-key-wins collisions and sees edits on the next call.
+    normalized = normalized_mapping(row)
+    values = {name: _first_value(normalized, aliases) for name, aliases in ALIASES.items()}
+    out = {name: safe_text(value) for name, value in values.items()}
+    prob = _probability(parse_float(values['model_probability']))
     if prob is not None:
         out['model_probability'] = round(prob, 6)
     for field in ('decimal_price', 'api_coverage_score', 'books', 'agent_score', 'scanner_strength_score', 'model_edge', 'computed_ev_decimal', 'closing_decimal_price', '_robust_decimal_price', '_robust_expected_value', '_robust_profit_at_80_percent', '_price_range_risk', 'recommended_stake_units', 'stake_units'):
-        value = numeric_value(row, field)
+        value = parse_float(values[field])
         if value is not None:
             if field == 'api_coverage_score' and value > 1.0:
                 value /= 100.0
             out[field] = round(value, 6)
-    out['result_status'] = result_status(row)
+    out['result_status'] = _result_status(normalized)
     return out
 
 

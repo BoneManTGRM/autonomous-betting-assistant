@@ -1,4 +1,6 @@
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Mapping, Sequence
 
 import pandas as pd
@@ -72,7 +74,30 @@ def _json_ready(value: Any) -> Any:
     return value
 
 
+_dashboard_reads: ContextVar[dict[str, pd.DataFrame] | None] = ContextVar("aba_dashboard_reads", default=None)
+
+
+@contextmanager
+def dashboard_ledger_snapshot():
+    """Reuse the converted historical ledger within one read-only page render."""
+    token = _dashboard_reads.set({})
+    try:
+        yield
+    finally:
+        _dashboard_reads.reset(token)
+
+
 def _legacy_performance_frame(workspace_id: str | None = None) -> pd.DataFrame:
+    snapshots = _dashboard_reads.get()
+    if snapshots is None:
+        return _read_legacy_performance_frame(workspace_id)
+    workspace = _workspace(workspace_id)
+    if workspace not in snapshots:
+        snapshots[workspace] = _read_legacy_performance_frame(workspace)
+    return snapshots[workspace].copy(deep=True)
+
+
+def _read_legacy_performance_frame(workspace_id: str | None = None) -> pd.DataFrame:
     """Bridge older Odds Lock proof ledgers into live dashboard workspaces only."""
     if not _allow_legacy_fallback(workspace_id):
         return pd.DataFrame(columns=SCHEMA_FIELDS)
