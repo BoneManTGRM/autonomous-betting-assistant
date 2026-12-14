@@ -19,6 +19,7 @@ from autonomous_betting_agent.dashboard_ui import (
     proof_performance_cards,
     status_cards,
 )
+from autonomous_betting_agent.performance_ledger_service import dashboard_ledger_snapshot
 from autonomous_betting_agent.pick_hold_store import load_first_available, remote_read_budget
 from autonomous_betting_agent.proof_center_control_service import get_dashboard_readiness, get_ledger_health, get_proof_center_status
 from autonomous_betting_agent.sidebar_nav import render_app_sidebar
@@ -308,7 +309,7 @@ st.title(t("title"))
 st.caption(t("caption"))
 
 _previous_handoff = st.session_state.get("dashboard_saved_handoff_rows")
-with remote_read_budget() as remote_reads:
+with remote_read_budget() as remote_reads, dashboard_ledger_snapshot():
     with st.expander(t("input"), expanded=True):
         workspace_input = st.text_input(t("workspace"), value=st.session_state.get("aba_test_window_id", "test_01"))
         workspace_id = normalize_workspace_id(workspace_input)

@@ -83,6 +83,7 @@ TEXT = {
         "feed_json": "App Feed",
         "diagnostics": "Diagnostics",
         "pdf": "Download PDF",
+        "prepare_pdf": "Prepare magazine PDF",
         "magazine_pdf": "Download Magazine PDF",
         "magazine_png": "Download Magazine Report PNG",
         "html": "Download HTML",
@@ -162,6 +163,7 @@ TEXT = {
         "feed_json": "Feed de app",
         "diagnostics": "Diagnostico",
         "pdf": "Descargar PDF",
+        "prepare_pdf": "Preparar PDF de la revista",
         "magazine_pdf": "Descargar PDF revista",
         "magazine_png": "Descargar PNG reporte revista",
         "html": "Descargar HTML",
@@ -477,6 +479,7 @@ with st.expander(t("input"), expanded=True):
         st.warning("Magazine is using saved proof history because no current prediction rows were found. Run Pro Predictor/Odds Lock Pro or upload the newest CSV before exporting.")
 
 if raw.empty:
+    st.session_state.pop("report_studio_prepared_magazine_pdf", None)
     st.warning(t("empty"))
     st.stop()
 
@@ -557,7 +560,40 @@ st.markdown(render_status_dashboard(cards, language=LANG), unsafe_allow_html=Tru
 st.caption(state.context_note)
 safe_workspace = safe_workspace_name(workspace_id)
 report_background_bytes = profile_background_bytes
-magazine_pdf_bytes = magazine_book_export.render_full_magazine_book_pdf(cards_as_rows, background_image=report_background_bytes, report_name=magazine_report_name, language=LANG)
+# The renderer builds two full-resolution images per card and uses Streamlit
+# session state. Keep small previews automatic and render large PDFs only on
+# request, on the script thread, after recalculating the current quote checks.
+pdf_fingerprint = report_book_fingerprint(
+    cards_as_rows, workspace=workspace_id, background=report_background_bytes,
+    source=json.dumps([source_mode_value, source_note, LANG, magazine_report_name, ACTIVE_EXPORT_VERSION]),
+)
+pdf_key = "report_studio_prepared_magazine_pdf"
+if st.session_state.get(pdf_key, {}).get("fingerprint") != pdf_fingerprint:
+    st.session_state.pop(pdf_key, None)
+
+
+def magazine_pdf_download(container, key: str) -> None:
+    cached = st.session_state.get(pdf_key)
+    if not cached:
+        if not cards_as_rows:
+            return
+        if len(cards_as_rows) > 5 and not container.button(
+            t("prepare_pdf"), key=f"{key}_prepare_{pdf_fingerprint}"
+        ):
+            return
+        with st.spinner(t("building_book")):
+            magazine_pdf_bytes = magazine_book_export.render_full_magazine_book_pdf(
+                cards_as_rows, background_image=report_background_bytes, report_name=magazine_report_name, language=LANG,
+            )
+        cached = {"fingerprint": pdf_fingerprint, "pdf": magazine_pdf_bytes}
+        st.session_state[pdf_key] = cached
+    container.download_button(
+        t("magazine_pdf"), data=cached["pdf"],
+        file_name=magazine_book_export.sanitize_image_filename(f"{full_magazine_book_name}_{LANG}_{NO_MARKET_EXPORT_VERSION}", extension="pdf"),
+        mime="application/pdf", key=key, on_click="ignore",
+    )
+
+
 magazine_tab_png = magazine_book_export.render_full_pick_magazine_page_png(cards_as_rows[0], background_image=report_background_bytes, report_name=magazine_report_name, page_number=1, total_pages=len(cards_as_rows), language=LANG) if cards_as_rows else b""
 tabs = st.tabs([t("cards"), t("magazine"), t("copy"), t("audit"), t("proof"), t("exports"), t("images"), t("profile_json"), t("feed_json"), t("diagnostics"), t("publisher")])
 
@@ -565,7 +601,7 @@ with tabs[0]:
     st.markdown(render_premium_card_deck(cards, language=LANG), unsafe_allow_html=True)
 with tabs[1]:
     m1, m2 = st.columns(2)
-    m1.download_button(t("magazine_pdf"), data=magazine_pdf_bytes, file_name=magazine_book_export.sanitize_image_filename(f"{full_magazine_book_name}_{LANG}_{NO_MARKET_EXPORT_VERSION}", extension="pdf"), mime="application/pdf", key="report_studio_magazine_pdf")
+    magazine_pdf_download(m1, "report_studio_magazine_pdf")
     m2.download_button(t("magazine_png"), data=magazine_tab_png, file_name=magazine_book_export.sanitize_image_filename(f"{full_magazine_book_name}_{LANG}_{NO_MARKET_EXPORT_VERSION}_preview", extension="png"), mime="image/png", key="report_studio_magazine_tab_png")
     if magazine_tab_png:
         st.image(magazine_tab_png, caption=t("generated_preview"), use_container_width=True)
@@ -584,7 +620,7 @@ with tabs[4]:
     st.dataframe(localized_dataframe(cards[cols] if cols else cards, LANG), use_container_width=True, hide_index=True)
 with tabs[5]:
     st.download_button(t("pdf"), data=bundle.pdf_bytes, file_name=f"report_{safe_workspace}.pdf", mime="application/pdf", key="report_studio_export_pdf")
-    st.download_button(t("magazine_pdf"), data=magazine_pdf_bytes, file_name=magazine_book_export.sanitize_image_filename(f"{full_magazine_book_name}_{LANG}_{NO_MARKET_EXPORT_VERSION}", extension="pdf"), mime="application/pdf", key="report_studio_export_magazine_pdf")
+    magazine_pdf_download(st, "report_studio_export_magazine_pdf")
     st.download_button(t("html"), data=bundle.html, file_name=f"report_{safe_workspace}.html", mime="text/html", key="report_studio_export_html")
     st.download_button(t("md"), data=bundle.markdown, file_name=f"report_{safe_workspace}.md", mime="text/markdown", key="report_studio_export_md")
     st.download_button(t("copy_download"), data=bundle.whatsapp, file_name=f"whatsapp_copy_{safe_workspace}.txt", mime="text/plain", key="report_studio_export_whatsapp")
