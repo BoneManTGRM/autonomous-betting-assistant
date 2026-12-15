@@ -67,34 +67,34 @@ TEXT = {
         "empty_rows": "No rows yet. Fetch odds, upload CSV, or import JSON first.",
     },
     "es": {
-        "title": "Constructor de Slate de Odds Frescas",
-        "caption": "Construye un slate fresco y envia filas listas.",
+        "title": "Generador de cuotas recientes",
+        "caption": "Compara momios y envía las selecciones que estén listas.",
         "quick_start": "Abre ABA Odds para comparar momios gratis. También puedes importar un CSV de Predictor Pro o activar un proveedor más abajo.",
-        "fetch": "Consulta de momios frescos",
+        "fetch": "Consultar momios actuales",
         "sport_preset": "Deporte",
         "bet_types": "Tipos de apuesta a incluir",
         "fetch_button": "Consultar momios del deporte seleccionado",
-        "missing_key": "ODDS_API_KEY o THE_ODDS_API_KEY no esta configurada en Streamlit secrets.",
-        "advanced_fetch": "Configuracion API avanzada — normalmente dejar cerrado",
+        "missing_key": "ODDS_API_KEY o THE_ODDS_API_KEY no está configurada en Streamlit secrets.",
+        "advanced_fetch": "Configuración avanzada de la API",
         "sport_key": "Clave personalizada The Odds API",
         "regions": "Regiones",
-        "markets": "Texto raw de mercados",
-        "bookmakers": "Filtro bookmaker — opcional",
+        "markets": "Códigos de mercados",
+        "bookmakers": "Filtro por casa de apuestas (opcional)",
         "csv_import": "Importar CSV de Predictor Pro",
         "csv_upload": "Subir CSV de Predictor Pro",
         "csv_loaded": "Filas CSV cargadas y enviadas.",
-        "manual": "Avanzado: importar JSON raw — normalmente omitir",
+        "manual": "Importar respuesta original en JSON (avanzado)",
         "upload": "Subir JSON de una respuesta API",
-        "api_name": "Tipo de payload API",
-        "summary": "Resumen del slate",
+        "api_name": "Proveedor de la respuesta",
+        "summary": "Resumen de selecciones",
         "rows": "Todas las filas generadas",
         "ready": "Filas listas para enviar",
         "missing": "Filas para revisar",
-        "report": "Reporte tecnico — opcional",
+        "report": "Reporte técnico (opcional)",
         "send": "Enviar filas listas",
-        "sent": "Las filas listas fueron copiadas a la siguiente sesion.",
-        "download": "Descargar CSV de slate",
-        "empty_rows": "Aun no hay filas. Consulta momios, sube CSV o importa JSON primero.",
+        "sent": "Se copiaron las selecciones listas al siguiente paso.",
+        "download": "Descargar selecciones en CSV",
+        "empty_rows": "Aún no hay selecciones. Consulta momios o importa un archivo CSV o JSON.",
     },
 }
 
@@ -114,7 +114,10 @@ def csv_link(label: str, frame: pd.DataFrame, filename: str) -> None:
 
 def show_table(title: str, frame: pd.DataFrame) -> None:
     st.subheader(title)
-    st.info(t("empty_rows")) if frame.empty else st.dataframe(display_frame(frame), use_container_width=True, hide_index=True)
+    if frame.empty:
+        st.caption("Sin filas en esta categoría." if LANG == "es" else "No rows in this category.")
+    else:
+        st.dataframe(display_frame(frame), width="stretch", hide_index=True)
 
 
 def get_secret(*names: str) -> str:
@@ -202,8 +205,13 @@ render_odds_desk(LANG)
 rows: list[dict[str, Any]] = []
 
 st.subheader(t("fetch"))
-selected_sport = st.selectbox(t("sport_preset"), list(SPORT_PRESETS.keys()), index=0, key="fosb_sport_preset")
-selected_markets = st.multiselect(t("bet_types"), list(MARKET_LABELS.keys()), default=list(MARKET_LABELS.keys()), key="fosb_market_labels")
+selected_sport = st.selectbox(t("sport_preset"), list(SPORT_PRESETS), index=0, key="fosb_sport_preset",
+                              format_func=lambda s: "Fútbol de Inglaterra (EPL)" if LANG == "es" and s == "EPL Soccer" else s)
+market_names_es = {"h2h": "Ganador", "spreads": "Hándicap", "totals": "Total del partido"}
+selected_markets = st.multiselect(
+    t("bet_types"), list(MARKET_LABELS), default=list(MARKET_LABELS), key="fosb_market_labels",
+    format_func=lambda label: market_names_es[MARKET_LABELS[label]] if LANG == "es" else label,
+)
 defaults = SPORT_PRESETS.get(selected_sport, SPORT_PRESETS["NBA"])
 if st.session_state.get("fosb_last_preset") != selected_sport:
     st.session_state["fosb_custom_sport_key"] = defaults["sport_key"]
@@ -236,7 +244,11 @@ if st.button(t("fetch_button"), type="primary", disabled=not allow_provider) and
             for market in [item.strip() for item in markets.split(",") if item.strip()]:
                 rows.extend(normalize_the_odds_api_events(payload, sport=sport_key, market=market, bookmaker_filter=bookmakers))
             st.session_state["fresh_odds_slate_builder_rows"] = scoped_slate(rows)
-            st.success(f"Fetched rows: {len(rows)}") if rows else st.warning("API returned no usable rows for the selected settings.")
+            if rows:
+                st.success(f"Se obtuvieron {len(rows)} filas." if LANG == "es" else f"Fetched {len(rows)} rows.")
+            else:
+                st.warning("El proveedor no devolvió momios utilizables." if LANG == "es"
+                           else "The provider returned no usable odds for these settings.")
         except Exception:
             st.error("No se pudieron consultar los momios." if LANG == "es" else "Could not fetch odds. Check provider settings.")
 
@@ -252,12 +264,13 @@ with st.expander(t("csv_import"), expanded=True):
             else:
                 rows = _ready_csv_rows(imported)
                 send_forward(rows)
-                st.success(f"{t('csv_loaded')} Rows: {len(rows)}")
+                st.success(f"{t('csv_loaded')} ({len(rows)})")
         except Exception:
             st.error("No se pudo importar el CSV." if LANG == "es" else "Could not import CSV.")
 
 with st.expander(t("manual"), expanded=False):
-    st.caption("Use this only when another tool already gave you a raw API response file.")
+    st.caption("Usa esta opción si ya tienes la respuesta original de una API." if LANG == "es"
+               else "Use this only when another tool already gave you a raw API response file.")
     api_name = st.selectbox(t("api_name"), ["The Odds API", "SportsDataIO"], index=0)
     upload = st.file_uploader(t("upload"), type=["json"], key=f"fosb_upload_{workspace}")
     if upload is not None:
@@ -269,11 +282,16 @@ with st.expander(t("manual"), expanded=False):
 
 rows = rows or session_rows(st.session_state, "fresh_odds_slate_builder_rows", workspace).to_dict("records")
 frame = pd.DataFrame(rows)
+if frame.empty:
+    st.subheader(t("summary"))
+    st.info(t("empty_rows"))
+    st.stop()
+
 summary = slate_builder_summary(rows)
 show_table(t("summary"), summary)
 show_table(t("rows"), frame)
-ready_frame = frame[frame.get("slate_builder_ready_for_advisory_pipeline", pd.Series(dtype=bool)).fillna(False).astype(bool)].copy() if not frame.empty else pd.DataFrame()
-missing_frame = frame[frame.get("slate_builder_missing_fields", pd.Series(dtype=str)).fillna("").astype(str) != ""].copy() if not frame.empty else pd.DataFrame()
+ready_frame = frame[frame.get("slate_builder_ready_for_advisory_pipeline", pd.Series(dtype=bool)).fillna(False).astype(bool)].copy()
+missing_frame = frame[frame.get("slate_builder_missing_fields", pd.Series(dtype=str)).fillna("").astype(str) != ""].copy()
 show_table(t("ready"), ready_frame)
 show_table(t("missing"), missing_frame)
 
