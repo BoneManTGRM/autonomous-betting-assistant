@@ -3,16 +3,17 @@ from __future__ import annotations
 import json
 import math
 import os
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from statistics import mean
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Mapping, Optional
 
 import requests
 
 from .learning import ProbabilityCalibrator
-from .market_quote import MAX_AGE, utc_time
+from .market_quote import MAX_AGE, PRICE_TIMES, TRUE, decimal_odds, number, utc_time
 
 API_HOST = "https://api.the-odds-api.com"
 PLACEHOLDER_KEY_PARTS = ("your_", "placeholder", "example", "test_key", "demo_key", "real_odds_api_key", "api_key_here")
@@ -45,6 +46,7 @@ class OutcomePrice:
     price_timestamp: str = ""
     baseline_timestamp: str = ""
     shadow_probability: Optional[float] = None
+    baseline_components_json: str = ""
 
 
 @dataclass(frozen=True)
@@ -185,16 +187,6 @@ def outcome_overround(event: LiveEventSummary, outcome: OutcomePrice) -> float |
     return margin
 
 
-def _number(value: Any) -> float | None:
-    if isinstance(value, bool):
-        return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return number if math.isfinite(number) else None
-
-
 def _name(value: Any) -> str:
     return " ".join(value.split()) if isinstance(value, str) else ""
 
@@ -203,13 +195,19 @@ def _items(value: Any) -> list | tuple:
     return value if isinstance(value, (list, tuple)) else ()
 
 
-def _book_lines(market: dict, sides: tuple[str, ...]) -> dict[float | None, tuple[float, ...] | None]:
+def _book_lines(market: dict, sides: tuple[str, ...],
+                stamp: datetime | None) -> dict[float | None, tuple[float, ...] | None]:
     """Pair sides inside one market snapshot. A spread is keyed by the home handicap."""
     kind = _name(market["key"])
     names = {side.casefold(): i for i, side in enumerate(sides)}
     lines: dict[float | None, dict[int, float | None]] = {}
     for quote in _items(market.get("outcomes")):
-        if not isinstance(quote, dict) or quote.get("description"):
+        if not isinstance(quote, dict) or quote.get("description") or _unavailable(quote):
+            return {}
+        # Provider markets are atomic observations. A different timestamp on
+        # one side cannot be represented as the same normalized book.
+        if any(k in quote and (stamp is None or utc_time(quote[k]) != stamp)
+               for k in ("last_update", *PRICE_TIMES)):
             return {}
         side = names.get(_name(quote.get("name")).casefold())
         if side is None:
@@ -219,7 +217,7 @@ def _book_lines(market: dict, sides: tuple[str, ...]) -> dict[float | None, tupl
             if quote.get("point") is not None:
                 return {}
         else:
-            point = _number(quote.get("point"))
+            point = number(quote.get("point"))
             if point is None or (kind == "totals" and point < 0):
                 continue
             if kind == "spreads" and side == 1:
@@ -227,7 +225,7 @@ def _book_lines(market: dict, sides: tuple[str, ...]) -> dict[float | None, tupl
             if point == 0:
                 point = 0.0  # Canonicalize negative zero for display and grouping.
         prices = lines.setdefault(point, {})
-        price = _number(quote.get("price"))
+        price = decimal_odds(quote) if "price" in quote else None
         if price is None or price <= 1 or (side in prices and prices[side] != price):
             prices[side] = None
         else:
@@ -252,7 +250,120 @@ def _display_line_name(line: MarketLine) -> str:
     return f"{label}: {line.name} {point}"
 
 
-def _consensus(kind: str, point: float | None, sides: tuple[str, ...],
+def _contract_sides(home: str, away: str) -> dict[str, tuple[str, ...]]:
+    return {"h2h": (home, away, "Draw"), "spreads": (home, away), "totals": ("Over", "Under")}
+
+
+@dataclass(frozen=True)
+class _Snapshot:
+    title: str
+    observed: datetime | None
+    lines: dict[float | None, tuple[float, ...] | None]
+
+
+def _unavailable(record: dict) -> bool:
+    if any(record.get(k) is not None and str(record[k]).strip() for k in ("period", "market_period")):
+        return True
+    return any(_name(record.get(k)).casefold().replace("-", "_").replace(" ", "_") in {
+        "suspended", "closed", "unavailable", "blocked", "cancelled", "canceled",
+        "postponed", "final", "in_progress", "in_play", "live", "settled", "stale", "expired",
+    } for k in ("status", "event_status", "market_status", "price_status")) or any(
+        str(record.get(k)).strip().casefold() in TRUE for k in ("suspended", "closed", "is_live", "in_play", "stale"))
+
+
+def _current_market(snapshots: list[_Snapshot], now: datetime | None) -> _Snapshot | None:
+    """Resolve a book's full market update *before* indexing individual lines.
+
+    A withdrawal or a move from 7.5 to 8.5 retires the former offer. Combining
+    separate observations of opposite sides would manufacture a price pair.
+    """
+    times = {snapshot.observed for snapshot in snapshots}
+    if None in times:
+        if len(times) > 1:
+            return None
+        latest = None
+    else:
+        latest = max(times)
+        if now is not None and not timedelta(0) <= now - latest < MAX_AGE:
+            return None
+    current = [snapshot for snapshot in snapshots if snapshot.observed == latest]
+    first = current[0]
+    return first if all(s == first for s in current[1:]) else None
+
+
+def _market_snapshots(event: dict, sides: dict, now: datetime | None):
+    snapshots = defaultdict(list)
+    aliases = defaultdict(set)
+    books = [b for b in _items(event.get("bookmakers")) if isinstance(b, dict)]
+    for book in books:
+        title, key = _name(book.get("title")), _name(book.get("key"))
+        if title and key:
+            aliases[title.casefold()].add(key.casefold())
+    for book in books:
+        title = _name(book.get("title")) or _name(book.get("key"))
+        if not title:
+            continue
+        key = _name(book.get("key")).casefold()
+        if not key:
+            # A repeated title-only receipt cannot create a second vote for
+            # the same keyed book. Never guess between several provider IDs.
+            candidates = aliases[title.casefold()]
+            if len(candidates) > 1:
+                continue
+            key = next(iter(candidates), title.casefold())
+        for market in _items(book.get("markets")):
+            if not isinstance(market, dict):
+                continue
+            kind = _name(market.get("key"))
+            if kind not in sides:
+                continue
+            stamp = utc_time(market.get("last_update", book.get("last_update")))
+            # Explicit invalid timestamps have no safe ordering. Totally
+            # undated legacy snapshots are retained for research only.
+            missing = "last_update" not in market and "last_update" not in book
+            usable = (stamp or missing) and not (_unavailable(book) or _unavailable(market))
+            lines = _book_lines(market, sides[kind], stamp) if usable else {}
+            snapshots[key, kind].append(_Snapshot(title, stamp, lines))
+    grouped = defaultdict(dict)
+    for (key, kind), versions in snapshots.items():
+        snapshot = _current_market(versions, now)
+        if snapshot:
+            for point, prices in snapshot.lines.items():
+                if prices:
+                    grouped[kind, point][key] = (snapshot, prices)
+    for (kind, point), books in grouped.items():
+        if now is not None and any(s.observed for s, _ in books.values()):
+            books = {k: (s, p) for k, (s, p) in books.items() if s.observed}
+        # Do not pool three-way prices with two-way prices.
+        size = max(len(prices) for _, prices in books.values())
+        selected = {k: (s, p) for k, (s, p) in sorted(books.items()) if len(p) == size}
+        yield kind, point, sides[kind][:size], selected
+
+
+def _line_point(kind: str, point: float | None, side: int) -> float | None:
+    return -point if kind == "spreads" and side == 1 and point else point
+
+
+def _receipt(event: Mapping[str, Any], kind: str, point: float | None, sides: tuple[str, ...],
+             quotes: dict, titles: dict, timestamps: dict) -> str:
+    """Store exact paired prices, sharing contract metadata across all contributors."""
+    return json.dumps({
+        "event_id": _name(event.get("id")), "sport_key": _name(event.get("sport_key")),
+        "event_start_utc": _name(event.get("commence_time")),
+        "home_team": _name(event.get("home_team")), "away_team": _name(event.get("away_team")),
+        "market": kind,
+        "selections": [{"selection": side, "line": _line_point(kind, point, i)}
+                       for i, side in enumerate(sides)],
+        "books": [
+            {"book_key": key, "sportsbook": titles[key],
+             "price_timestamp": timestamps[key].isoformat() if timestamps[key] else "",
+             "decimal_odds": quotes[key]}
+            for key in sorted(quotes)
+        ],
+    }, allow_nan=False, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _consensus(event: Mapping[str, Any], kind: str, point: float | None, sides: tuple[str, ...],
                quotes: dict[str, tuple[float, ...]], titles: dict[str, str],
                timestamps: dict[str, datetime | None]) -> Iterator[tuple[MarketLine, OutcomePrice]]:
     """Remove each book's own margin before averaging, with one vote per book."""
@@ -260,11 +371,12 @@ def _consensus(kind: str, point: float | None, sides: tuple[str, ...],
     totals = {key: math.fsum(probs) for key, probs in implied.items()}
     margin = mean(total - 1 for total in totals.values())
     baseline_time = max(timestamps.values()).isoformat() if all(timestamps.values()) else ""
+    receipt = _receipt(event, kind, point, sides, quotes, titles, timestamps)
     for i, side in enumerate(sides):
         prices = {key: quote[i] for key, quote in quotes.items()}
         best = max(prices, key=prices.get)
         worst = min(prices.values())
-        signed_point = -point if kind == "spreads" and i == 1 and point else point
+        signed_point = _line_point(kind, point, i)
         line = MarketLine(
             market=kind, name=side, point=signed_point, average_price=mean(prices.values()),
             source_count=len(quotes), best_price=prices[best], worst_price=worst,
@@ -279,8 +391,73 @@ def _consensus(kind: str, point: float | None, sides: tuple[str, ...],
             price_range=line.price_range, best_bookmaker=line.best_bookmaker,
             market=kind, point=signed_point, market_overround=margin,
             price_timestamp=timestamps[best].isoformat() if timestamps[best] else "",
-            baseline_timestamp=baseline_time,
+            baseline_timestamp=baseline_time, baseline_components_json=receipt,
         )
+
+
+def baseline_issues(row: Mapping[str, Any], clock: datetime) -> list[str]:
+    """Replay a scanner receipt for the private forward journal.
+
+    This checks arithmetic and chronology only. A matching, locally supplied
+    snapshot is not independent provider authentication.
+    """
+    raw = row.get("baseline_components_json")
+    if not isinstance(raw, str) or not raw:
+        return ["missing_baseline_components"]
+    try:
+        return _replay_baseline(row, clock, json.loads(raw))
+    except (KeyError, TypeError, ValueError, IndexError, OverflowError, RecursionError):
+        return ["invalid_baseline_components"]
+
+
+def _replay_baseline(row: Mapping[str, Any], clock: datetime, receipt: dict) -> list[str]:
+    predicted = utc_time(row.get("prediction_timestamp"))
+    start = utc_time(row.get("event_start_utc"))
+    if not predicted or not start or not predicted <= clock < start:
+        return ["invalid_baseline_clock"]
+    kind, point = row["market_type"], row["line_point"]
+    sides = _contract_sides(_name(row["home_team"]), _name(row["away_team"]))[kind]
+    if kind == "h2h":
+        if point is not None:
+            return ["invalid_baseline_line"]
+        if len(receipt["selections"]) == 2:
+            sides = sides[:2]
+    else:
+        point = number(receipt["selections"][0]["line"])
+        if point is None or (kind == "totals" and point < 0) or number(row["line_point"]) is None:
+            return ["invalid_baseline_line"]
+    quotes, titles, timestamps = {}, {}, {}
+    for book in receipt["books"]:
+        key, title = _name(book["book_key"]).casefold(), _name(book["sportsbook"])
+        if not key or not title or key in quotes:
+            return ["invalid_baseline_book"]
+        stamp = utc_time(book["price_timestamp"])
+        if not stamp or stamp > predicted:
+            return ["missing_or_future_baseline_component"]
+        if clock - stamp > timedelta(minutes=5):
+            return ["stale_baseline_component"]
+        prices = tuple(number(p) for p in book["decimal_odds"])
+        if len(prices) != len(sides) or any(p is None or p <= 1 for p in prices):
+            return ["invalid_baseline_prices"]
+        quotes[key], titles[key], timestamps[key] = prices, title, stamp
+    if not quotes:
+        return ["missing_baseline_components"]
+    event = {"id": row["event_id"], "sport_key": row["sport_key"], "commence_time": row["event_start_utc"],
+             "home_team": row["home_team"], "away_team": row["away_team"]}
+    for _, item in _consensus(event, kind, point, sides, quotes, titles, timestamps):
+        # Scanner receipts are canonical, including paired sides, signed lines,
+        # book identities and timestamps. Extra fields or duplicate keys fail.
+        if item.baseline_components_json != row["baseline_components_json"]:
+            return ["baseline_contract_mismatch"]
+        if item.name == row["prediction"] and item.point == row["line_point"]:
+            if (item.normalized_probability != row["baseline_probability"]
+                    or item.baseline_timestamp != row["baseline_timestamp"]):
+                return ["baseline_probability_or_time_mismatch"]
+            if (item.best_price != row["decimal_price"] or item.best_bookmaker != row["bookmaker"]
+                    or item.price_timestamp != row["price_timestamp"]):
+                return ["baseline_best_offer_mismatch"]
+            return []
+    return ["baseline_selection_mismatch"]
 
 
 def summarize_event(event: Dict[str, Any], *, now: datetime | None = None) -> Optional[LiveEventSummary]:
@@ -289,6 +466,8 @@ def summarize_event(event: Dict[str, Any], *, now: datetime | None = None) -> Op
         return None
     if not is_three_api_supported_sport(event.get("sport_key", ""), event.get("sport_title", "")):
         return None
+    if _unavailable(event):
+        return None
     if now is not None:
         start = utc_time(event.get("commence_time"))
         if not start or start <= now or not _name(event.get("id")) or event.get("completed"):
@@ -296,59 +475,16 @@ def summarize_event(event: Dict[str, Any], *, now: datetime | None = None) -> Op
     home, away = _name(event.get("home_team")), _name(event.get("away_team"))
     if not home or not away or home.casefold() == away.casefold():
         return None
-    sides = {"h2h": (home, away, "Draw"), "spreads": (home, away), "totals": ("Over", "Under")}
-    titles: dict[str, str] = {}
-    grouped: dict[tuple[str, float | None], dict[str, tuple[float, ...] | None]] = {}
-    observed: dict[tuple[str, float | None], dict[str, datetime | None]] = {}
-    for book in _items(event.get("bookmakers")):
-        if not isinstance(book, dict):
-            continue
-        title = _name(book.get("title")) or _name(book.get("key"))
-        key = (_name(book.get("key")) or title).casefold()
-        if not key:
-            continue
-        titles[key] = title
-        for market in _items(book.get("markets")):
-            if not isinstance(market, dict):
-                continue
-            kind = _name(market.get("key"))
-            if kind not in sides:
-                continue
-            timestamp = market.get("last_update", book.get("last_update"))
-            stamp = utc_time(timestamp)
-            # A present but invalid time is never a usable observation. Missing
-            # timestamps are supported only for undated research snapshots.
-            if now is not None and (timestamp is not None and not stamp
-                                    or stamp and not timedelta(0) <= now - stamp < MAX_AGE):
-                continue
-            for point, prices in _book_lines(market, sides[kind]).items():
-                by_book = grouped.setdefault((kind, point), {})
-                times = observed.setdefault((kind, point), {})
-                if key in times and stamp != times[key] and stamp and times[key]:
-                    if stamp > times[key]:
-                        times[key], by_book[key] = stamp, prices
-                    continue
-                times[key] = stamp if key not in times or times[key] else None
-                # Conflicting snapshots have no reliable ordering. Discard both.
-                if key in by_book and by_book[key] != prices:
-                    by_book[key] = None
-                else:
-                    by_book[key] = prices
-
+    sides = _contract_sides(home, away)
     h2h: list[OutcomePrice] = []
     lines: list[tuple[MarketLine, OutcomePrice]] = []
     sources: set[str] = set()
-    for (kind, point), by_book in grouped.items():
-        times = observed[kind, point]
-        if now is not None and any(times.values()):
-            by_book = {k: prices for k, prices in by_book.items() if times[k]}
-        # Where a complete draw market exists, two-way quotes are not comparable.
-        size = max((len(prices) for prices in by_book.values() if prices), default=0)
-        quotes = {key: prices for key, prices in sorted(by_book.items()) if prices and len(prices) == size}
-        if not quotes:
-            continue
+    for kind, point, participants, books in _market_snapshots(event, sides, now):
+        quotes = {key: prices for key, (_, prices) in books.items()}
+        times = {key: s.observed for key, (s, _) in books.items()}
+        titles = {key: s.title for key, (s, _) in books.items()}
         sources.update(quotes)
-        for line, outcome in _consensus(kind, point, sides[kind][:size], quotes, titles, {key: times[key] for key in quotes}):
+        for line, outcome in _consensus(event, kind, point, participants, quotes, titles, times):
             if kind == "h2h":
                 h2h.append(outcome)
             else:
@@ -422,22 +558,26 @@ def scan_market(
     calibrator = _load_calibrator(learned_state_path)
     summaries: List[LiveEventSummary] = []
     as_of = now or datetime.now(timezone.utc)
-    fixtures: dict[str, dict | None] = {}
+    fixtures = defaultdict(list)
     for event in events:
         if not isinstance(event, dict) or event.get("sport_key") != sport_key:
             continue
         key = _name(event.get("id")).casefold()
         # Conflicting versions of a fixture must not count as independent
         # observations, nor can their books be safely spliced together.
-        fixtures[key] = event if key not in fixtures or fixtures[key] == event else None
-    for event in fixtures.values():
+        fixtures[key].append(event)
+    for versions in fixtures.values():
         if len(summaries) >= max_events:
             break
-        if event is None:
+        first = versions[0]
+        summary = summarize_event(first, now=as_of)
+        if summary is None:
             continue
-        summary = summarize_event(event, now=as_of)
-        if summary is not None:
-            if calibrator is not None and calibrator.events_trained > 0:
-                summary = _apply_calibration(summary, calibrator)
-            summaries.append(summary)
+        # Compare the canonical receipts so that wire ordering alone does not
+        # invalidate an otherwise exact replay of the same event.
+        if any(other != first and summarize_event(other, now=as_of) != summary for other in versions[1:]):
+            continue
+        if calibrator is not None and calibrator.events_trained > 0:
+            summary = _apply_calibration(summary, calibrator)
+        summaries.append(summary)
     return summaries
