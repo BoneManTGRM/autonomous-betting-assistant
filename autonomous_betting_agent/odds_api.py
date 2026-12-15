@@ -6,8 +6,25 @@ from pathlib import Path
 from typing import Any, Mapping
 
 
+def is_research_projection(payload: Any) -> bool:
+    """Check the export envelope and its v4 records before dropping metadata."""
+    if isinstance(payload, list):
+        return any(is_research_projection(row) for row in payload)
+    if not isinstance(payload, Mapping):
+        return False
+    if (str(payload.get("research_only")).strip().casefold() in {"true", "1", "yes"}
+            or str(payload.get("actionable")).strip().casefold() in {"false", "0", "no"}):
+        return True
+    for field in ("source", "odds_source", "schema", "format"):
+        marker = str(payload.get(field, "")).strip().casefold().replace("-", "_")
+        if marker == "aba_odds_v1" or marker.startswith("aba_odds_v1_"):
+            return True
+    return any(is_research_projection(payload[k]) for k in
+               ("data", "events", "bookmakers", "markets", "outcomes") if k in payload)
+
+
 def odds_api_payload_to_rows(payload: Any, *, source: str = "odds_api") -> list[dict[str, Any]]:
-    if not isinstance(payload, list):
+    if not isinstance(payload, list) or is_research_projection(payload):
         return []
     rows: list[dict[str, Any]] = []
     for event in payload:

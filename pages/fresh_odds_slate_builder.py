@@ -18,6 +18,7 @@ from autonomous_betting_agent.fresh_odds_slate_builder import (
     slate_builder_report_section,
     slate_builder_summary,
 )
+from autonomous_betting_agent.odds_api import is_research_projection
 from autonomous_betting_agent.pick_hold_store import save_held_rows
 from autonomous_betting_agent.sidebar_nav import render_app_sidebar
 from autonomous_betting_agent.ui_i18n import localize_dataframe
@@ -273,12 +274,22 @@ with st.expander(t("manual"), expanded=False):
                else "Use this only when another tool already gave you a raw API response file.")
     api_name = st.selectbox(t("api_name"), ["The Odds API", "SportsDataIO"], index=0)
     upload = st.file_uploader(t("upload"), type=["json"], key=f"fosb_upload_{workspace}")
-    if upload is not None:
-        try:
-            rows = build_slate_rows_from_payload(api_name, _load_json_upload(upload), sport="", market="")
-            st.session_state["fresh_odds_slate_builder_rows"] = scoped_slate(rows)
-        except Exception:
-            st.error("No se pudo importar el JSON." if LANG == "es" else "Could not import JSON.")
+
+if upload is not None:
+    # A rejected upload must not leave a previous slate available to send.
+    st.session_state.pop("fresh_odds_slate_builder_rows", None)
+    try:
+        payload = _load_json_upload(upload)
+        if is_research_projection(payload):
+            st.warning("Este archivo es solo para investigación. Sube el JSON original del proveedor."
+                       if LANG == "es" else
+                       "This file is for research only. Upload the original provider JSON.")
+            st.stop()
+        rows = build_slate_rows_from_payload(api_name, payload, sport="", market="")
+        st.session_state["fresh_odds_slate_builder_rows"] = scoped_slate(rows)
+    except Exception:
+        st.error("No se pudo importar el JSON." if LANG == "es" else "Could not import JSON.")
+        st.stop()
 
 rows = rows or session_rows(st.session_state, "fresh_odds_slate_builder_rows", workspace).to_dict("records")
 frame = pd.DataFrame(rows)

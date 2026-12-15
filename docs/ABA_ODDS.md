@@ -41,7 +41,7 @@ kill "$server_pid"
 unset ABA_ODDS_TOKEN
 ```
 
-The server accepts only local HTTP requests with the expected Host header and bearer token. No browser Origin, compression, chunked uploads or public proxy. Never expose this single-user service to the internet. Use a regular file and replace it atomically. Each GET reads the configured snapshot again and applies the current clock. A missing or invalid configured file returns 503 with no cached fallback. Omit both file arguments to use POST alone.
+The server accepts only local HTTP requests with the expected Host header and the local token. No browser Origin, compression, chunked uploads or public proxy. Never expose this single-user service to the internet. Use a regular file and replace it atomically. Each GET reads the configured snapshot again and applies the current clock. A missing or invalid configured file returns 503 with no cached fallback. Omit both file arguments to use POST alone.
 
 | Method and path | Result |
 | --- | --- |
@@ -72,3 +72,57 @@ Use exact team names for h2h and spreads, plus Draw for soccer h2h. For totals u
 For each book, ABA sums reciprocal prices and divides each reciprocal by that sum. It averages those normalized probabilities across complete books for the same line. Outcomes align with the prices array in each book. The best quote is shown separately, with its raw implied probability. For whole-number lines the comparison is conditional on no push. Market percentages are descriptive. A user-supplied time cannot verify a price or establish a predictive edge.
 
 A newer observation replaces the entire market at that book. An incomplete, withdrawn or conflicting update cannot restore older prices. A market timestamp takes precedence over a book timestamp. Recent means observed before kickoff, at most the comparison time and under 15 minutes old. Expiry is ABA's cutoff at the earlier of kickoff and 15 minutes after observation. The actual quote can change sooner. Undated prices never join dated ones on the same line. Exclusion counts cover different levels such as books and events and should not be added as a count of games.
+
+## Private v4 queries and history
+
+ABA supports a subset of [The Odds API's public v4 routes](https://the-odds-api.com/liveapi/guides/v4/). This local service reads your own authorized files. Its IDs, coverage and response extensions are specific to ABA. The [v4 OpenAPI contract](aba-odds-v4.openapi.json) describes the supported operations. Existing v1 clients can keep using the original endpoints.
+
+### Save a snapshot
+
+Use the same private archive directory each time you want to save a new complete comparison. Run the following from the installed project or extracted kit. It exits after one capture. No server or token is needed for this local command.
+
+```bash
+python -m autonomous_betting_agent.odds_server --capture \
+    --archive "$HOME/.aba-odds-history" \
+    --file "$HOME/aba-quotes.csv" --format quotes_csv
+```
+
+Save the printed UTC timestamp and digest. The command sets capture time from the computer clock. It never assigns that time to an undated price. The directory must be private and outside the project and any Git checkout. ABA creates it if needed. On POSIX its permissions must be 0700. Restrict access to your own account on Windows. Each new capture replaces the full set seen by subsequent historical queries. Capture one complete slate per archive, including any withdrawals. A valid empty comparison supersedes earlier offers.
+
+The files contain normalized prices, so keep them private. The index and SHA-256 chain help detect damage. They cannot prove when a book offered a price or prevent replacement of the whole archive. Back up the entire directory while no process is writing. Restore it together from a trusted backup if a partial write or damaged file prevents access. Do not remove individual snapshots to make an older price reappear.
+
+### Read prices
+
+Use the local token setup above, then start the server with both sources. The current file and the archive are independent. The HTTP service cannot write to the archive.
+
+```bash
+python -m autonomous_betting_agent.odds_server --archive "$HOME/.aba-odds-history" \
+    --file "$HOME/aba-quotes.csv" --format quotes_csv
+```
+
+All routes require the local bearer token. On v4 only, a client may instead supply the same local token in the `x-api-key` header. Do not use both headers, a key in the URL, or a provider key. Use only **http://127.0.0.1:8717**. Do not publish or proxy this service.
+
+| GET path | What it returns |
+| --- | --- |
+| `/v4/sports` | Sport keys and titles found in the accepted pregame data |
+| `/v4/sports/{sport}/events` | Fixture details without prices |
+| `/v4/sports/{sport}/odds` | Events with prices grouped by book, market and outcome |
+| `/v4/sports/{sport}/events/{id}/odds` | One event with matching prices, or 404 |
+| `/v4/historical/sports/{sport}/events` | Events in the last capture at or before the required date |
+| `/v4/historical/sports/{sport}/odds` | Prices from that capture |
+| `/v4/historical/sports/{sport}/events/{id}/odds` | One event from that capture |
+
+For example, use the GET client above with these paths. Replace the sport, IDs, ABA book keys and date with values from your own data. The example date is illustrative.
+
+```text
+/v4/sports/basketball/events?eventIds=demo
+/v4/sports/basketball/odds?markets=h2h,spreads,totals&bookmakers=examplea
+/v4/sports/upcoming/odds?oddsFormat=american
+/v4/historical/sports/basketball/odds?date=2026-01-10T18:00:00Z
+```
+
+- The default market is h2h. Specify markets and bookmakers as comma-separated lists. Use the exact normalized keys returned by ABA. Current upcoming odds cover up to eight matching pregame events across sports. Completed, live and unsupported markets are excluded.
+- The sport-specific event and odds lists support eventIds, commenceTimeFrom and commenceTimeTo. Times are inclusive ISO 8601 with offsets. Use Z for UTC or URL-encode the plus sign in an offset.
+- Decimal odds retain the supplied price. American odds round to whole numbers for display. Event and book times default to ISO. Use dateFormat=unix for seconds. Absence of last_update means unknown. A shared book timestamp appears only when the included markets share one observation time.
+- Historical reads require an ISO date no later than now. The wrapper contains timestamp, previous_timestamp, next_timestamp and data. A neighboring time is navigation metadata. It does not supply prices for the requested snapshot. There is no history before the first capture. The wrapper describes what ABA saved at that instant, even if a requested date falls much later. Old snapshots never establish present availability.
+- Unsupported filters, including regions, return 400. A missing source or no prior snapshot returns 404. An unreadable or damaged source returns 503. No fallback calls a provider. Uploaded ABA research exports are blocked from the provider intake paths when their origin markers are present.
