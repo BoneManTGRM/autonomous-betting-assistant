@@ -162,7 +162,7 @@ def normalize_the_odds_api_events(
                         "bookmaker_key": book_key,
                         "decimal_odds": price,
                         "event_start_utc": start_time,
-                        "odds_timestamp": last_update,
+                        "odds_timestamp": _text(market_payload.get("last_update", last_update)),
                         "line": outcome.get("point"),
                         "slate_builder_source": "streamlit_user_triggered_api_or_upload",
                         "slate_builder_generated_at": generated,

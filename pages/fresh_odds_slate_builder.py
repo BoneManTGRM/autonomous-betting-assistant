@@ -9,6 +9,7 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
+from autonomous_betting_agent.aba_odds_view import render_odds_desk
 from autonomous_betting_agent.commercial_platform_tools import normalize_workspace_id, session_rows, workspace_rows
 from autonomous_betting_agent.fresh_odds_slate_builder import (
     build_slate_rows_from_payload,
@@ -38,7 +39,7 @@ TEXT = {
     "en": {
         "title": "Fresh Odds Slate Builder",
         "caption": "Build a fresh sportsbook slate and send ready rows forward.",
-        "quick_start": "Choose sport and markets, fetch odds, or upload the Pro Predictor CSV. Then send ready rows forward.",
+        "quick_start": "Open ABA Odds to compare prices for free. You can also import a Pro Predictor CSV or enable a provider below.",
         "fetch": "Fresh odds fetch",
         "sport_preset": "Sport",
         "bet_types": "Bet types to include",
@@ -68,7 +69,7 @@ TEXT = {
     "es": {
         "title": "Constructor de Slate de Odds Frescas",
         "caption": "Construye un slate fresco y envia filas listas.",
-        "quick_start": "Elige deporte y mercados, consulta momios, o sube el CSV de Predictor Pro. Luego envia filas listas.",
+        "quick_start": "Abre ABA Odds para comparar momios gratis. También puedes importar un CSV de Predictor Pro o activar un proveedor más abajo.",
         "fetch": "Consulta de momios frescos",
         "sport_preset": "Deporte",
         "bet_types": "Tipos de apuesta a incluir",
@@ -197,23 +198,33 @@ workspace = normalize_workspace_id(st.session_state.get("aba_test_window_id") or
 st.title(t("title"))
 st.caption(t("caption"))
 st.info(t("quick_start"))
+render_odds_desk(LANG)
 rows: list[dict[str, Any]] = []
 
 st.subheader(t("fetch"))
 selected_sport = st.selectbox(t("sport_preset"), list(SPORT_PRESETS.keys()), index=0, key="fosb_sport_preset")
 selected_markets = st.multiselect(t("bet_types"), list(MARKET_LABELS.keys()), default=list(MARKET_LABELS.keys()), key="fosb_market_labels")
 defaults = SPORT_PRESETS.get(selected_sport, SPORT_PRESETS["NBA"])
-st.session_state.setdefault("fosb_custom_sport_key", defaults["sport_key"])
-st.session_state.setdefault("fosb_regions", defaults["regions"])
-st.session_state["fosb_markets"] = _selected_markets(selected_markets)
+if st.session_state.get("fosb_last_preset") != selected_sport:
+    st.session_state["fosb_custom_sport_key"] = defaults["sport_key"]
+    st.session_state["fosb_regions"] = defaults["regions"]
+    st.session_state["fosb_last_preset"] = selected_sport
+if st.session_state.get("fosb_last_markets") != selected_markets:
+    st.session_state["fosb_markets"] = _selected_markets(selected_markets)
+    st.session_state["fosb_last_markets"] = selected_markets
 
 with st.expander(t("advanced_fetch"), expanded=False):
-    st.text_input(t("sport_key"), value=defaults["sport_key"], key="fosb_custom_sport_key")
-    st.text_input(t("regions"), value=defaults["regions"], key="fosb_regions")
-    st.text_input(t("markets"), value=_selected_markets(selected_markets), key="fosb_markets")
+    st.text_input(t("sport_key"), key="fosb_custom_sport_key")
+    st.text_input(t("regions"), key="fosb_regions")
+    st.text_input(t("markets"), key="fosb_markets")
     st.text_input(t("bookmakers"), value="", key="fosb_bookmakers")
 
-if st.button(t("fetch_button"), type="primary"):
+allow_provider = st.toggle(
+    "Activar consultas a The Odds API en esta página (pueden consumir créditos)" if LANG == "es"
+    else "Enable The Odds API on this page (requests may use credits)",
+    value=False, key=f"fosb_provider_opt_in_{workspace}",
+)
+if st.button(t("fetch_button"), type="primary", disabled=not allow_provider) and allow_provider:
     sport_key, regions, markets, bookmakers = _current_fetch_settings()
     api_key = get_secret("ODDS_API_KEY", "THE_ODDS_API_KEY")
     if not api_key:
@@ -226,18 +237,24 @@ if st.button(t("fetch_button"), type="primary"):
                 rows.extend(normalize_the_odds_api_events(payload, sport=sport_key, market=market, bookmaker_filter=bookmakers))
             st.session_state["fresh_odds_slate_builder_rows"] = scoped_slate(rows)
             st.success(f"Fetched rows: {len(rows)}") if rows else st.warning("API returned no usable rows for the selected settings.")
-        except Exception as exc:
-            st.error(f"Fresh odds fetch failed: {type(exc).__name__}: {str(exc)[:220]}")
+        except Exception:
+            st.error("No se pudieron consultar los momios." if LANG == "es" else "Could not fetch odds. Check provider settings.")
 
 with st.expander(t("csv_import"), expanded=True):
     csv_upload = st.file_uploader(t("csv_upload"), type=["csv"], key=f"fosb_predictor_csv_upload_{workspace}")
     if csv_upload is not None:
         try:
-            rows = _ready_csv_rows(pd.read_csv(csv_upload))
-            send_forward(rows)
-            st.success(f"{t('csv_loaded')} Rows: {len(rows)}")
-        except Exception as exc:
-            st.error(f"CSV import failed: {type(exc).__name__}: {str(exc)[:220]}")
+            imported = pd.read_csv(csv_upload)
+            if ("odds_source" in imported
+                    and imported["odds_source"].astype(str).str.startswith("aba_odds_v1_").any()):
+                st.warning("Abre este CSV de investigación en el Optimizador de mercados." if LANG == "es"
+                           else "Open this research CSV in Market Optimizer. It contains no predictions.")
+            else:
+                rows = _ready_csv_rows(imported)
+                send_forward(rows)
+                st.success(f"{t('csv_loaded')} Rows: {len(rows)}")
+        except Exception:
+            st.error("No se pudo importar el CSV." if LANG == "es" else "Could not import CSV.")
 
 with st.expander(t("manual"), expanded=False):
     st.caption("Use this only when another tool already gave you a raw API response file.")
@@ -247,8 +264,8 @@ with st.expander(t("manual"), expanded=False):
         try:
             rows = build_slate_rows_from_payload(api_name, _load_json_upload(upload), sport="", market="")
             st.session_state["fresh_odds_slate_builder_rows"] = scoped_slate(rows)
-        except Exception as exc:
-            st.error(f"JSON upload failed: {type(exc).__name__}: {str(exc)[:220]}")
+        except Exception:
+            st.error("No se pudo importar el JSON." if LANG == "es" else "Could not import JSON.")
 
 rows = rows or session_rows(st.session_state, "fresh_odds_slate_builder_rows", workspace).to_dict("records")
 frame = pd.DataFrame(rows)
