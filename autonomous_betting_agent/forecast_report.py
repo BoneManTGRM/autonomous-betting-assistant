@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from html import escape
 
 from .forecast_evaluation import MIN_BAND_EVENTS, MIN_SCOPE_EVENTS, PRIOR_WEIGHT
+from .hit_rate_audit import CUTOFFS
 from .report_product_layer import sport_text
 
 
@@ -47,6 +48,51 @@ class Section:
     note: str
     headers: tuple[str, ...]
     rows: list[tuple]
+
+
+def target_section(report: dict, language: str) -> Section | None:
+    """Display the fixed nested screens without changing their populations or grades."""
+    audit = report.get("target_audit")
+    if not audit:
+        return None
+    es = language.lower().startswith("es")
+    by_threshold = {row["threshold"]: row for row in audit["rows"]}
+    columns = [by_threshold[t] for t in CUTOFFS]
+    eligible, population = audit["eligible"], audit["population"]
+    note = (
+        f"{eligible} elegibles de {population} eventos. Se toma una selección original por evento antes de conocer el "
+        "resultado. Los grupos se traslapan. La cobertura usa todos los eventos. Solo victorias y derrotas cuentan "
+        "para el porcentaje de aciertos y las fechas. El ROI simula una unidad por victoria, derrota o reembolso. "
+        "Con menos de 100 decisiones o 20 fechas hay muy pocos datos. Investigación sin verificar. "
+        "No garantiza aciertos futuros."
+        if es else
+        f"{eligible} eligible out of {population} events. One original selection per event is fixed before results. "
+        "Groups overlap. Coverage uses all events. Only wins and losses count toward hit rate and distinct dates. "
+        "ROI assumes one unit per win, loss or push. Fewer than 100 decisions or 20 dates is too little evidence. "
+        "Unverified research. No guarantee of future accuracy."
+    )
+    metrics = [
+        ("Selected", "Selecciones", "selected", "d"),
+        ("Coverage", "Cobertura", "coverage", ".1%"),
+        ("Decided", "Decididas", "decided", "d"),
+        ("Distinct dates", "Fechas distintas", "days", "d"),
+        ("Wins", "Victorias", "wins", "d"),
+        ("Losses", "Derrotas", "losses", "d"),
+        ("Pushes", "Reembolsos", "pushes", "d"),
+        ("Voids", "Anuladas", "voids", "d"),
+        ("Pending or missing", "Pendientes o sin datos", "unresolved", "d"),
+        ("Hit rate", "Aciertos", "hit_rate", ".1%"),
+        ("Wilson 95% low", "Wilson 95% inferior", "lower", ".1%"),
+        ("Wilson 95% high", "Wilson 95% superior", "upper", ".1%"),
+        ("Mean decimal odds", "Momio decimal medio", "mean_odds", ".3f"),
+        ("Unit ROI", "ROI por unidad", "roi", ".2%"),
+    ]
+    return Section(
+        "Aciertos por probabilidad mínima" if es else "Hit rate by minimum probability",
+        note, ("Métrica" if es else "Metric", "Todas" if es else "All", *(f"≥{t:.0%}" for t in CUTOFFS[1:])),
+        [(mx if es else en, *(format(c[key], fmt) if c[key] is not None else "—" for c in columns))
+         for en, mx, key, fmt in metrics],
+    )
 
 
 def accuracy_sections(report: dict, language: str) -> list[Section]:
@@ -120,10 +166,10 @@ th,td{padding:9px 10px;text-align:right;border-bottom:1px solid #d7e2e6;overflow
 th{background:#edf4f5}th:first-child,td:first-child{text-align:left}
 footer{border-top:2px solid #138471;padding-top:14px;margin-top:24px}
 @media screen and (max-width:700px){
-thead{position:absolute;clip-path:inset(100%);height:1px;width:1px;overflow:hidden}
-table,tbody,tr{display:block}tr{margin:0 0 12px;border:1px solid #d7e2e6}
-td,td:first-child{display:flex;justify-content:space-between;text-align:right;gap:10px;padding:6px 10px}
-td:first-child{background:#edf4f5;font-weight:650}td:before{content:attr(data-label);text-align:left;color:#415c6e}
+main>table thead{position:absolute;clip-path:inset(100%);height:1px;width:1px;overflow:hidden}
+main>table,main>table tbody,main>table tr{display:block}main>table tr{margin:0 0 12px;border:1px solid #d7e2e6}
+main>table td,main>table td:first-child{display:flex;justify-content:space-between;text-align:right;gap:10px;padding:6px 10px}
+main>table td:first-child{background:#edf4f5;font-weight:650}main>table td:before{content:attr(data-label);text-align:left;color:#415c6e}
 }
 @page{margin:13mm}
 @media print{body{background:white;font:10pt/1.3 system-ui,sans-serif}main{padding:0}h2,p{break-after:avoid}tr,aside,footer{break-inside:avoid}
@@ -136,16 +182,36 @@ def _section_html(section: Section) -> str:
     title = f"<h2>{escape(section.title)}</h2><p>{escape(section.note)}</p>"
     if not section.rows:
         return title
+    return title + _table_html(section)
+
+
+def _table_html(section: Section) -> str:
     head = "".join(f'<th scope="col">{escape(label)}</th>' for label in section.headers)
     rows = []
     for row in section.rows:
         cells = "".join(f'<td data-label="{escape(label)}">{escape(str(value))}</td>'
                         for label, value in zip(section.headers, row, strict=True))
         rows.append(f"<tr>{cells}</tr>")
-    return title + f"<table><thead><tr>{head}</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+    return f"<table><thead><tr>{head}</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+
+
+def target_table_html(section: Section) -> str:
+    """Keep all four cutoffs side by side on phones, in Streamlit and in print."""
+    return """<style>
+.aba-target{container-type:inline-size}
+.aba-target table{border-collapse:collapse;width:100%;table-layout:fixed;font-variant-numeric:tabular-nums}
+.aba-target th,.aba-target td{text-align:right;vertical-align:middle;border-bottom:1px solid #8395a555;
+  padding:4px 6px;overflow-wrap:anywhere;font-size:.88rem;line-height:1.3}
+.aba-target tr>:first-child{text-align:left;width:32%}
+.aba-target thead,.aba-target tr:nth-child(even){background:#8395a512}
+@container (max-width:480px){.aba-target th,.aba-target td{font-size:12px;padding:5px 2px}}
+@media print{.aba-target{container-type:normal;break-inside:avoid}.aba-target th,.aba-target td{font-size:9pt;padding:3px}}
+</style>""" + '<div class="aba-target">' + _table_html(section) + "</div>"
 
 
 def render_accuracy_html(report: dict, language: str) -> str:
+    language = "es" if language.lower().startswith("es") else "en"
+
     def t(en, es):
         return es if language == "es" else en
 
@@ -158,6 +224,9 @@ def render_accuracy_html(report: dict, language: str) -> str:
         totals += t(f" · Manually graded forecasts included: {manual}",
                     f" · Pronósticos con resultado manual incluidos: {manual}")
     sections = accuracy_sections(report, language)
+    target = target_section(report, language)
+    target_html = (f"<h2>{escape(target.title)}</h2><p>{escape(target.note)}</p>" + target_table_html(target)
+                   if target else "")
     if report["exclusions"]:
         sections.append(Section(
             t("Excluded records", "Registros excluidos"),
@@ -175,5 +244,5 @@ def render_accuracy_html(report: dict, language: str) -> str:
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>ABA Signal Pro · {title}</title><style>{_STYLE}</style></head><body><main>
 <header><strong>ABA SIGNAL PRO</strong><h1>{title}</h1><p>{ledger} · {escape(report['as_of'])}</p></header>
-<aside>{totals}</aside>{''.join(_section_html(s) for s in sections)}
+<aside>{totals}</aside>{''.join(_section_html(s) for s in sections)}{target_html}
 <footer>{limits}</footer></main></body></html>"""

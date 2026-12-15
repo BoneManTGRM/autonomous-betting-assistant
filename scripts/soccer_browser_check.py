@@ -38,11 +38,22 @@ def compare(page, width, es):
     assert area.evaluate("el => el.scrollWidth <= el.clientWidth+1")
     for button in area.locator('[data-testid="stFileChipDeleteBtn"], [data-testid="stFileChipDeleteBtn"] button').all():
         assert button.evaluate("el => getComputedStyle(el, '::after').content") in ("none", "normal")
+    area.get_by_text("Aciertos, cobertura y rendimiento simulado" if es
+                     else "Win rate, coverage and paper returns", exact=True).click()
+    tables = area.locator(".aba-target table")
+    tables.nth(2).wait_for()
+    assert tables.count() == 3
+    for grid in tables.all():
+        assert "≥90%" in grid.inner_text()
+        assert grid.evaluate("el => el.scrollWidth <= el.parentElement.clientWidth + 1")
+    assert area.evaluate("el => el.scrollWidth <= el.clientWidth+1")
     with page.expect_download() as download:
         area.get_by_text("Descargar JSON privado" if es else "Download private JSON", exact=True).click()
     result = json.loads(download.value.path().read_bytes())
     assert result["historical_only"] and not result["promotion_allowed"]
     assert result["summary"]["scored"] == 1 and result["summary"]["market"]["hits"] == 0
+    assert result["target_audits"]["market"]["rows"][0]["losses"] == 1
+    assert result["target_audits"]["model"]["rows"][1]["selected"] == 0
     return result
 
 
