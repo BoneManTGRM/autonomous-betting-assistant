@@ -25,17 +25,23 @@ from .market_quote import (
 from .report_display_contract import canonical_market_row
 from .report_public_quality import first_value, market_type
 
-VERSION = "parlay-v2"
+VERSION = "parlay-v2.1"
 PLAYABLE, RESEARCH, NO_BET = "PLAYABLE", "RESEARCH", "NO BET"
 Row = Mapping[str, Any]
 MAX_LEGS = 12
 EVENT_FIELDS = ("event", "event_name", "public_event", "matchup", "game", "unique_event_key")
 CHOICE_FIELDS = ("selection", "pick", "prediction", "public_pick", "selected_pick", "unique_pick_key")
-BOOK_FIELDS = ("sportsbook", "book", "bookmaker", "site")
+BOOK_FIELDS = ("sportsbook", "book", "bookmaker", "site", "verified_book", "quote_book", "provider_book")
 
 
 def _norm(row: Row, *fields: str) -> str:
     return first_value(row, *fields).casefold()
+
+
+def _books(row: Row) -> set[str]:
+    # A contradictory update invalidates the old price for every named
+    # book, but cannot itself establish a valid replacement.
+    return {_norm(row, field) for field in BOOK_FIELDS} - {""} or {""}
 
 
 def event_key(row: Row) -> str:
@@ -70,11 +76,25 @@ def selection_key(row: Row) -> str:
 
 def ticket_key(rows: Iterable[Row]) -> str:
     """A quote must identify the selections (including exact lines), not just the fixtures."""
-    return _digest(sorted(selection_key(row) for row in rows))
+    return ticket_identity(rows)["ticket_id"]
+
+
+def ticket_identity(rows: Iterable[Row]) -> dict:
+    """Attach both fields to a receipt so bounded search can directly locate its legs.
+
+    The stable ticket digest alone cannot be inverted. The selection list
+    hints where to look, but never substitutes for a matching digest.
+    """
+    keys = sorted(selection_key(row) for row in rows)
+    return {"ticket_id": _digest(keys), "selection_keys": keys}
+
+
+def _matchup(label: str) -> set[str]:
+    return set(re.split(r"\s+(?:vs?\.?|@|at|contra)\s+", label))
 
 
 def participants(row: Row) -> frozenset[str]:
-    names = re.split(r"\s+(?:vs?\.?|@|at|contra)\s+", _norm(row, *EVENT_FIELDS))
+    names = _matchup(_norm(row, *EVENT_FIELDS))
     return frozenset(filter(None, [*names, _norm(row, "home_team", "home"), _norm(row, "away_team", "away"),
                                    _norm(row, "team"), _norm(row, "player", "player_name")]))
 
@@ -101,6 +121,8 @@ def _leg(row: Row, now: datetime) -> _Leg:
     issues = []
     if not contract[0] or not contract[-2]:
         issues.append("missing event or selection")
+    if len(_books(row)) != 1:
+        issues.append("conflicting sportsbook")
     if not p or not price:
         issues.append("missing or invalid probability or price")
     elif p * price <= 1:
@@ -141,6 +163,31 @@ def _leg(row: Row, now: datetime) -> _Leg:
                 _norm(row, *BOOK_FIELDS), p or 0.0, price or 0.0, lower, upper, tuple(issues))
 
 
+def _cross_market_conflict(a: _Leg, b: _Leg) -> str | None:
+    """Logical constraints for two full-event markets on the same score."""
+    if a.contract[4] != b.contract[4]:
+        return None
+    if a.contract[2] == "moneyline" and b.contract[2] in {"spread", "run_line"}:
+        winner, side, handicap = a.contract[-2], b.contract[-2], b.contract[-1]
+        if winner == side:
+            # Winning outright implies covering a positive handicap, and
+            # covering a negative handicap implies winning outright.
+            return "overlapping exposure"
+        opponents = {winner, side}
+        if handicap is not None and handicap <= 0 and (
+                opponents == {"home", "away"} or opponents == _matchup(a.label)):
+            return "mutually exclusive selections"
+    if a.contract[2] == "team_total" and b.contract[2] == "total":
+        team_side, team_line = a.contract[-2:]
+        game_side, game_line = b.contract[-2:]
+        if team_line is not None and game_line is not None and team_line >= game_line:
+            if team_side == "over" and game_side == "under":
+                return "mutually exclusive selections"
+            if team_side == game_side:
+                return "overlapping exposure"
+    return None
+
+
 def _exposure(legs: list[_Leg]) -> tuple[str, list[str]]:
     same, shared = False, any(l.dependency for l in legs)
     errors = []
@@ -149,6 +196,14 @@ def _exposure(legs: list[_Leg]) -> tuple[str, list[str]]:
             shared |= bool(a.participants & b.participants)
             continue
         same = True
+        start_a = utc_time(first_value(a.row, *START_FIELDS))
+        start_b = utc_time(first_value(b.row, *START_FIELDS))
+        if (a.contract[:2] != b.contract[:2] or (start_a and start_b and start_a != start_b)
+                or (a.label and b.label and a.label != b.label and _matchup(a.label) != _matchup(b.label))):
+            errors.append("conflicting event identity or start")
+        conflict = _cross_market_conflict(a, b) or _cross_market_conflict(b, a)
+        if conflict:
+            errors.append(conflict)
         if a.contract[1:] == b.contract[1:]:
             errors.append("duplicate selection")
         elif a.contract[2:5] == b.contract[2:5]:
@@ -168,22 +223,53 @@ def _exposure(legs: list[_Leg]) -> tuple[str, list[str]]:
     return ("same-game correlated" if same else "shared exposure" if shared else "independent product"), errors
 
 
+def _identifies(record: Row, key: str, legs: list[_Leg]) -> bool:
+    if record.get("ticket_id") != key:
+        return False
+    for field in ("leg_event_ids", "event_ids", "selection_keys"):
+        if field not in record:
+            continue
+        supplied = record[field]
+        expected = [l.key if field == "selection_keys" else l.contract[0] for l in legs]
+        if (not isinstance(supplied, (list, tuple)) or len(supplied) != len(expected)
+                or sorted(str(x).casefold() for x in supplied) != sorted(expected)):
+            return False
+    return True
+
+
 def _evidence(joint: Row, key: str, legs: list[_Leg], dependent: bool, now: datetime) -> tuple:
     """Fréchet bounds apply even when the joint model is validated."""
     p = probability(joint.get("probability"))
     lower = probability(joint.get("probability_lower"))
+    upper = probability(joint.get("probability_upper"))
     t = utc_time(joint.get("modeled_at_utc"))
     method = joint.get("method")
-    if not (joint.get("ticket_id") == key and joint.get("validated") is True
+    if not (_identifies(joint, key, legs) and joint.get("validated") is True
             and first_value(joint, "validation_id") and first_value(joint, "model_version")
             and t and timedelta(0) <= now - t < MAX_AGE and p and lower and lower <= p
+            and (not first_value(joint, "probability_upper") or (upper and p <= upper))
             and method in ("independent", "conditional")
             and p + 1e-12 >= sum(l.p for l in legs) - len(legs) + 1 and p <= min(l.p for l in legs)):
         return None, None
+    for leg in legs:
+        for field in ("prediction_timestamp", "predicted_at_utc", "forecast_created_at"):
+            if first_value(leg.row, field):
+                forecast = utc_time(leg.row[field])
+                if forecast is None or forecast > t:
+                    return None, None
     if method == "independent":
         if dependent or not math.isclose(p, math.prod(l.p for l in legs), rel_tol=1e-12):
             return None, None
         p = math.prod(l.p for l in legs)
+    else:
+        for a, b in itertools.combinations(legs, 2):
+            # For a single total X with L < U, either X > L or X < U
+            # is certain. Hence their intersection has mass P(A)+P(B)-1.
+            # Disjoint opposite sides are already blocked by _exposure.
+            if (a.contract[:5] == b.contract[:5] and a.contract[2] in {"total", "team_total", "player_prop"}
+                    and {a.contract[-2], b.contract[-2]} == {"over", "under"}
+                    and p > a.p + b.p - 1 + 1e-12):
+                return None, None
     return p, min(p, lower)
 
 
@@ -194,27 +280,27 @@ def _receipt(ticket: Row, key: str, legs: list[_Leg], now: datetime) -> tuple:
     manual = (_norm(ticket, "source_mode") == "manual_verified" and ticket.get("manual_attestation") is True)
     provider = (_norm(ticket, "source_mode") == "provider" and ticket.get("provider_verified") is True
                 and first_value(ticket, "provider"))
-    if not (ticket.get("ticket_id") == key and book and all(l.book == book for l in legs)
+    if not (_identifies(ticket, key, legs) and book and all(l.book == book for l in legs)
             and price and (manual or provider) and observed and timedelta(0) <= now - observed < MAX_AGE):
         return None, {}
-    for field in ("leg_event_ids", "event_ids", "selection_keys"):
-        if field not in ticket:
-            continue
-        supplied = ticket[field]
-        expected = [l.key if field == "selection_keys" else l.contract[0] for l in legs]
-        if not isinstance(supplied, (list, tuple)) or sorted(str(x).casefold() for x in supplied) != sorted(expected):
-            return None, {}
+    # A quote on an older market snapshot must be refreshed before it can
+    # bind to a later line or price, even when both snapshots are recent.
+    if any((timestamp := utc_time(first_value(leg.row, *PRICE_TIMES))) and timestamp > observed
+           for leg in legs):
+        return None, {}
     if (any(_norm(ticket, k) not in {"", book} for k in BOOK_FIELDS)
             or any(utc_time(ticket[k]) != observed for k in PRICE_TIMES if first_value(ticket, k))
             or any(_norm(ticket, k) not in {"", "0", "no", "false"} for k in (
                 "estimated_price", "estimated_parlay_price", "is_estimate", "is_demo", "synthetic",
-                "fallback_used", "is_live", "synthetic_fixture", "stale", "stale_line", "expired"))
+                "fallback_used", "is_live", "synthetic_fixture", "stale", "stale_line", "expired",
+                "is_synthetic", "demo", "demo_data", "is_demo_data", "is_fixture", "live", "in_play"))
             or any(_norm(ticket, k) not in {"", "exact", "sportsbook", "sportsbook_returned_parlay_price"}
                    for k in ("price_source", "pricing_source"))
-            or any(_norm(ticket, k) not in TRUE for k in ("price_verified", "quote_matched", "odds_verified")
+            or any(_norm(ticket, k) not in TRUE for k in ("price_verified", "quote_matched", "odds_verified",
+                                                         "market_verified", "odds_value_supported")
                    if first_value(ticket, k))
             or any(_norm(ticket, k) not in {"", "open", "active", "verified", "available"}
-                   for k in ("status", "market_status", "price_status"))):
+                   for k in ("status", "market_status", "price_status", "odds_status", "line_status"))):
         return None, {}
     expiry = observed + MAX_AGE
     if first_value(ticket, "expires_at_utc"):
@@ -347,7 +433,8 @@ def _latest(rows: list[Row], times: tuple) -> Row | None:
     if len(rows) == 1 or all(row == rows[0] for row in rows[1:]):
         return rows[0]
     observations = [(utc_time(first_value(row, *times)), row) for row in rows]
-    if any(t is None for t, _ in observations):
+    if any(t is None or any(utc_time(row[k]) != t for k in times if first_value(row, k))
+           for t, row in observations):
         return None
     last = max(t for t, _ in observations)
     latest = [r for t, r in observations if t == last]
@@ -374,8 +461,11 @@ def _candidates(rows: Iterable[Row], now: datetime, include_rejected: bool) -> l
     # events to avoid spending the whole budget on a pile of alternate lines.
     grouped = defaultdict(list)
     for row in rows:
-        grouped[selection_key(row), _norm(row, *BOOK_FIELDS)].append(row)
-    current = [_leg(latest, now) for group in grouped.values() if (latest := _latest(group, PRICE_TIMES))]
+        key = selection_key(row)
+        for book in _books(row):
+            grouped[key, book].append(row)
+    current = [_leg(latest, now) for (_, book), group in grouped.items()
+               if (latest := _latest(group, PRICE_TIMES)) and book == _norm(latest, *BOOK_FIELDS)]
     ordered = sorted(current, key=lambda l: (bool(l.issues), -(l.p * l.price), -l.p, l.key, l.book))
     by_depth = defaultdict(list)
     counts = defaultdict(int)
@@ -387,13 +477,48 @@ def _candidates(rows: Iterable[Row], now: datetime, include_rejected: bool) -> l
     return [leg for group in by_depth.values() for leg in group]
 
 
+def _quoted_candidates(eligible: list[_Leg], quotes: Mapping[str, Mapping[str, Row]],
+                       models: Mapping[str, Row], sizes: set[int], anchor: str | None, now: datetime):
+    """Locate exact combinations in linear time per receipt, without scanning the power set."""
+    by_selection = {(leg.book, leg.key): leg for leg in eligible}
+    by_event = defaultdict(list)
+    for leg in eligible:
+        by_event[leg.book, leg.contract[0]].append(leg)
+    for book in sorted(quotes):
+        for key, ticket in sorted(quotes[book].items()):
+            keys = ticket.get("selection_keys", models.get(key, {}).get("selection_keys"))
+            if keys is None:
+                # An older receipt may give event IDs. Only try this shortcut
+                # when the events identify one possible set of legs at this
+                # book. The full selection digest is still mandatory.
+                events = ticket.get("leg_event_ids", ticket.get("event_ids"))
+                if not isinstance(events, (list, tuple)) or len(events) not in sizes:
+                    continue
+                groups = [by_event[book, event] for event in {str(e).casefold() for e in events}]
+                if sum(map(len, groups)) != len(events):
+                    continue
+                keys = [leg.key for group in groups for leg in group]
+            if not isinstance(keys, (list, tuple)) or len(keys) not in sizes:
+                continue
+            keys = sorted(str(k).casefold() for k in keys)
+            if ((anchor is not None and anchor not in keys) or len(set(keys)) != len(keys)
+                    or _digest(keys) != key or any((book, k) not in by_selection for k in keys)):
+                continue
+            legs = [by_selection[book, k] for k in keys]
+            if not any(leg.issues for leg in legs) and _receipt(ticket, key, legs, now)[0]:
+                yield legs
+
+
 def search_parlays(rows: Iterable[Row], *, sizes=(2, 3, 4, 5), now: datetime | None = None,
                    tickets: Iterable[Row] = (), joints: Iterable[Row] = (), budget=5000, limit=20,
                    include_rejected=False, anchor_key: str | None = None) -> list[dict]:
-    """Bound candidate evaluations, sharing the budget across all requested sizes.
+    """Evaluate identifiable current tickets first, then round-robin the requested sizes.
 
-    Exhaustive whenever the space fits. Rank by conservative value for validated
-    tickets. For research compare EV per unit of return volatility, because
+    Attach ticket_identity(rows) to each receipt for guaranteed lookup when
+    the quoted set fits the budget. Digests with no leg identifiers remain
+    eligible through the general search. Exhaustive whenever the space fits.
+    Rank validated tickets by conservative value. Compare research
+    estimates by EV per unit of return volatility, because
     multiplying positive gross expected returns mechanically rewards longer
     combinations. Ties favor fewer legs. No estimated price can qualify.
     """
@@ -402,10 +527,13 @@ def search_parlays(rows: Iterable[Row], *, sizes=(2, 3, 4, 5), now: datetime | N
         raise ValueError("timezone-aware observation time required")
     grouped_tickets = defaultdict(list)
     for ticket in tickets:
-        grouped_tickets[_norm(ticket, "sportsbook")].append(ticket)
+        for book in _books(ticket):
+            grouped_tickets[book].append(ticket)
     quotes = {book: latest_tickets(group) for book, group in grouped_tickets.items()}
     models = latest_joints(joints)
     eligible = _candidates(rows, now, include_rejected)
+    requested = {n for n in sizes if 2 <= n <= MAX_LEGS}
+
     def combinations(n):
         if anchor_key is None:
             yield from itertools.combinations(eligible, n)
@@ -416,12 +544,22 @@ def search_parlays(rows: Iterable[Row], *, sizes=(2, 3, 4, 5), now: datetime | N
                 for rest in itertools.combinations(others, n - 1):
                     yield (anchor, *rest)
 
-    streams = [combinations(n) for n in sorted(set(sizes)) if 2 <= n <= MAX_LEGS]
-    combos = (c for group in itertools.zip_longest(*streams) for c in group if c is not None)
+    def ordered_combinations():
+        evaluated = set()
+        if quotes:
+            for legs in _quoted_candidates(eligible, quotes, models, requested, anchor_key, now):
+                evaluated.add(tuple((leg.book, leg.key) for leg in legs))
+                yield legs
+        streams = [combinations(n) for n in sorted(requested)]
+        for group in itertools.zip_longest(*streams):
+            for combo in group:
+                if combo is not None:
+                    legs = sorted(combo, key=lambda l: l.key)
+                    if not evaluated or tuple((l.book, l.key) for l in legs) not in evaluated:
+                        yield legs
 
     def candidates():
-        for combo in itertools.islice(combos, max(0, budget)):
-            legs = sorted(combo, key=lambda l: l.key)
+        for legs in itertools.islice(ordered_combinations(), max(0, budget)):
             key = _key(legs)
             receipts = quotes.get(legs[0].book, {})
             result = _evaluate(legs, now, key, receipts.get(key, {}), models.get(key, {}), receipts, models)
