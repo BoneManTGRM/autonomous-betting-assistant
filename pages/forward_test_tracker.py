@@ -21,7 +21,7 @@ TEXT = {
         'limit': 'Preparation only. A download, local clock, source URL or hash does not prove that a prediction existed before the event or that a result is authentic. This page does not start an authenticated forward test.',
         'safe': 'No paid APIs, bets, training, model promotion, historical ledger loading or saved-weight changes. Inputs stay in this session; download your originals. This page does not establish server-side persistence.',
         'steps': '1. Declare the population, selection policy, exclusions and baseline before results. 2. Prepare and retain the original packet before events start. 3. Obtain a separately controlled pre-event timestamp and independently check result sources. 4. Review later receipts against that exact packet. Step 3 is not performed here.',
-        'mode': 'Workflow', 'prepare': 'Prepare future predictions', 'review': 'Review packet and result receipts', 'legacy': 'Existing history',
+        'mode': 'Workflow', 'prepare': 'Prepare future predictions', 'review': 'Review packet and result receipts', 'legacy': 'Existing history', 'soccer': 'Soccer comparison',
         'schema': 'Use exact event/market/selection IDs from one event namespace, settlement rules, original raw and baseline probabilities, model versions, source availability times, and odds observed within five minutes. Never substitute confidence labels or implied odds for missing predictions. Fields and JSON keys remain in their machine-readable schema language.',
         'template': 'Download blank preparation JSON', 'input': 'Paste preparation JSON',
         'build': 'Prepare downloadable packet', 'need': 'Paste the requested JSON first.',
@@ -48,7 +48,7 @@ TEXT = {
         'limit': 'Solo preparación. Una descarga, reloj local, URL o huella digital no demuestra que una predicción existiera antes del evento ni que un resultado sea auténtico. Esta página no inicia una prueba prospectiva autenticada.',
         'safe': 'Sin APIs de pago, apuestas, entrenamiento, promoción de modelos, carga del historial ni cambios de pesos guardados. Los datos permanecen en esta sesión; descarga los originales. Esta página no comprueba la persistencia en el servidor.',
         'steps': '1. Declara la población, selección, exclusiones y referencia antes de los resultados. 2. Prepara y conserva el paquete original antes de los eventos. 3. Obtén una constancia de tiempo independiente previa al evento y comprueba las fuentes de resultados. 4. Revisa los comprobantes posteriores contra ese paquete exacto. Aquí no se realiza el paso 3.',
-        'mode': 'Flujo de trabajo', 'prepare': 'Preparar predicciones futuras', 'review': 'Revisar paquete y comprobantes de resultados', 'legacy': 'Historial existente',
+        'mode': 'Flujo de trabajo', 'prepare': 'Preparar predicciones futuras', 'review': 'Revisar paquete y comprobantes de resultados', 'legacy': 'Historial existente', 'soccer': 'Comparación de fútbol',
         'schema': 'Usa IDs exactos de evento, mercado y selección de un único sistema de identificación; reglas de liquidación; probabilidades originales y de referencia; versiones de modelo; fechas de disponibilidad de las fuentes y cuotas observadas en los últimos cinco minutos. Nunca sustituyas predicciones faltantes con etiquetas de confianza o probabilidades implícitas. Las claves JSON conservan el idioma técnico del esquema.',
         'template': 'Descargar JSON de preparación en blanco', 'input': 'Pegar JSON de preparación',
         'build': 'Preparar paquete descargable', 'need': 'Primero pega el JSON solicitado.',
@@ -93,7 +93,7 @@ st.title(T['title'])
 st.warning(T['limit'])
 st.info(T['safe'])
 st.write(T['steps'])
-mode = st.radio(T['mode'], ['prepare', 'review', 'legacy'], format_func=lambda key: T[key], key=f'{PREFIX}_mode', horizontal=True)
+mode = st.radio(T['mode'], ['prepare', 'review', 'legacy', 'soccer'], format_func=lambda key: T[key], key=f'{PREFIX}_mode', horizontal=True)
 
 if mode == 'prepare':
     if st.session_state.get(SESSION_KEY):
@@ -157,6 +157,9 @@ elif mode == 'review':
         with st.expander(T['raw']):
             st.json(report)
         st.download_button(T['review_download'], dump(report), f"prospective_review_{report['packet_sha256'][:16]}.json", 'application/json')
+elif mode == 'soccer':
+    from autonomous_betting_agent.soccer_shadow_view import render_soccer_comparison
+    render_soccer_comparison(LANG)
 else:
     st.info(T['history'])
     st.warning(T['legacy_warning'])
