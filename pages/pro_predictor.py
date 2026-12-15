@@ -183,30 +183,48 @@ def api_coverage_fields(api_context: dict[str, Any], *, odds: bool, sports: bool
     return {'configured_api_sources': ','.join(configured), 'api_sources_used': ','.join(used), 'api_coverage_score': score, 'api_coverage_percent': pct(score)}
 
 
-def build_rows(events: list[Any], sport: Any, *, context_builder: LiveAPIContextBuilder, odds_key: str, sports_key: str, weather_key: str, team_filter: str, latest_event_date: date, min_books: int, perplexity_key: str = '', newsapi_key: str = '', balldontlie_key: str = '') -> list[dict[str, Any]]:
+def build_rows(events: list[Any], sport: Any, *, context_builder: LiveAPIContextBuilder, odds_key: str, sports_key: str, weather_key: str, team_filter: str, latest_event_date: date, min_books: int, perplexity_key: str = '', newsapi_key: str = '', balldontlie_key: str = '', excluded=None) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for event in events:
         sport_title = getattr(event, 'sport_title', getattr(sport, 'title', ''))
         sport_key = getattr(event, 'sport_key', getattr(sport, 'key', ''))
-        if unsupported_sport(f'{sport_key} {sport_title}'):
-            continue
         event_day = parse_event_date(getattr(event, 'commence_time', ''))
-        if event_day is None or event_day > latest_event_date:
-            continue
         match = event_match_score(event, team_filter)
-        if team_filter.strip() and match < 0.85:
-            continue
+        reason = ''
+        if unsupported_sport(f'{sport_key} {sport_title}'):
+            reason = 'unsupported_sport'
+        elif event_day is None or event_day > latest_event_date:
+            reason = 'event_date'
+        elif team_filter.strip() and match < 0.85:
+            reason = 'team_filter'
         event_name = f"{getattr(event, 'away_team', '')} at {getattr(event, 'home_team', '')}".strip()
-        for outcome in getattr(event, 'outcomes', []) or []:
+        for outcome in getattr(event, 'outcomes', []) or [None]:
             books = int(getattr(outcome, 'source_count', 0) or 0)
-            if books < int(min_books):
-                continue
             prediction = getattr(outcome, 'name', '')
             market_type = getattr(outcome, 'market', 'h2h') or 'h2h'
             line_point = getattr(outcome, 'point', None)
             market_probability = float(getattr(outcome, 'normalized_probability', 0.0) or 0.0)
             best_price = getattr(outcome, 'best_price', None)
-            if not 0 < market_probability <= 1 or not best_price or not 1 < float(best_price) < float('inf'):
+            omitted = reason
+            if not omitted:
+                if outcome is None:
+                    omitted = 'no_market_outcomes'
+                elif books < int(min_books):
+                    omitted = 'min_books'
+                elif not 0 < market_probability <= 1 or not best_price or not 1 < float(best_price) < float('inf'):
+                    omitted = 'invalid_market'
+            if omitted:
+                if excluded is not None:
+                    excluded.append(dict(
+                        reason=omitted, event_id=getattr(event, 'event_id', ''), sport_key=sport_key,
+                        home_team=getattr(event, 'home_team', ''), away_team=getattr(event, 'away_team', ''),
+                        event_start_utc=getattr(event, 'commence_time', ''), prediction=prediction,
+                        market_type=market_type if outcome else None, line_point=line_point,
+                        decimal_price=best_price, bookmaker=getattr(outcome, 'best_bookmaker', ''),
+                        price_timestamp=getattr(outcome, 'price_timestamp', ''),
+                        baseline_timestamp=getattr(outcome, 'baseline_timestamp', ''),
+                        baseline_components_json=getattr(outcome, 'baseline_components_json', ''),
+                    ))
                 continue
             try:
                 api_context = context_builder.context_for_event(event, pick_name=prediction)
@@ -232,6 +250,7 @@ def build_rows(events: list[Any], sport: Any, *, context_builder: LiveAPIContext
                 'prediction_timestamp': datetime.now(timezone.utc).isoformat(),
                 'price_timestamp': price_time, 'baseline_probability': market_probability,
                 'baseline_timestamp': getattr(outcome, 'baseline_timestamp', ''),
+                'baseline_components_json': getattr(outcome, 'baseline_components_json', ''),
                 # The fusion input above is derived from market prices. Context
                 # and saved pattern adjustments are not independent predictions.
                 'model_probability_source': 'market_baseline_only',
@@ -355,6 +374,7 @@ if st.button(t('run'), type='primary', use_container_width=True):
         for key in ('market_optimizer_source_key', 'market_optimizer_draft', 'market_optimizer_preview_report',
                     'subscriber_intelligence_report', 'subscriber_export_center_report'):
             st.session_state.pop(key, None)
+    st.session_state.pop('aba_private_scan', None)
     st.session_state.pop(SESSION_KEY, None)
     st.session_state['aba_pre_ranking_workspace_id'] = st.session_state.get('aba_test_window_id', 'test_01')
     st.session_state['aba_pre_ranking_evidence_status'] = 'not_captured'
@@ -378,6 +398,7 @@ if st.button(t('run'), type='primary', use_container_width=True):
             selected_sports = [sport for sport in selected_sports if sport_score(sport, sport_query) >= 0.35]
     context_builder = LiveAPIContextBuilder(sportsdataio_key=sports_key, weatherapi_key=weather_key, perplexity_key=perplexity_key, newsapi_key=newsapi_key)
     rows: list[dict[str, Any]] = []
+    excluded = []
     progress = st.progress(0)
     for index, sport in enumerate(selected_sports):
         try:
@@ -385,10 +406,11 @@ if st.button(t('run'), type='primary', use_container_width=True):
         except Exception as exc:
             skipped.append(f'{getattr(sport, "title", sport.key)}: {type(exc).__name__}')
             events = []
-        rows.extend(build_rows(events, sport, context_builder=context_builder, odds_key=odds_key, sports_key=sports_key, weather_key=weather_key, team_filter=team_filter, latest_event_date=latest_event_date, min_books=int(min_books), perplexity_key=perplexity_key, newsapi_key=newsapi_key, balldontlie_key=balldontlie_key))
+        rows.extend(build_rows(events, sport, context_builder=context_builder, odds_key=odds_key, sports_key=sports_key, weather_key=weather_key, team_filter=team_filter, latest_event_date=latest_event_date, min_books=int(min_books), perplexity_key=perplexity_key, newsapi_key=newsapi_key, balldontlie_key=balldontlie_key, excluded=excluded))
         progress.progress((index + 1) / max(1, len(selected_sports)))
     progress.empty()
-    raw = pd.DataFrame(rows)
+    # Keep the underlying quotes private, out of ranking and legacy handoff stores.
+    raw = pd.DataFrame(rows).drop(columns=['baseline_components_json'], errors='ignore')
     # Separate immutable session evidence only: never add columns to persistence.
     if rows:
         try:
@@ -398,7 +420,26 @@ if st.button(t('run'), type='primary', use_container_width=True):
             st.session_state['aba_pre_ranking_evidence_status'] = 'capture_failed'
     else:
         st.session_state['aba_pre_ranking_evidence_status'] = 'no_built_rows'
+    import sqlite3
+    from autonomous_betting_agent.forward_ledger import capture_scan
+    from autonomous_betting_agent.forward_session import remember_scan, render_session
+    limits = dict(model_probability_clean=float(min_prob), model_market_edge=float(min_edge),
+                  scanner_strength_score=float(min_signal), agent_score=float(min_agent))
+
+    def save_observations(ranked_rows, selected):
+        try:
+            journal = capture_scan(rows, ranked_rows, selected, route=Path(__file__).stem,
+                                   limits=limits, excluded=excluded)
+        except (ValueError, TypeError, OverflowError, KeyError, OSError, sqlite3.Error):
+            st.warning('No se guardó el registro local de decisiones.' if LANG == 'es'
+                       else 'The local decision journal could not be saved.')
+        else:
+            remember_scan(st.session_state, journal)
+
     if raw.empty:
+        if excluded:
+            save_observations([], set())
+            render_session(Path(__file__).stem, LANG)
         if skipped:
             st.warning(f"{t('api_error')} {' · '.join(skipped[:10])}")
         st.info(t('no_rows'))
@@ -412,27 +453,10 @@ if st.button(t('run'), type='primary', use_container_width=True):
     decisions = decisions[pd.to_numeric(decisions.get('scanner_strength_score'), errors='coerce').fillna(0) >= float(min_signal)]
     decisions = decisions[pd.to_numeric(decisions.get('agent_score'), errors='coerce').fillna(0) >= float(min_agent)]
     # Record the complete built population even if the last selection was excluded.
-    import json
-    import sqlite3
-    from autonomous_betting_agent.forward_ledger import capture_scan
-    try:
-        journal = capture_scan(
-            rows, ranked.to_dict('records'), set(decisions['_capture_index']), route=Path(__file__).stem,
-            limits=dict(model_probability_clean=float(min_prob), model_market_edge=float(min_edge),
-                        scanner_strength_score=float(min_signal), agent_score=float(min_agent)),
-        )
-    except (ValueError, TypeError, OverflowError, KeyError, OSError, sqlite3.Error):
-        st.warning('No se guardó el registro local de decisiones.' if LANG == 'es'
-                   else 'The local decision journal could not be saved.')
-    else:
-        st.caption('Se guardaron localmente todas las filas generadas y sus exclusiones. El servidor puede borrar estos archivos. Conserva una copia privada. Solo investigación.'
-                   if LANG == 'es' else 'All built rows and filter exclusions were saved locally. The server may discard these files. Keep a private copy. Research only.')
-        st.download_button('Descargar decisiones y exclusiones' if LANG == 'es' else 'Download decisions and exclusions',
-                           json.dumps(journal, ensure_ascii=False, allow_nan=False),
-                           file_name=f"aba_private_{journal[0]['batch']}.json",
-                           mime='application/json', key='aba_scan_journal', on_click='ignore')
+    save_observations(ranked.to_dict('records'), set(decisions['_capture_index']))
     decisions = decisions.drop(columns=['_capture_index'])
     if decisions.empty:
+        render_session(Path(__file__).stem, LANG)
         st.info(t('no_rows'))
         render_stage_evidence(st.session_state.get(SESSION_KEY), LANG,
                               status=st.session_state.get('aba_pre_ranking_evidence_status'))
@@ -477,6 +501,10 @@ if st.button(t('run'), type='primary', use_container_width=True):
                 st.write(f'- {item}')
         else:
             st.caption(t('no_skipped'))
+
+# Review only journal receipts from this session. No feed requests on rerun.
+from autonomous_betting_agent.forward_session import render_session
+render_session(Path(__file__).stem, LANG)
 
 # Session-only paper capture works on reruns without launching another scan.
 render_prediction_capture(st.session_state.get('pro_predictor_all_rows'), LANG)
