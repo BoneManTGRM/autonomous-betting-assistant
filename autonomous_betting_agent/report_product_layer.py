@@ -290,7 +290,7 @@ def has_verified_odds(row: Mapping[str, Any]) -> bool:
 
 
 def model_probability(row: Mapping[str, Any]) -> tuple[float | None, str]:
-    from .market_quote import calibrated_probability
+    from .market_quote import calibrated_probability, raw_model_probability
 
     source_label = safe_text(row.get("model_probability_source")).lower()
     if "base_market_probability" in source_label or "market_probability_no_learning" in source_label:
@@ -300,7 +300,11 @@ def model_probability(row: Mapping[str, Any]) -> tuple[float | None, str]:
     explicit = {key: row[key] for key in ("calibrated_probability", "calibrated_prob", "model_probability", "model_prob")
                 if safe_text(row.get(key))}
     if explicit:
+        if ("model_probability" in explicit or "model_prob" in explicit) and raw_model_probability(explicit) is None:
+            return None, "invalid_model_probability"
         return calibrated_probability(explicit), next(iter(explicit))
+    if safe_text(row.get("report_probability_input_field")):
+        return None, "missing_model_probability"
     for name in ("model_probability_clean", "probability", "final_probability", "learned_model_probability",
                  "final_adjusted_probability", "adjusted_model_probability"):
         if safe_text(row.get(name)):
@@ -426,6 +430,20 @@ def enrich_rows(rows: pd.DataFrame | list[Mapping[str, Any]], *, language: str =
         ev = None if model_prob is None or price is None or not odds_ok else model_prob * price - 1.0
         lane = classify_lane(odds_ok=odds_ok, model_prob=model_prob, edge=edge, ev=ev, tennis=tennis_blocked(item))
         enriched = dict(item)
+        # Every export rechecks the card. Keep the original raw forecast for the
+        # value test and avoid reviving a conflicting alias on that second pass.
+        if model_prob is None:
+            for alias in ("model_prob", "calibrated_probability", "calibrated_prob"):
+                if alias in enriched:
+                    enriched[alias] = None
+        else:
+            if "model_prob" in enriched:
+                enriched["model_prob"] = model_prob
+            if (model_source in {"calibrated_probability", "calibrated_prob"}
+                    and not safe_text(item.get("original_model_probability"))):
+                raw = safe_text(item.get("model_probability")) or safe_text(item.get("model_prob"))
+                if raw:
+                    enriched["original_model_probability"] = probability(raw)
         enriched.update({
             "model_probability": model_prob,
             "model_probability_source": safe_text(item.get("model_probability_source")) or model_source,

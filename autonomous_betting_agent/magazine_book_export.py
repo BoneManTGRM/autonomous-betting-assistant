@@ -796,7 +796,7 @@ def _items(row: Any, keys: Iterable[str], fallback: list[str], limit: int, lang:
 
 
 def _report_probability(row: Any) -> float | None:
-    from .report_product_layer import model_probability
+    from autonomous_betting_agent.report_product_layer import model_probability
     return model_probability(_row(row))[0]
 
 

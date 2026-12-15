@@ -280,6 +280,16 @@ def verify_current_provider_match(row: Any, now: datetime | None = None) -> dict
     price = _price(data)
     raw = raw_model_probability({k: data[k] for k in ("model_probability", "model_prob") if _present(data.get(k))})
     prob = _prob(data) if raw is not None else None
+    # Studio displays the selected probability in both aliases after calibration.
+    # A preserved forecast may veto publication, never rescue a missing raw input.
+    if raw is not None and _present(data.get("original_model_probability")):
+        original_raw = raw_model_probability({"model_probability": data["original_model_probability"]})
+        if original_raw is None:
+            prob = None
+        elif raw == prob and _first(data, "calibrated_probability", "calibrated_prob"):
+            raw = original_raw
+        else:
+            raw = min(raw, original_raw)
     # Report data frames can contain null columns from unrelated market types.
     # Keep the original nonblank values for conflict detection before formatting.
     contract = {

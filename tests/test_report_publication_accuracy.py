@@ -207,3 +207,36 @@ def test_report_forecast_precedence_does_not_replace_low_probability_with_legacy
     row["calibrated_probability"] = "2%"
     assert model_probability(row) == (.02, "calibrated_probability")
     assert "2%" in _why(row, "en")[0]
+
+
+@pytest.mark.parametrize("change", [
+    {"model_probability": "1%", "model_prob": .98},
+    {"model_probability": "bad", "learned_model_probability": .98},
+    {"model_probability": "bad", "calibrated_probability": .98},
+    {"calibrated_probability": "1%", "calibrated_prob": .98},
+])
+def test_invalid_forecast_cannot_reappear_on_second_report_pass(change):
+    from autonomous_betting_agent.magazine_book_export import _why
+    from autonomous_betting_agent.report_product_layer import model_probability
+
+    row = receipt(datetime.now(timezone.utc), **change)
+    state = build_report_studio_state([row], MagazineBrand(), source_note="session:test")
+    for card in (state.cards.iloc[0].to_dict(), json.loads(state.exports.json_text)[0]):
+        assert card['model_probability'] in (None, '')
+        assert card['expected_value_per_unit'] in (None, '')
+        assert model_probability(card)[0] is None
+        assert not card['official_publish_ready']
+        assert "not supplied" in _why(card, "en")[0]
+
+
+@pytest.mark.parametrize("raw, permitted", [(.60, True), (.01, False)])
+def test_original_forecast_is_preserved_for_calibrated_price_check(raw, permitted):
+    row = receipt(datetime.now(timezone.utc), model_probability=raw, model_prob=f"{raw:.0%}",
+                  calibrated_probability="55%")
+    state = build_report_studio_state([row], MagazineBrand(), source_note="session:test")
+    for card in (state.cards.iloc[0].to_dict(), json.loads(state.exports.json_text)[0]):
+        assert card["original_model_probability"] == raw
+        assert gate.verify_current_provider_match(card)["raw_model_probability"] == raw
+        assert card["model_probability"] == card["model_prob"] == .55
+        assert bool(card["official_publish_ready"]) is permitted
+        assert (card["report_verification_class"] == gate.VERIFIED_BUYER_PICK) is permitted
