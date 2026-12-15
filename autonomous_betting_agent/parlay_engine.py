@@ -19,19 +19,20 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Mapping
 
 from .market_quote import (
-    MAX_AGE, PRICE_TIMES, START_FIELDS, TRUE, decimal_odds, market_name, number,
+    MAX_AGE, PRICE_TIMES, START_FIELDS, TRUE, _contradicts, _denied, decimal_odds, market_name, number,
     probability, selection_key as quote_selection, utc_time, calibrated_probability,
 )
 from .report_display_contract import canonical_market_row
 from .report_public_quality import first_value, market_type
+from .report_verification_gate import _restriction, provider_match_denied, quote_state_blocked, source_denies_value
 
-VERSION = "parlay-v2.1"
+VERSION = "parlay-v2.2"
 PLAYABLE, RESEARCH, NO_BET = "PLAYABLE", "RESEARCH", "NO BET"
 Row = Mapping[str, Any]
 MAX_LEGS = 12
 EVENT_FIELDS = ("event", "event_name", "public_event", "matchup", "game", "unique_event_key")
 CHOICE_FIELDS = ("selection", "pick", "prediction", "public_pick", "selected_pick", "unique_pick_key")
-BOOK_FIELDS = ("sportsbook", "book", "bookmaker", "site", "verified_book", "quote_book", "provider_book")
+BOOK_FIELDS = ("sportsbook", "book", "bookmaker", "site", "verified_book", "quote_book", "provider_book", "best_bookmaker")
 
 
 def _norm(row: Row, *fields: str) -> str:
@@ -277,11 +278,28 @@ def _receipt(ticket: Row, key: str, legs: list[_Leg], now: datetime) -> tuple:
     book = _norm(ticket, "sportsbook")
     price = decimal_odds(ticket)
     observed = utc_time(first_value(ticket, *PRICE_TIMES))
-    manual = (_norm(ticket, "source_mode") == "manual_verified" and ticket.get("manual_attestation") is True)
-    provider = (_norm(ticket, "source_mode") == "provider" and ticket.get("provider_verified") is True
-                and first_value(ticket, "provider"))
+    mode = _norm(ticket, "source_mode")
+    methods = {_norm(ticket, k) for k in ("verification_method", "price_verification_method")} - {""}
+    manual = (mode == "manual_verified" and ticket.get("manual_attestation") is True
+              and methods <= {"manual", "operator", "manual_entry", "manual_verified"}
+              and not _denied(ticket, "operator_attestation", "price_attested"))
+    provider = (mode == "provider" and ticket.get("provider_verified") is True and first_value(ticket, "provider")
+                and methods <= {"provider", "automated_provider"}
+                and not _denied(ticket, "current_provider_verified")
+                and not _contradicts(ticket, first_value(ticket, "provider"), "odds_provider", "api_provider"))
     if not (_identifies(ticket, key, legs) and book and all(l.book == book for l in legs)
             and price and (manual or provider) and observed and timedelta(0) <= now - observed < MAX_AGE):
+        return None, {}
+    # The combined quote can be withdrawn even while every leg remains open.
+    if (quote_state_blocked(ticket)[0] or provider_match_denied(ticket) or _restriction(ticket)
+            or source_denies_value(ticket) or _contradicts(ticket, mode, "report_source_mode")):
+        return None, {}
+    # A ticket covers several events. Its pre-event window ends at the first start.
+    starts = [utc_time(first_value(leg.row, *START_FIELDS)) for leg in legs]
+    if not starts or any(t is None or t <= now for t in starts):
+        return None, {}
+    first_start = min(starts)
+    if any(utc_time(ticket[k]) != first_start for k in START_FIELDS if first_value(ticket, k)):
         return None, {}
     # A quote on an older market snapshot must be refreshed before it can
     # bind to a later line or price, even when both snapshots are recent.
@@ -291,18 +309,18 @@ def _receipt(ticket: Row, key: str, legs: list[_Leg], now: datetime) -> tuple:
     if (any(_norm(ticket, k) not in {"", book} for k in BOOK_FIELDS)
             or any(utc_time(ticket[k]) != observed for k in PRICE_TIMES if first_value(ticket, k))
             or any(_norm(ticket, k) not in {"", "0", "no", "false"} for k in (
-                "estimated_price", "estimated_parlay_price", "is_estimate", "is_demo", "synthetic",
+                "estimated_price", "estimated_parlay_price", "is_estimate", "is_estimated", "is_demo", "synthetic",
                 "fallback_used", "is_live", "synthetic_fixture", "stale", "stale_line", "expired",
                 "is_synthetic", "demo", "demo_data", "is_demo_data", "is_fixture", "live", "in_play"))
             or any(_norm(ticket, k) not in {"", "exact", "sportsbook", "sportsbook_returned_parlay_price"}
                    for k in ("price_source", "pricing_source"))
-            or any(_norm(ticket, k) not in TRUE for k in ("price_verified", "quote_matched", "odds_verified",
-                                                         "market_verified", "odds_value_supported")
-                   if first_value(ticket, k))
+            or _denied(ticket, "price_verified", "quote_matched", "odds_verified", "line_verified",
+                       "market_verified", "odds_value_supported")
             or any(_norm(ticket, k) not in {"", "open", "active", "verified", "available"}
-                   for k in ("status", "market_status", "price_status", "odds_status", "line_status"))):
+                   for k in ("status", "market_status", "price_status", "odds_status", "line_status",
+                             "ticket_status", "quote_status"))):
         return None, {}
-    expiry = observed + MAX_AGE
+    expiry = min(observed + MAX_AGE, first_start)
     if first_value(ticket, "expires_at_utc"):
         supplied = utc_time(ticket.get("expires_at_utc"))
         if not supplied or supplied <= now:
