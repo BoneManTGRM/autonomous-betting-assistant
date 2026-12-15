@@ -6,7 +6,7 @@ from typing import Any, Mapping
 
 import pandas as pd
 
-from .report_product_layer import decimal_price, has_verified_odds, probability, safe_float, safe_text, tennis_blocked
+from .report_product_layer import decimal_price, has_report_price, probability, safe_float, safe_text, tennis_blocked
 from .report_accounting import accounting_result, GRADE_FIELDS as GRADE_COLUMNS, NET_FIELDS as PNL_COLUMNS
 
 WIN_TOKENS = {"win", "won", "winner", "w", "graded_win", "cash", "cashed", "success"}
@@ -62,7 +62,7 @@ def price_value(edge: float | None, ev: float | None) -> str:
 def data_issue_reason(row: Mapping[str, Any]) -> str:
     if tennis_blocked(row):
         return "Unsupported sport"
-    if not has_verified_odds(row) or not math.isfinite(decimal_price(row)):
+    if not has_report_price(row) or not math.isfinite(decimal_price(row)):
         return "Missing or unverified odds"
     if probability(row.get("model_probability")) is None:
         return "Missing independent model probability"

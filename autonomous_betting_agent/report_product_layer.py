@@ -285,6 +285,13 @@ def market_source(row: Mapping[str, Any]) -> str:
 
 
 def has_verified_odds(row: Mapping[str, Any]) -> bool:
+    from .report_verification_gate import verify_current_provider_match
+
+    return verify_current_provider_match(row)["odds_verified"]
+
+
+def has_report_price(row: Mapping[str, Any]) -> bool:
+    """A price for historical arithmetic carries no current verification."""
     source = market_source(row).lower()
     return bool(source) and not any(token in source for token in UNVERIFIED_SOURCE_TOKENS) and decimal_price(row) is not None
 
@@ -425,9 +432,9 @@ def enrich_rows(rows: pd.DataFrame | list[Mapping[str, Any]], *, language: str =
         price = decimal_price(item)
         odds_ok = has_verified_odds(item)
         model_prob, model_source = model_probability(item)
-        market_prob = (1.0 / price) if price and odds_ok else None
+        market_prob = (1.0 / price) if price and has_report_price(item) else None
         edge = None if model_prob is None or market_prob is None else model_prob - market_prob
-        ev = None if model_prob is None or price is None or not odds_ok else model_prob * price - 1.0
+        ev = None if model_prob is None or price is None or market_prob is None else model_prob * price - 1.0
         lane = classify_lane(odds_ok=odds_ok, model_prob=model_prob, edge=edge, ev=ev, tennis=tennis_blocked(item))
         enriched = dict(item)
         # Every export rechecks the card. Keep the original raw forecast for the

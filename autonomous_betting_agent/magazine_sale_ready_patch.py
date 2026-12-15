@@ -4,6 +4,7 @@ from io import BytesIO
 from typing import Any, Iterable
 import re
 from .report_display_contract import context_items, tr as display_tr, language as display_language, canonical_market_row, accounting_quarantined, team_items, display_decision
+from .report_display_contract import archive_fields, is_archive
 from .report_public_quality import build_full_market_label
 
 # Regression markers kept for overlay plumbing tests:
@@ -449,11 +450,15 @@ def _overlay_metric_strip(patched: Any, draw: Any, row: dict[str, Any], lang: st
     else:
         risk = display_tr("ACCOUNTING REVIEW" if accounting_quarantined(row) else "VERIFY", lang)
         units = display_tr("NO ACTION", lang)
+        if is_archive(row) and not accounting_quarantined(row):
+            risk = "ARCHIVO" if lang == "es" else "ARCHIVE"
     draw.rectangle((344, 462, 1060, 556), fill=black)
     for label, value, color, x, width in cells(odds, confidence, edge, ev, units, risk):
         label = {"CONFIDENCE": "MODEL P", "TARGET": "STAKE (u)", "UNITS": "STAKE (u)", "EV": "STORED EV" if not actionable else "MODEL EV"}.get(label, label)
         if not actionable and label in {"MODEL P", "EDGE", "STORED EV", "RISK", "STAKE (u)"}:
             color = (241, 184, 45)
+        if lang == "es" and str(value).casefold() == "data unavailable":
+            value = "SIN DATO"
         metric(draw, x, 462, width, display_tr(label, lang), value, color or green, lang)
     draw.line((1060, 463, 1060, 555), fill=cream, width=1)
 
@@ -472,6 +477,8 @@ def _overlay_evidence_panel(patched: Any, draw: Any, row: dict[str, Any], lang: 
     pairs = _truth_pairs(row, lang)[:4]
     if accounting_quarantined(row):
         pairs = [('TRUTH', 'ACCOUNTING REVIEW'), ('PRICE STATUS', 'RESEARCH ONLY'), ('SAVED PRICE', _first(row, 'decimal_price', 'decimal_odds', 'odds', default='Missing')), ('TIMESTAMP', _first(row, 'source_observed_at', 'provider_timestamp', 'price_timestamp', 'captured_at_utc', default='Missing'))]
+    elif is_archive(row) and not _demonstration_mode(row):
+        pairs = archive_fields(row, lang)
     y = 969
     for label, value in pairs:
         label_text, value_text = tr(label, lang).upper(), tr(value, lang)
@@ -540,7 +547,14 @@ def _overlay_page_one_context(patched: Any, image: Any, row: dict[str, Any], lan
     _overlay_evidence_panel(patched, draw, row, lang)
     overflow = list(image.info.get('_aba_overflow_notes', []))
     red = getattr(patched, 'RED', (190, 30, 28))
-    if not _demonstration_mode(row):
+    archive = is_archive(row) and not _demonstration_mode(row) and not accounting_quarantined(row)
+    if archive:
+        patched._section(draw, 20, 585, 320, 300, "REGISTRO HISTÓRICO" if lang == "es" else "ARCHIVE NOTES", red, lang)
+        notes = (["Solo consulta. El momio es histórico.", "El resultado no demuestra que existiera un pronóstico previo."]
+                 if lang == "es" else ["For reference only. The price is historical.",
+                                       "The result does not establish a pregame forecast."])
+        _draw_readable_bullets(patched, draw, 44, 655, notes, 272, 210, red, lang)
+    elif not _demonstration_mode(row):
         draw.rectangle((23, 641, 337, 882), fill=cream)
         _draw_readable_bullets(patched, draw, 44, 655, patched._why(row, lang), 272, 210, red, lang, overflow=overflow, title='Fundamento' if lang == 'es' else 'Rationale')
     for side, x, accent in (('away', 376, red), ('home', 730, blue)):
@@ -560,8 +574,8 @@ def _overlay_page_one_context(patched: Any, image: Any, row: dict[str, Any], lan
     accent = getattr(patched, 'GREEN', (61, 205, 84)) if actionable else (241, 184, 45)
     draw.rounded_rectangle((20, 1374, 1060, 1532), radius=14, fill=black, outline=accent, width=3)
     draw.rectangle((20, 1374, 250, 1532), fill=blue if not actionable else accent)
-    draw.text((40, 1404), tr('FINAL', lang), font=patched._font(30, True), fill=cream)
-    rec = tr('RECOMMENDATION', lang)
+    draw.text((40, 1404), 'ESTADO' if archive and lang == 'es' else tr('FINAL', lang), font=patched._font(30, True), fill=cream)
+    rec = ("FINAL" if lang == "es" else "STATUS") if archive else tr('RECOMMENDATION', lang)
     draw.text((40, 1450), rec, font=patched._fit(rec, 190, 24, 12, True), fill=cream)
     action_text = tr(action, lang).upper()
     draw.text((284, 1400), action_text, font=patched._fit(action_text, 720, 42, 16, True), fill=accent)
@@ -569,6 +583,9 @@ def _overlay_page_one_context(patched: Any, image: Any, row: dict[str, Any], lan
     if not _demonstration_mode(row):
         draw.rectangle((23, 1241, 337, 1350), fill=cream)
         risk_rows = [display_tr('Accounting review required before report publication.' if accounting_quarantined(row) else 'Conflicting market values' if row.get('report_market_issue') else 'Verify lineup/news before entry.', lang), display_tr('Confirm current price before entry.' if actionable else 'No actionable stake; price verification is required.', lang)]
+        if archive and not row.get("report_market_issue"):
+            risk_rows = (["Sin apuesta.", "No aplica a mercados actuales."] if lang == "es" else
+                         ["No bet.", "Not valid for current markets."])
         _draw_readable_bullets(patched, draw, 44, 1246, risk_rows, 272, 98, red, lang, overflow=overflow, title='Riesgos' if lang == 'es' else 'Risk checks')
     draw.rounded_rectangle((350, 1174, 1064, 1358), radius=16, fill=paper + (255,), outline=paper + (255,), width=4)
     if callable(getattr(patched, "_section", None)):
@@ -580,6 +597,8 @@ def _overlay_page_one_context(patched: Any, image: Any, row: dict[str, Any], lan
     # Header context is an explicit status, independent of provider prose locale.
     from .report_public_quality import is_saved_source
     header = display_tr("Saved-source report. Verify current provider price before publishing." if is_saved_source(row) else "Current provider verification is incomplete." if not display_decision(row)["report_display_actionable"] else "Source verification is distinct from model accuracy.", lang)
+    if archive:
+        header = "Archivo histórico. Sin recomendación de apuesta." if lang == "es" else "Historical record. No betting recommendation."
     if accounting_quarantined(row):
         header = display_tr("Accounting review required before report publication.", lang)
     draw.rectangle((36, 388, 610, 451), fill=paper)

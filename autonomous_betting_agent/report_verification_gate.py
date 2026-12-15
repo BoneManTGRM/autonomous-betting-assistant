@@ -194,6 +194,10 @@ def _source_current(data: Mapping[str, Any]) -> tuple[bool, str]:
 
 def quote_state_blocked(data: Mapping[str, Any]) -> tuple[bool, str]:
     """Check source state independently of single-event or ticket start times."""
+    sources = _blob(data, ("source_mode", "data_source", "odds_source", "source", "source_label",
+                            "price_source", "odds_status", "report_source", "report_source_mode", "ledger_type"))
+    if re.search(r"\b(?:archive[ds]?|archival|historical|history|offline|simulated)\b", re.sub(r"[-_]+", " ", sources)):
+        return True, "Archived or simulated data cannot verify a current price."
     if _flag(data, "report_accounting_quarantined"):
         return True, "Accounting review required before report publication."
     if _flag(data, "superseded_quote"):
@@ -216,7 +220,7 @@ def quote_state_blocked(data: Mapping[str, Any]) -> tuple[bool, str]:
              "cancelled", "canceled", "is_cancelled", "is_canceled", "settled", "is_settled",
              "odds_stale", "stale_odds", "is_stale", "price_stale", "stale", "stale_line") or re.search(
         r"\b(?:cancel\w*|blocked|do not publish|post start|started|in progress|in ?play|live|unsafe|void(?:ed)?|final|finished|"
-        r"completed|settled|graded|expired|unverified|stale|closed|suspended|postponed|abandoned|unavailable)\b", statuses
+        r"completed|settled|graded|expired|unverified|stale|closed|suspended|postponed|abandoned|unavailable|withdrawn|superseded|rejected|declined)\b", statuses
     ):
         return True, "Market is stale, blocked, final, or unsafe."
     return False, ""
@@ -358,6 +362,12 @@ def verify_current_provider_match(row: Any, now: datetime | None = None) -> dict
         "raw_model_probability": raw,
         "expires_at_utc": expiry.isoformat() if expiry else "",
         "verified": all(checks.values()),
+        # A matched price can have negative value or lack an independent model.
+        # The quote itself must still pass every identity and time check.
+        "odds_verified": all(checks[k] for k in (
+            "contract", "event_id", "selection", "market_type", "exact_line",
+            "price", "timestamp", "source_current", "not_blocked",
+        )),
         "checks": checks,
         "reasons": reasons,
         "market_label": build_full_market_label(data),
@@ -453,6 +463,7 @@ def classify_report_row(row: Any, now: datetime | None = None) -> dict[str, Any]
         "verified_market_label": info["market_label"],
         "full_market_label": info["market_label"],
         "provider_event_id": info["provider_event_id"] or data.get("provider_event_id", ""),
+        "odds_verified": info["odds_verified"],
         "verified_price": info["verified_price"],
         "verified_line": info["verified_line"],
         "verified_timestamp": info["verified_timestamp"],
