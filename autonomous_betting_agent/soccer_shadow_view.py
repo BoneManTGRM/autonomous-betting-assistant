@@ -73,8 +73,8 @@ def _prepare(tr, outcomes):
 def _review(tr, outcomes):
     st.caption(tr("Use final scores only. Allow at least 90 minutes after kickoff. Results are unauthenticated.",
                   "Usa solo marcadores finales. Espera al menos 90 minutos después del inicio. Los resultados no están autenticados."))
-    prior = st.file_uploader(tr("Original pregame records · up to 200 JSON files",
-                                "Registros originales previos al partido · hasta 200 archivos JSON"),
+    prior = st.file_uploader(tr("Original pregame records · up to 200 JSON files, 256 KB each",
+                                "Registros originales previos al partido · hasta 200 archivos JSON de 256 KB cada uno"),
                              type="json", accept_multiple_files=True, key=PREFIX + "prior", max_upload_size=2)
     results = st.file_uploader(tr("Updated Football-Data results CSV", "CSV actualizado de resultados de Football-Data"),
                                type="csv", max_upload_size=2, key=PREFIX + "results")
@@ -136,13 +136,16 @@ def _archive(tr):
                f"{tr('Match dates', 'Fechas de partidos')} {summary['day_count']}  |  "
                f"{tr('History rows excluded', 'Filas históricas excluidas')} {len(result['history_exclusions'])}")
     if n:
-        st.dataframe([{tr("Forecast", "Pronóstico"): label,
-                       tr("Correct", "Aciertos"): f"{summary[key]['hits']} ({summary[key]['accuracy']:.1%})",
-                       "Brier": f"{summary[key]['brier']:.5f}",
-                       tr("Log loss", "Pérdida logarítmica"): f"{summary[key]['log_loss']:.5f}",
-                       "ECE": f"{summary[key]['ece10']:.2%}"}
-                      for key, label in [("model", tr("Model", "Modelo")),
-                                         ("market", tr("Market without margin", "Mercado sin margen"))]], hide_index=True)
+        def column(key):
+            scores = summary[key]
+            return [f"{scores['hits']} ({scores['accuracy']:.1%})", f"{scores['brier']:.5f}",
+                    f"{scores['log_loss']:.5f}", f"{scores['ece10']:.2%}"]
+
+        # Put metrics down the page so neither forecast disappears off a phone screen.
+        st.table({tr("Metric", "Métrica"): [tr("Correct", "Aciertos"), "Brier",
+                                             tr("Log loss", "Pérdida logarítmica"), "ECE"],
+                  tr("Model", "Modelo"): column("model"), tr("Market", "Mercado"): column("market")},
+                 hide_index=True)
         st.caption(tr("Lower Brier, log loss and calibration error (ECE) are better. Correct counts the most likely outcome. These scores do not measure betting returns.",
                       "Un valor menor de Brier, pérdida logarítmica y error de calibración (ECE) es mejor. Aciertos cuenta el resultado más probable. Estos datos no miden la rentabilidad."))
         if summary["interval_95"]:

@@ -58,20 +58,26 @@ section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] h3 { margin
 </style>
 '''
 GLOBAL_UPLOAD_ES_CSS = '''<style>
-div[data-testid="stFileUploader"] button,
-div[data-testid="stFileUploader"] button * { font-size: 0 !important; line-height: 0 !important; }
-div[data-testid="stFileUploader"] button::after { content: "Subir"; font-size: 1rem !important; line-height: 1.2 !important; white-space: nowrap !important; }
-body div[data-testid="stFileUploader"] button div p::after,
-body div[data-testid="stFileUploader"] button p::after,
-body div[data-testid="stFileUploader"] button span::after,
-body div[data-testid="stFileUploader"] button *::after { content: none !important; display: none !important; }
-div[data-testid="stFileUploader"] [data-testid="stFileUploaderFileName"],
-div[data-testid="stFileUploader"] small { font-size: 0 !important; }
-div[data-testid="stFileUploader"] small::after { content: "Archivo compatible"; font-size: .9rem !important; }
-div[data-testid="stFileUploader"] section > div > span,
-div[data-testid="stFileUploader"] section > div > div > span { font-size: 0 !important; }
-div[data-testid="stFileUploader"] section > div > span::after,
-div[data-testid="stFileUploader"] section > div > div > span::after { content: "200 MB por archivo"; font-size: .9rem !important; }
+/* Streamlit renders separate buttons for adding and removing selected files.
+   Translate only the initial upload button. Keep the native + and × icons. */
+div[data-testid="stFileUploader"] button[data-testid="stBaseButton-secondary"],
+div[data-testid="stFileUploader"] button[data-testid="stBaseButton-secondary"] * {
+  font-size: 0 !important; line-height: 0 !important;
+}
+div[data-testid="stFileUploader"] button[data-testid="stBaseButton-secondary"]::after {
+  content: "Subir"; font-size: 1rem !important; line-height: 1.2 !important; white-space: nowrap !important;
+}
+body div[data-testid="stFileUploader"] button *::after,
+body div[data-testid="stFileUploader"] [data-testid="stFileChipDeleteBtn"]::after {
+  content: none !important; display: none !important;
+}
+div[data-testid="stFileUploaderDropzoneInstructions"] span { font-size: 0 !important; }
+div[data-testid="stFileUploaderDropzoneInstructions"] span::after {
+  content: "Archivo compatible"; font-size: .9rem !important;
+}
+[class*="st-key-aba_prospective_v1_soccer_v1_"] div[data-testid="stFileUploaderDropzoneInstructions"] span::after {
+  content: "Hasta 2 MB por archivo";
+}
 </style>
 '''
 

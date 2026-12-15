@@ -49,7 +49,7 @@ def test_create_and_expire_download(backend, lang):
     assert len(app.get("download_button")) == 1
     assert app.dataframe[0].value.iloc[0, 1] == "1.00%"
     app.text_input(key=PREFIX+"home").set_value("New").run()
-    assert not app.get("download_button") and not app.dataframe
+    assert not app.get("download_button") and not app.dataframe and not app.table
     app.radio(key="aba_prospective_v1_mode").set_value("legacy").run()
     assert not app.exception and not app.file_uploader and not app.get("download_button")
     app.radio(key="aba_prospective_v1_mode").set_value("soccer").run()
@@ -85,7 +85,7 @@ def test_review_preserves_coverage_and_never_shows_unscored_metrics(backend, lan
             assert "0.0%" in app.metric[0].value and len(app.dataframe) == 1
         else:
             assert app.error and "private detail" not in app.error[0].value
-            assert not app.get("download_button") and not app.dataframe
+            assert not app.get("download_button") and not app.dataframe and not app.table
 
 
 def test_downloaded_packet_roundtrips_through_real_backend(monkeypatch):
@@ -144,6 +144,9 @@ def test_historical_comparison_is_separate_from_pregame_receipts(lang):
         app.file_uploader(key=PREFIX+key).upload(key+".csv", (header+games).encode(), "text/csv")
     app.button(key=PREFIX+"replay").click().run()
     assert not app.exception and not app.error and app.metric[0].value == "1 / 1"
-    assert len(app.dataframe[0].value) == 2 and len(app.get("download_button")) == 1
+    metrics = app.table[0].value
+    assert list(metrics.columns) == (["Métrica", "Modelo", "Mercado"] if lang == "es" else ["Metric", "Model", "Market"])
+    assert metrics.shape == (4, 3) and metrics.iloc[3, 0] == "ECE"
+    assert metrics.iloc[0, 2] == "0 (0.0%)" and len(app.get("download_button")) == 1
     app.radio(key=PREFIX+"stage").set_value("pregame").run()
-    assert not app.get("download_button") and not app.dataframe
+    assert not app.get("download_button") and not app.dataframe and not app.table
