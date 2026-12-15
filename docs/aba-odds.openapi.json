@@ -1,0 +1,329 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "ABA Odds",
+    "version": "1.0.0",
+    "description": "Private loopback comparisons for research. Send a bearer token on every request to the exact loopback host and port. Browser Origin headers are rejected. Each data GET reads the configured snapshot again."
+  },
+  "servers": [{"url":"http://127.0.0.1:8717"}],
+  "security": [{"bearerAuth":[]}],
+  "paths": {
+    "/health": {
+      "get": {
+        "operationId": "health",
+        "summary": "Check local service status and snapshot configuration",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {"application/json":{"schema":{"$ref":"#/components/schemas/Health"}}}
+          },
+          "401": {"$ref":"#/components/responses/Error"},
+          "403": {"$ref":"#/components/responses/Error"},
+          "default": {"$ref":"#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/sports": {
+      "get": {
+        "operationId": "listSports",
+        "summary": "List distinct sports in the current snapshot",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {"application/json":{"schema":{"$ref":"#/components/schemas/Sports"}}}
+          },
+          "401": {"$ref":"#/components/responses/Error"},
+          "403": {"$ref":"#/components/responses/Error"},
+          "default": {"$ref":"#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/events": {
+      "get": {
+        "operationId": "listEvents",
+        "summary": "List fixtures without market prices",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {"application/json":{"schema":{"$ref":"#/components/schemas/Events"}}}
+          },
+          "401": {"$ref":"#/components/responses/Error"},
+          "403": {"$ref":"#/components/responses/Error"},
+          "default": {"$ref":"#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/odds": {
+      "get": {
+        "operationId": "listOdds",
+        "summary": "Read the configured snapshot and optionally narrow the comparison",
+        "description": "Supply each filter at most once. All must match exactly, including case. The market filter also removes other markets from matching events.",
+        "parameters": [
+          {"name":"sport_key","in":"query","schema":{"type":"string","minLength":1}},
+          {"name":"event_id","in":"query","schema":{"type":"string","minLength":1}},
+          {"name":"market","in":"query","schema":{"type":"string","enum":["h2h","totals","spreads"]}}
+        ],
+        "responses": {
+          "200": {"description":"Success","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Odds"}}}},
+          "401": {"$ref":"#/components/responses/Error"},
+          "403": {"$ref":"#/components/responses/Error"},
+          "default": {"$ref":"#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/compare/{format}": {
+      "post": {
+        "operationId": "compareOdds",
+        "summary": "Compare one upload without changing the configured snapshot",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "format",
+            "required": true,
+            "schema": {"type":"string","enum":["football_data","odds_json","quotes_csv"]}
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Raw UTF-8 body of 1 to 2,000,000 bytes with Content-Length. Send a JSON array for odds_json or CSV text for quotes_csv or football_data. No compression, multipart or chunked framing.",
+          "content": {
+            "application/json": {
+              "schema": {"type":"array","items":{"$ref":"#/components/schemas/InputEvent"},"minItems":1,"maxItems":2500}
+            },
+            "text/csv": {"schema":{"type":"string","minLength":1,"maxLength":2000000}},
+            "application/octet-stream": {"schema":{"type":"string","format":"binary"}}
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {"application/json":{"schema":{"$ref":"#/components/schemas/Comparison"}}}
+          },
+          "401": {"$ref":"#/components/responses/Error"},
+          "403": {"$ref":"#/components/responses/Error"},
+          "default": {"$ref":"#/components/responses/Error"}
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {"bearerAuth":{"type":"http","scheme":"bearer","description":"Value of ABA_ODDS_TOKEN. Keep private."}},
+    "responses": {
+      "Error": {
+        "description": "Sanitized error. 400 malformed input, 401 missing or invalid token, 403 Host or Origin rejected, 404 no snapshot or unknown route, 411 missing length, 413 oversized body, 422 rejected upload, 503 unreadable or invalid snapshot.",
+        "content": {"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}
+      }
+    },
+    "schemas": {
+      "Health": {
+        "type": "object",
+        "required": ["ok","snapshot_configured"],
+        "properties": {"ok":{"const":true},"snapshot_configured":{"type":"boolean"}}
+      },
+      "Metadata": {
+        "type": "object",
+        "required": ["schema","as_of_utc","source","research_only","actionable"],
+        "properties": {
+          "schema": {"const":"aba-odds-v1"},
+          "as_of_utc": {"type":"string","format":"date-time"},
+          "source": {"type":"string","enum":["football_data","odds_json","quotes_csv"]},
+          "research_only": {"const":true},
+          "actionable": {"const":false}
+        }
+      },
+      "Sports": {
+        "allOf": [
+          {"$ref":"#/components/schemas/Metadata"},
+          {
+            "type": "object",
+            "required": ["sports"],
+            "properties": {
+              "sports": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["sport_key","sport_title"],
+                  "properties": {"sport_key":{"type":"string","minLength":1},"sport_title":{"type":"string","minLength":1}}
+                },
+                "minItems": 0
+              }
+            }
+          }
+        ]
+      },
+      "Fixture": {
+        "type": "object",
+        "required": ["id","sport_key","sport_title","home_team","away_team","commence_time"],
+        "properties": {
+          "id": {"type":"string","minLength":1},
+          "sport_key": {"type":"string","minLength":1},
+          "sport_title": {"type":"string","minLength":1},
+          "home_team": {"type":"string","minLength":1},
+          "away_team": {"type":"string","minLength":1},
+          "commence_time": {"type":"string","format":"date-time"}
+        }
+      },
+      "Events": {
+        "allOf": [
+          {"$ref":"#/components/schemas/Metadata"},
+          {
+            "type": "object",
+            "required": ["events"],
+            "properties": {"events":{"type":"array","items":{"$ref":"#/components/schemas/Fixture"},"minItems":0}}
+          }
+        ]
+      },
+      "Odds": {
+        "allOf": [
+          {"$ref":"#/components/schemas/Metadata"},
+          {
+            "type": "object",
+            "required": ["events"],
+            "properties": {
+              "events": {"type":"array","items":{"$ref":"#/components/schemas/Event"},"minItems":0},
+              "exclusions": {
+                "type": "object",
+                "description": "Counts by exclusion reason. Omitted for filtered GETs.",
+                "additionalProperties": {"type":"integer","minimum":0}
+              }
+            }
+          }
+        ]
+      },
+      "Comparison": {"allOf":[{"$ref":"#/components/schemas/Odds"},{"type":"object","required":["exclusions"]}]},
+      "Event": {
+        "allOf": [
+          {"$ref":"#/components/schemas/Fixture"},
+          {
+            "type": "object",
+            "required": ["markets"],
+            "properties": {"markets":{"type":"array","items":{"$ref":"#/components/schemas/Market"},"minItems":1}}
+          }
+        ]
+      },
+      "Market": {
+        "description": "Ordered sides are home, away and optional Draw for h2h, home then away for spreads, Over then Under for totals. Line is the home spread, total or null for h2h.",
+        "type": "object",
+        "required": ["key","line","book_count","books","outcomes","timing","expires_at","conditional_on_no_push"],
+        "properties": {
+          "key": {"type":"string","enum":["h2h","totals","spreads"]},
+          "line": {"type":["number","null"]},
+          "book_count": {"type":"integer","minimum":1},
+          "books": {"type":"array","items":{"$ref":"#/components/schemas/Book"},"minItems":1},
+          "outcomes": {"type":"array","items":{"$ref":"#/components/schemas/Side"},"minItems":2,"maxItems":3},
+          "timing": {"enum":["historical","recent","undated"]},
+          "expires_at": {"type":["string","null"],"format":"date-time"},
+          "conditional_on_no_push": {"type":"boolean"}
+        },
+        "if": {"properties":{"key":{"const":"h2h"}}},
+        "then": {"properties":{"line":{"type":"null"},"outcomes":{"items":{"properties":{"point":{"type":"null"}}}}}},
+        "else": {
+          "properties": {
+            "line": {"type":"number"},
+            "outcomes": {"maxItems":2,"items":{"properties":{"point":{"type":"number"}}}},
+            "books": {"items":{"properties":{"prices":{"maxItems":2}}}}
+          }
+        }
+      },
+      "Book": {
+        "type": "object",
+        "required": ["key","title","prices","overround","observed_at","expires_at"],
+        "properties": {
+          "key": {"type":"string","minLength":1},
+          "title": {"type":"string","minLength":1},
+          "prices": {
+            "type": "array",
+            "items": {"type":"number","exclusiveMinimum":1},
+            "minItems": 2,
+            "maxItems": 3,
+            "description": "Decimal prices in the same order as outcomes."
+          },
+          "overround": {"type":"number","description":"Sum of reciprocal prices minus one."},
+          "observed_at": {"type":["string","null"],"format":"date-time"},
+          "expires_at": {"type":["string","null"],"format":"date-time"}
+        }
+      },
+      "Side": {
+        "type": "object",
+        "required": [
+          "name",
+          "point",
+          "best_price",
+          "best_book",
+          "observed_at",
+          "expires_at",
+          "implied_probability",
+          "market_probability",
+          "fair_market_odds"
+        ],
+        "properties": {
+          "name": {"type":"string","minLength":1},
+          "point": {"type":["number","null"]},
+          "best_price": {"type":"number","exclusiveMinimum":1},
+          "best_book": {"type":"string","minLength":1},
+          "observed_at": {"type":["string","null"],"format":"date-time"},
+          "expires_at": {"type":["string","null"],"format":"date-time"},
+          "implied_probability": {"type":"number","exclusiveMinimum":0,"maximum":1,"description":"Reciprocal of best_price."},
+          "market_probability": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1,
+            "description": "Mean of same-book probabilities after proportional margin removal."
+          },
+          "fair_market_odds": {"type":"number","minimum":1}
+        }
+      },
+      "Error": {"type":"object","required":["error"],"properties":{"error":{"type":"string","minLength":1}}},
+      "InputEvent": {
+        "allOf": [
+          {"$ref":"#/components/schemas/Fixture"},
+          {
+            "type": "object",
+            "required": ["bookmakers"],
+            "properties": {
+              "bookmakers": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["key","title","markets"],
+                  "properties": {
+                    "key": {"type":"string","minLength":1},
+                    "title": {"type":"string","minLength":1},
+                    "last_update": {"type":"string","format":"date-time"},
+                    "markets": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": ["key"],
+                        "properties": {
+                          "key": {"type":"string","enum":["h2h","totals","spreads"]},
+                          "last_update": {"type":"string","format":"date-time"},
+                          "outcomes": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "required": ["name","price"],
+                              "properties": {
+                                "name": {"type":"string","minLength":1},
+                                "price": {"type":"number","exclusiveMinimum":1},
+                                "point": {"type":["number","null"]},
+                                "last_update": {"type":"string","format":"date-time"}
+                              }
+                            },
+                            "minItems": 0
+                          }
+                        }
+                      },
+                      "minItems": 1
+                    }
+                  }
+                },
+                "minItems": 0
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

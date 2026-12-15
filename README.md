@@ -9,6 +9,8 @@ ABA Signal Pro is a proprietary, source-available sports analytics, proof-tracki
 
 **Important:** this software does not execute transactions, does not guarantee winners, and does not guarantee returns. It is an analytics and research system. Any real-world decision remains the responsibility of the user.
 
+[Compare odds without a paid provider](docs/ABA_ODDS.md) using manual entry, CSV, compatible JSON or the optional local API.
+
 ## Run locally
 
 Use Python 3.11 or 3.12 in a virtual environment.
