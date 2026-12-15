@@ -7,7 +7,7 @@ import hmac
 import math
 import secrets
 
-from .market_quote import utc_time
+from .market_quote import MAX_AGE, utc_time
 from .subscriber_exposure import event_token
 from . import market_optimizer_preview as optimizer
 
@@ -43,9 +43,11 @@ def reviews(profile, markets, *, tickets=(), joints=()):
     tickets and joints are server-side inputs only. Without both, this generates
     a zero-stake research comparison and never turns singles into a ticket.
     """
-    from .parlay_engine import search_parlays
+    from .parlay_engine import latest_joints, search_parlays
     from .subscriber_intelligence import _filter_reason, _personalize_row, stable_hash
 
+    tickets, joints = tuple(tickets), tuple(joints)
+    models = latest_joints(joints)
     books = defaultdict(list)
     for row in markets:
         if (row["final_action"] == optimizer.PLAYABLE_VALUE
@@ -74,6 +76,11 @@ def reviews(profile, markets, *, tickets=(), joints=()):
             if not result["estimated_price"]:
                 observed = utc_time(result["price_timestamp"])
                 expiry = min(expiry, utc_time(result["expires_at_utc"]))
+            if result["probability_lower"] is not None:
+                # Even an unpriced comparison must retire with the evidence
+                # behind its lower bound. Never extend it to a newer leg.
+                modeled = utc_time(models[result["ticket_id"]]["modeled_at_utc"])
+                expiry = min(expiry, modeled + MAX_AGE)
             if not observed <= now < expiry:
                 continue
             # A ticket cannot receive a lower risk classification than its legs.
@@ -82,14 +89,12 @@ def reviews(profile, markets, *, tickets=(), joints=()):
             approved = playable and profile["risk_level"] == "aggressive"
             reason = "eligible" if approved else ("risk level not allowed" if playable else "unverified combination")
             quote = _personalize_row(profile, legs[0])
-            from .subscriber_report import selection_label
-            descriptions = {False: [], True: []}
-            for leg in legs:
-                for es in descriptions:
-                    descriptions[es].append(
-                        f'{leg["event"]} · {utc_time(leg["event_start_utc"]):%Y-%m-%d %H:%M:%S} UTC · '
-                        f'{selection_label(leg, es)} '
-                        f'@ {leg["decimal_odds"]} ({leg["calibrated_probability"]:.2%})')
+            from .subscriber_report import ticket_leg_label
+            descriptions = {
+                es: [ticket_leg_label(leg, effect, es)
+                     for leg, effect in zip(legs, result["contributions"], strict=True)]
+                for es in (False, True)
+            }
             quote.update(
                 market_type="parlay", event_id="ticket:" + ":".join(sorted(event_token(e) for e in events)), leg_event_ids=events,
                 event=" + ".join(leg["event"] for leg in legs), selection=" | ".join(descriptions[False]),
@@ -107,11 +112,17 @@ def reviews(profile, markets, *, tickets=(), joints=()):
                 filter_reason=reason, why="verified ticket" if approved else "", why_not="" if approved else reason,
                 ticket_profile=stable_hash("recipient", profile), estimated_price=result["estimated_price"],
                 verification_method="ticket" if playable else "research",
+                ticket_dependence=result["correlation_rating"],
+                ticket_probability_lower=result["probability_lower"],
+                ticket_price_source=result.get("source_mode", "estimate"),
                 weakest_leg=result.get("weakest_leg"), weakest_basis=result["weakest_basis"], conservative_ev=result["uncertainty_adjusted_ev"],
             )
             weakest = quote["weakest_leg"]
             if isinstance(weakest, int) and 0 <= weakest < len(result["contributions"]):
-                quote["without_ev"] = result["contributions"][weakest].get("without_ev")
+                effect = result["contributions"][weakest]
+                quote.update(without_ev=effect["without_ev"], ticket_without_price=effect["without_price"],
+                             ticket_without_probability=effect["without_probability"],
+                             ticket_without_estimated=effect["without_price_estimated"])
             if approved:
                 # The conservative quarter-Kelly cap can only reduce the profile allocation.
                 cap = profile["bankroll"] * quote["conservative_ev"] / (4 * (price - 1))
