@@ -9,6 +9,7 @@ import re
 import unicodedata
 from zoneinfo import ZoneInfo
 
+from .hit_rate_audit import soccer_audits
 from .offline_learning_validation import devig_market
 from .prospective_evidence import TRUST, _canonical, _hash, _now, _parse, _time
 from .soccer_shadow import EMBARGO, WINDOW, evaluate_soccer_shadow, forecast_fixture
@@ -208,7 +209,7 @@ def review_packets(packets: list[bytes], results: bytes, *, now=None) -> dict:
             appearances[score["Div"].casefold(), date, team.casefold()].add(eid)
     conflicts = {eid for events in appearances.values() if len(events) > 1 for eid in events}
 
-    paired = []
+    paired, candidates = [], []
     rows = []
     for eid, observations in sorted(groups.items()):
         observations.sort(key=lambda p: (p["captured_at"], p["packet_sha256"]))
@@ -216,9 +217,9 @@ def review_packets(packets: list[bytes], results: bytes, *, now=None) -> dict:
         matches = scores[eid]
         status, actual = "pending", None
         home = first["home_team"].casefold()
-        if (eid in conflicts or len(matches) > 1
-                or any(p["home_team"].casefold() != home for p in observations)
-                or any(p["captured_at"] == first["captured_at"] and p != first for p in observations)):
+        ambiguous = (any(p["home_team"].casefold() != home for p in observations)
+                     or any(p["captured_at"] == first["captured_at"] and p != first for p in observations))
+        if eid in conflicts or len(matches) > 1 or ambiguous:
             status = "conflict"
         elif matches:
             result = matches[0]
@@ -232,6 +233,12 @@ def review_packets(packets: list[bytes], results: bytes, *, now=None) -> dict:
                 status, actual = "scored", result["FTR"]
                 paired.append(dict(model=first["model"], market=first["market"], actual=actual,
                                    decision_day=first["captured_at"][:10]))
+        # Result conflicts must remain visible as unresolved picks. Only a
+        # conflict in the original forecast prevents choosing a unique side.
+        if not ambiguous:
+            outcomes = first["market_snapshot"]["outcomes"]
+            candidates.append(dict(first, actual=actual, decision_day=first["captured_at"][:10],
+                                   odds={k: v["decimal_odds"] for k, v in zip(SIDES, outcomes, strict=True)}))
         for index, packet in enumerate(observations):
             rows.append(dict(event=f"{packet['date']} · {packet['home_team']} vs {packet['away_team']}",
                              event_id=eid, packet_sha256=packet["packet_sha256"], actual=None if index else actual,
@@ -242,6 +249,7 @@ def review_packets(packets: list[bytes], results: bytes, *, now=None) -> dict:
     pending = sum(row["status"] == "pending" for row in rows)
     return dict(submitted=len(packets), unique_events=len(groups), duplicates=len(packets)-len(groups),
                 scored=scored, pending=pending, excluded=len(groups)-scored-pending,
+                target_audits=soccer_audits(candidates, population=len(groups)),
                 summary=summary, **{f"{name}_{metric}": summary.get(name, {}).get(metric)
                                     for name in ("model", "market") for metric in ("brier", "log_loss")},
                 rows=rows, schema=SCHEMA, reviewed_at=clock.isoformat(), **TRUST)
@@ -263,7 +271,9 @@ def compare_archive(earlier: bytes, later: bytes, *, now=None) -> dict:
     replay = evaluate_soccer_shadow(history + test, league=league, start=start, end=end)
     warmup_excluded = [r for r in replay["exclusions"] if r["date"] < start.isoformat()]
     excluded = [r for r in replay["exclusions"] if r["date"] >= start.isoformat()]
-    return dict(replay, **TRUST, schema="aba-retrospective-soccer-v1", historical_only=True,
+    population = len({_event_key(league, r["Date"], r["HomeTeam"], r["AwayTeam"]) for r in test})
+    return dict(replay, **TRUST, target_audits=soccer_audits(replay["forecasts"], population=population),
+                schema="aba-retrospective-soccer-v1", historical_only=True,
                 quote_time_verified=False, baseline="B365H/B365D/B365A proportional",
                 league=league, start=start.isoformat(), end=end.isoformat(),
                 history_rows=len(history), history_exclusions=warmup_excluded, test_rows=len(test),

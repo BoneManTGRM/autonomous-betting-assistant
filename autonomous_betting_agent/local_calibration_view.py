@@ -7,7 +7,7 @@ from typing import Any, Mapping, Sequence
 import pandas as pd
 import streamlit as st
 
-from .forecast_report import LEDGERS, REASONS, accuracy_sections, render_accuracy_html
+from .forecast_report import LEDGERS, REASONS, accuracy_sections, render_accuracy_html, target_section, target_table_html
 from .forecast_settlement import can_settle, settle_forecast
 from .local_access import authenticated_admin
 from .local_calibration_review import review_calibration
@@ -176,6 +176,12 @@ def render_calibration(rows: Sequence[Mapping[str, Any]], language: str, *, stor
             st.dataframe(odds, hide_index=True)
     else:
         st.info(t("No rows in this view qualify for scoring.", "Ninguna fila de esta vista cumple los requisitos de evaluación."))
+
+    target = target_section(report, language)
+    if target:
+        st.markdown(f"**{target.title}**")
+        st.caption(target.note)
+        st.html(target_table_html(target))
 
     if report["exclusions"]:
         st.markdown(t("**Why rows were excluded**", "**Motivos de exclusión**"))

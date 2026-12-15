@@ -70,6 +70,45 @@ def _prepare(tr, outcomes):
     _download(packet, "pregame", tr)
 
 
+def _targets(result, tr):
+    if not result.get("target_audits"):
+        return
+    from .forecast_report import target_section, target_table_html
+
+    with st.expander(tr("Win rate, coverage and paper returns", "Aciertos, cobertura y rendimiento simulado")):
+        st.caption(tr("Each cutoff uses one top selection per match. Higher hit rates can still lose money. "
+                      "The thresholds overlap. Read each column separately. Fewer than 100 decisions or 20 dates is too little evidence.",
+                      "Cada umbral usa una selección principal por partido. Una tasa alta de aciertos puede generar pérdidas. "
+                      "Los grupos se superponen. Lee cada columna por separado. Con menos de 100 decisiones o 20 fechas hay muy pocos datos."))
+        for key, label in [
+            ("model", tr("Scores-only model", "Modelo de marcadores")),
+            ("market", tr("Market without margin", "Mercado sin margen")),
+            ("agreement_value", tr("Agreement and positive estimated value", "Coincidencia y valor estimado positivo")),
+        ]:
+            st.markdown(f"**{label}**")
+            if key == "agreement_value":
+                st.caption(tr("Both forecasts must favor the same outcome and each must clear the cutoff. "
+                              "Model probability times decimal price must exceed 1. This is an unverified estimate.",
+                              "Ambos pronósticos deben favorecer el mismo resultado y alcanzar el umbral. "
+                              "La probabilidad del modelo multiplicada por el momio decimal debe superar 1. "
+                              "Es una estimación sin verificar."))
+            audit = result["target_audits"][key]
+            section = target_section({"target_audit": audit}, tr("en", "es"))
+            if section is None:
+                st.caption(tr("No eligible selections.", "No hay selecciones elegibles."))
+            else:
+                st.html(target_table_html(section))
+        st.caption(tr("Coverage uses all distinct submitted matches. A win earns the decimal price minus one "
+                      "and a loss costs one unit. Pending outcomes are excluded from the win rate and return. "
+                      "The 95% Wilson intervals describe past results. Dates are match days for archives and UTC "
+                      "capture days for manual records. No model is promoted.",
+                      "La cobertura incluye todos los partidos distintos recibidos. Un acierto gana el momio decimal "
+                      "menos uno y una pérdida cuesta una unidad. Los pendientes no cuentan para la tasa de aciertos "
+                      "ni el rendimiento. Los intervalos de Wilson del 95% describen resultados pasados. Las fechas "
+                      "son las de los partidos en archivos históricos y las de registro en UTC para capturas manuales. "
+                      "Ningún modelo pasa a producción."))
+
+
 def _review(tr, outcomes):
     st.caption(tr("Use final scores only. Allow at least 90 minutes after kickoff. Results are unauthenticated.",
                   "Usa solo marcadores finales. Espera al menos 90 minutos después del inicio. Los resultados no están autenticados."))
@@ -108,6 +147,7 @@ def _review(tr, outcomes):
                 "too_early": tr("Too early to score", "Aún no se puede evaluar")}
     st.dataframe([{tr("Fixture", "Partido"): row["event"], tr("Status", "Estado"): statuses[row["status"]],
                    tr("Result", "Resultado"): outcomes.get(row["actual"], "—")} for row in report["rows"]], hide_index=True)
+    _targets(report, tr)
     _download(report, "review", tr)
 
 
@@ -161,6 +201,7 @@ def _archive(tr):
     if result["exclusions"]:
         st.warning(tr("Some test rows were excluded. The download lists every reason.",
                       "Se excluyeron algunas filas de prueba. La descarga incluye los motivos."))
+    _targets(result, tr)
     _download(result, "archive", tr)
 
 
