@@ -33,6 +33,8 @@ def _register_holdout(path: Path, report: dict) -> None:
               for row in report["holdout"]["predictions"]}
     if not events:
         raise ValueError("no eligible holdout to register")
+    observed = report["event_fingerprints"]
+    prospective = set(observed["holdout"])
     registry = path.expanduser().resolve()
     if registry.is_relative_to(Path(__file__).resolve().parents[1]):
         raise ValueError("use a private holdout registry outside the checkout")
@@ -42,9 +44,19 @@ def _register_holdout(path: Path, report: dict) -> None:
         db.execute("""CREATE TABLE IF NOT EXISTS holdouts(
             event_sha256 TEXT PRIMARY KEY, evaluated_utc TEXT NOT NULL,
             partition_sha256 TEXT NOT NULL, protocol TEXT NOT NULL)""")
-        for verb in ("DELETE", "UPDATE"):
-            db.execute(f"""CREATE TRIGGER IF NOT EXISTS no_{verb} BEFORE {verb} ON holdouts
-                BEGIN SELECT RAISE(ABORT, 'append-only registry'); END""")
+        db.execute("CREATE TABLE IF NOT EXISTS exposed(event_sha256 TEXT PRIMARY KEY)")
+        for table in ("exposed", "holdouts"):
+            for verb in ("DELETE", "UPDATE"):
+                db.execute(f"""CREATE TRIGGER IF NOT EXISTS no_{verb}_{table} BEFORE {verb} ON {table}
+                    BEGIN SELECT RAISE(ABORT, 'append-only registry'); END""")
+        # A development result inspected last week is no longer a fresh
+        # holdout. Earlier results may still train a genuinely new cohort.
+        for digest in prospective:
+            if db.execute("SELECT 1 FROM exposed WHERE event_sha256=? UNION ALL "
+                          "SELECT 1 FROM holdouts WHERE event_sha256=?", (digest, digest)).fetchone():
+                raise ValueError("holdout event already evaluated. Reserve fresh events before comparison")
+        db.executemany("INSERT OR IGNORE INTO exposed VALUES (?)",
+                       ((digest,) for group in observed.values() for digest in group))
         stamp = datetime.now(timezone.utc).isoformat()
         digest = report["partition_sha256"]["holdout"]
         version = report["sport_challenger"]["version"]

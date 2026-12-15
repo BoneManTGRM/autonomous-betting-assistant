@@ -66,6 +66,14 @@ def _probability(value: Any, field: str) -> float:
     return number
 
 
+MARKET_SIDES = {
+    "moneyline_2way": {"home", "away"},
+    "moneyline_3way": {"home", "draw", "away"},
+    "total_2way": {"over", "under"},
+    "spread_2way": {"home", "away"},
+}
+
+
 def devig_market(snapshot: Mapping[str, Any], *, event_id: str, market_id: str,
                  selection_id: str, decision_time: datetime) -> float:
     """Proportional de-vig of one complete, same-book decision-time snapshot.
@@ -73,12 +81,7 @@ def devig_market(snapshot: Mapping[str, Any], *, event_id: str, market_id: str,
     This is an explicit benchmark convention, not a true-probability claim.
     Arbitrary/incomplete/unsupported markets never get an inferred complement.
     """
-    expected = {
-        "moneyline_2way": {"home", "away"},
-        "moneyline_3way": {"home", "draw", "away"},
-        "total_2way": {"over", "under"},
-        "spread_2way": {"home", "away"},
-    }.get(snapshot.get("market_type"))
+    expected = MARKET_SIDES.get(snapshot.get("market_type"))
     if expected is None:
         raise ValueError("unsupported market type")
     kind = snapshot["market_type"]
@@ -155,6 +158,8 @@ class Observation:
     close: float | None
     recorded: datetime
     prediction_sources_available: tuple[datetime, datetime]
+    result_available: datetime
+    event_fingerprints: tuple[str, ...]
 
     @property
     def key(self) -> tuple[str, str, str]:
@@ -177,6 +182,34 @@ def _closing_price(quote, row, decision, start) -> float | None:
     return None
 
 
+def _event_fingerprints(row, event, start):
+    """Conservative collision checks, never infer a missing event identity."""
+    # Preserve compatibility with the original registry key.
+    identifiers = {event}
+    for key in ("provider_event_id", "game_id", "fixture_id", "sportsdataio_game_id"):
+        if row.get(key) not in (None, ""):
+            identifiers.add(str(row[key]).strip())
+    if row.get("prediction_id") not in (None, ""):
+        identifiers.add("prediction:" + str(row["prediction_id"]).strip())
+    if row.get("home_team") and row.get("away_team"):
+        teams = sorted(" ".join(str(row[k]).casefold().split()) for k in ("home_team", "away_team"))
+        identifiers.add(json.dumps(["fixture", start.isoformat(), str(row["sport"]).casefold(), *teams]))
+    return tuple(sorted(hashlib.sha256(key.encode()).hexdigest() for key in identifiers))
+
+
+def _contradictory_outcomes(rows):
+    """Canonical sides of the same settled market cannot both win."""
+    markets = defaultdict(dict)
+    for row in rows:
+        expected = MARKET_SIDES.get(row.market_type)
+        if expected and row.selection_id in expected:
+            sides = markets[row.market_id]
+            sides[row.selection_id] = row.outcome
+            if sum(sides.values()) > 1 or (sides.keys() == expected and not any(sides.values())):
+                return True
+    return False
+
+
 def validate_observation(row: Mapping[str, Any]) -> Observation:
     event = _text(row.get("event_id"), "event_id")
     selection = _text(row.get("selection_id"), "selection_id")
@@ -188,11 +221,19 @@ def validate_observation(row: Mapping[str, Any]) -> Observation:
     verified = _time(row.get("verified_at"), "verified_at")
     if not recorded <= decision < start < available <= verified:
         raise ValueError("recorded/decision/start/result/verification chronology invalid")
+    for key in ("event_start_utc", "matched_result_event_start_utc", "result_event_start"):
+        if row.get(key) not in (None, "") and _time(row[key], key) != start:
+            raise ValueError("event start conflicts with supplied evidence")
+    for key in ("audit_status", "odds_audit_status", "auto_result_status"):
+        value = str(row.get(key, "")).casefold().replace(" ", "_")
+        if any(word in value for word in ("review", "unverified", "mismatch", "conflict", "pending",
+                                          "no_match", "blocked", "rejected", "quarantine", "fail")):
+            raise ValueError(f"{key}: unresolved or rejected evidence")
     if row.get("outcome_verified") is not True or row.get("independently_verified", True) is not True:
         raise ValueError("outcome_verified must be true with source evidence")
     if (any(str(k).strip().casefold().replace(" ", "_").replace("-", "_") == "manual_grade" and v not in (None, "")
             for k, v in row.items())
-            or any("manual" in str(row.get(k, "")).casefold() for k in ("grade_source", "result_source"))):
+            or any("manual" in str(row.get(k, "")).casefold() for k in ("grade_source", "result_source", "matched_result_source"))):
         raise ValueError("manual grades are ineligible for independent comparison")
     if any(row.get(k, "straight") != "straight" for k in ("ticket_type", "kind")):
         raise ValueError("a separate protocol is required for chains and parlays")
@@ -206,7 +247,7 @@ def validate_observation(row: Mapping[str, Any]) -> Observation:
     if row.get("sports_analysis_supported", True) is not True:
         raise ValueError("independent analysis unavailable")
     for source in ("model_probability_source", "raw_model_probability_source", "probability_source"):
-        provenance = str(row.get(source, "")).casefold().replace(" ", "_")
+        provenance = str(row.get(source, "")).casefold().replace(" ", "_").replace("-", "_")
         if any(label in provenance for label in ("fallback", "price_implied", "confidence", "market_baseline", "market_consensus")):
             raise ValueError("independent raw model estimate required")
     grade = result_from_row(row)
@@ -277,7 +318,7 @@ def validate_observation(row: Mapping[str, Any]) -> Observation:
         _text(row.get("baseline_model_version"), "baseline_model_version"), int(grade == "win"),
         tuple(checked), tuple(_text(row.get(name), name) for name in ("event_source", "prediction_source", "result_source")),
         market_probability, market_reason, market_digest, _text(row["league"], "league") if row.get("league") else "",
-        recommended, entry, close, recorded, sources,
+        recommended, entry, close, recorded, sources, available, _event_fingerprints(row, event, start),
     )
 
 
@@ -346,17 +387,28 @@ def _metrics(rows: Sequence[Observation], probabilities: Sequence[float]) -> dic
                                  for index, values in sorted(bins.items())]}
 
 
+def _event_days(rows):
+    """Assign all observations from each event to its first UTC decision day."""
+    days = {}
+    for row in rows:
+        day = row.decision_time.date()
+        days[row.event_id] = min(day, days.get(row.event_id, day))
+    return days
+
+
 def _paired_uncertainty(rows: Sequence[Observation], candidate: Sequence[float], baseline: Sequence[float]) -> dict[str, Any]:
     # First aggregate picks by event, then resample UTC decision-day blocks.
-    events: dict[str, list[tuple[float, float, str]]] = defaultdict(list)
+    days = _event_days(rows)
+    events: dict[str, list[tuple[float, float]]] = defaultdict(list)
     for row, p, b in zip(rows, candidate, baseline):
         y = row.outcome
         loss = lambda q: -math.log(_clip(q)) if y else -math.log1p(-_clip(q))
-        events[row.event_id].append(((p - y) ** 2 - (b - y) ** 2, loss(p) - loss(b), row.decision_time.date().isoformat()))
-    blocks: dict[str, list[tuple[float, float]]] = defaultdict(list)
-    for values in events.values():
-        blocks[min(value[2] for value in values)].append((sum(value[0] for value in values) / len(values), sum(value[1] for value in values) / len(values)))
-    groups = list(blocks.values())
+        events[row.event_id].append(((p - y) ** 2 - (b - y) ** 2, loss(p) - loss(b)))
+    blocks = defaultdict(list)
+    for event, values in events.items():
+        blocks[days[event]].append((sum(value[0] for value in values) / len(values),
+                                    sum(value[1] for value in values) / len(values)))
+    groups = [blocks[day] for day in sorted(blocks)]
     if not groups:
         return {"method": "UTC decision-day block bootstrap", "blocks": 0, "brier_delta_ci95": None, "log_loss_delta_ci95": None}
     rng = random.Random(1729)
@@ -377,19 +429,25 @@ def _paired_uncertainty(rows: Sequence[Observation], candidate: Sequence[float],
 def _comparison(rows: Sequence[Observation], intercept: float) -> dict[str, Any]:
     candidate = [_predict(row.raw_probability, intercept) for row in rows]
     baseline = [row.baseline_probability for row in rows]
+    raw = [row.raw_probability for row in rows]
     before = _metrics(rows, baseline)
     after = _metrics(rows, candidate)
     market_rows = [row for row in rows if row.market_probability is not None]
     market_metrics = _metrics(market_rows, [row.market_probability for row in market_rows])
+    intervals = _paired_uncertainty(rows, candidate, baseline)
+    market_candidate = [_predict(row.raw_probability, intercept) for row in market_rows]
     from .shadow_sport_validation import economic_summary
-    return {"baseline": before, "candidate": after, "raw": _metrics(rows, [r.raw_probability for r in rows]),
+    return {"baseline": before, "candidate": after, "raw": _metrics(rows, raw),
             "straight_economics": economic_summary(rows),
             "delta": None if not before else {key: after[key] - before[key] for key in ("brier", "log_loss", "ece_10_bins")},
-            "uncertainty": _paired_uncertainty(rows, candidate, baseline),
+            "uncertainty": intervals,
+            "uncertainty_vs_raw": intervals if raw == baseline else _paired_uncertainty(rows, candidate, raw),
             "market_baseline": {"coverage_rows": len(market_rows), "total_rows": len(rows), "metrics": market_metrics,
                                 "baseline_on_same_rows": _metrics(market_rows, [r.baseline_probability for r in market_rows]),
                                 "raw_on_same_rows": _metrics(market_rows, [r.raw_probability for r in market_rows]),
-                                "candidate_on_same_rows": _metrics(market_rows, [_predict(row.raw_probability, intercept) for row in market_rows]),
+                                "candidate_on_same_rows": _metrics(market_rows, market_candidate),
+                                "uncertainty_vs_market": _paired_uncertainty(
+                                    market_rows, market_candidate, [r.market_probability for r in market_rows]),
                                 "missing_reasons": dict(Counter(row.market_baseline_reason for row in rows if row.market_probability is None))},
             "predictions": [{"event_id": row.event_id, "market_id": row.market_id, "selection_id": row.selection_id,
                              "probability": p, "baseline_probability": b} for row, p, b in zip(rows, candidate, baseline)]}
@@ -416,6 +474,7 @@ def run_offline_validation(rows: Sequence[Mapping[str, Any]], *, train_before: s
     rejected: list[dict[str, Any]] = []
     invalid_events: set[str] = set()
     grouped: dict[str, list[tuple[int, Observation]]] = defaultdict(list)
+    identity_owner: dict[str, str] = {}
     for index, source in enumerate(rows):
         try:
             if not isinstance(source, Mapping):
@@ -423,6 +482,10 @@ def run_offline_validation(rows: Sequence[Mapping[str, Any]], *, train_before: s
             row = validate_observation(source)
             if row.decision_time >= as_of or row.label_available > as_of:
                 raise ValueError("decision or verified result unavailable at evaluation cutoff")
+            for identity in row.event_fingerprints:
+                owner = identity_owner.setdefault(identity, row.event_id)
+                if owner != row.event_id:
+                    invalid_events.update((owner, row.event_id))
             grouped[row.event_id].append((index, row))
         except (ValueError, TypeError, OverflowError) as exc:
             rejected.append({"row": index, "reason": str(exc)})
@@ -441,12 +504,17 @@ def run_offline_validation(rows: Sequence[Mapping[str, Any]], *, train_before: s
                 else:
                     group_duplicates += 1
             unique[row.key] = row
-        destinations = {"train" if row.decision_time < train_cutoff else "development" if row.decision_time < holdout_cutoff else "holdout" for row in unique.values()}
+        # A later decision cannot move a previously recorded forecast into
+        # a new period, where training would have seen future settlements.
+        destinations = {"train" if when < train_cutoff else "development" if when < holdout_cutoff else "holdout"
+                        for row in unique.values() for when in (row.recorded, row.decision_time)}
         market_types: dict[str, set[str]] = defaultdict(set)
         for row in unique.values():
             market_types[row.market_id].add(row.market_type)
         if event in invalid_events:
-            reason = "another record for this event failed admission; quarantine entire event"
+            reason = "invalid or conflicting event identity or member record"
+        elif _contradictory_outcomes(unique.values()):
+            reason = "incompatible grades for mutually exclusive sides of one market"
         elif conflict or len(destinations) != 1 or len({(row.event_start, row.sport) for row in unique.values()}) != 1 or any(len(types) != 1 for types in market_types.values()):
             reason = "conflicting duplicate/event identity or event crosses split boundary"
         elif destinations == {"train"} and any(row.label_available >= train_cutoff for row in unique.values()):
@@ -481,6 +549,18 @@ def run_offline_validation(rows: Sequence[Mapping[str, Any]], *, train_before: s
     intervals = comparison["uncertainty"]
     if not delta or any(intervals[key] is None or intervals[key][1] >= 0 for key in ("brier_delta_ci95", "log_loss_delta_ci95")):
         actions.append("Both paired Brier and log-loss improvements must have upper 95% block-bootstrap bounds below zero.")
+    if comparison["raw"] and any(comparison["uncertainty_vs_raw"][key][1] >= 0
+                                 for key in ("brier_delta_ci95", "log_loss_delta_ci95")):
+        actions.append("Calibration must also improve both paired scores over the unchanged raw forecasts.")
+    market = comparison["market_baseline"]
+    if any(reason != "not supplied" for reason in market["missing_reasons"]):
+        actions.append("Resolve invalid or stale supplied market benchmarks before review.")
+    if market["coverage_rows"]:
+        against_market = market["uncertainty_vs_market"]
+        if (market["metrics"]["unique_events"] < MIN_HOLDOUT_EVENTS
+                or against_market["blocks"] < MIN_HOLDOUT_DAYS
+                or any(against_market[k][1] >= 0 for k in ("brier_delta_ci95", "log_loss_delta_ci95"))):
+            actions.append("Matched same-book market comparison lacks sufficient evidence of improvement.")
     if delta and delta["ece_10_bins"] > 0.005:
         actions.append("Holdout calibration error deteriorated by more than 0.005.")
     subgroups: dict[str, Any] = {}
@@ -495,7 +575,9 @@ def run_offline_validation(rows: Sequence[Mapping[str, Any]], *, train_before: s
             actions.append(f"Subgroup {key[0]} / {key[1]} needs 50 diverse events and non-worsening Brier/log loss.")
     from .shadow_sport_validation import sport_challenger, monitoring
     return {
-        "report_version": "offline-comparison-v2",
+        "report_version": "offline-comparison-v3",
+        "event_fingerprints": {key: sorted({digest for row in value for digest in row.event_fingerprints})
+                               for key, value in partitions.items()},
         "sport_challenger": sport_challenger(train, development, holdout, fitted=fitted, clean=not rejected),
         "monitoring": monitoring(train, holdout),
         "schema_version": SCHEMA_VERSION, "mode": "OFFLINE_OBSERVATION_ONLY",

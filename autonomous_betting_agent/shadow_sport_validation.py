@@ -9,10 +9,10 @@ from typing import Any, Sequence
 import numpy as np
 
 from .offline_learning_validation import (
-    MIN_HOLDOUT_DAYS, MIN_HOLDOUT_EVENTS, MIN_TRAIN_EVENTS, Observation, _metrics, _paired_uncertainty,
+    MIN_HOLDOUT_DAYS, MIN_HOLDOUT_EVENTS, MIN_TRAIN_EVENTS, Observation, _event_days, _metrics, _paired_uncertainty,
 )
 
-VERSION = "sport-market-offset-logistic-v1"
+VERSION = "sport-market-offset-logistic-v2"
 # No imputation. A feature needs complete training coverage and variation.
 CONTEXT = ("opponent_strength", "recent_form", "rest_days", "travel_distance_km",
            "injury_count", "lineup_confirmed", "source_disagreement")
@@ -143,20 +143,21 @@ def sport_challenger(train, development, holdout, *, fitted: bool, clean: bool) 
         pairs, fit = _fit(history, test)
         final.extend(pairs)
         scores = _matched(pairs)
-        counts = {row.event_id for row, _ in pairs}
-        if (len(counts) < MIN_HOLDOUT_EVENTS or {r.outcome for r, _ in pairs} != {0, 1}
-                or len({r.decision_time.date() for r, _ in pairs}) < MIN_HOLDOUT_DAYS
+        days = _event_days(row for row, _ in pairs)
+        blocks = len(set(days.values()))
+        if (len(days) < MIN_HOLDOUT_EVENTS or {r.outcome for r, _ in pairs} != {0, 1}
+                or blocks < MIN_HOLDOUT_DAYS
                 or any(scores['shadow'][k] > scores['incumbent'][k] for k in ("brier", "log_loss"))):
             enough = False
         comparisons.append({"sport": sport, "market": market, "fit": fit, "holdout_rows": len(test),
-                            "scored_rows": len(pairs), "scores": scores})
+                            "scored_rows": len(pairs), "decision_day_blocks": blocks, "scores": scores})
     # Expanding monthly development windows. Never admit a partial event or
     # an outcome whose verification was unavailable at the first decision.
     dev_pairs = []
     history = list(train)
     for _, group in groupby(development, key=lambda r: (r.decision_time.year, r.decision_time.month)):
         window = list(group)
-        cutoff = window[0].decision_time
+        cutoff = min(r.recorded for r in window)
         excluded = {r.event_id for r in window}
         excluded.update(r.event_id for r in history if r.label_available >= cutoff)
         available = _scope(r for r in history if r.event_id not in excluded)
@@ -184,6 +185,31 @@ def sport_challenger(train, development, holdout, *, fitted: bool, clean: bool) 
     return report
 
 
+def _streak_bounds(batches):
+    """Exact bounds over all orderings within simultaneous grade batches."""
+    # A run can span the trailing losses of one mixed batch, any all-loss
+    # batches and the leading losses of the next mixed batch.
+    trailing = upper = 0
+    for wins, losses in batches:
+        upper = max(upper, trailing + losses)
+        trailing = losses if wins else trailing + losses
+
+    # Find the smallest feasible maximum. Fill earlier gaps before putting
+    # any losses after the last win, minimizing the tail carried forward.
+    low, high = 0, upper
+    while low < high:
+        cap = (low + high) // 2
+        tail = 0
+        for wins, losses in batches:
+            tail = max(0, tail + losses - cap * wins)
+            if tail > cap:
+                low = cap + 1
+                break
+        else:
+            high = cap
+    return low, upper
+
+
 def economic_summary(rows: Sequence[Observation]) -> dict[str, Any]:
     """Separate forecast coverage and economics of recorded straight decisions.
 
@@ -193,14 +219,16 @@ def economic_summary(rows: Sequence[Observation]) -> dict[str, Any]:
     selected = [r for r in rows if r.recommended is True]
     priced = [r for r in selected if r.entry is not None]
     clv = [r.entry / r.close - 1 for r in priced if r.close is not None]
-    balance = high = drawdown = streak = worst = 0
+    balance = high = drawdown = 0
+    batches = []
     for _, group in groupby(sorted(priced, key=lambda r: r.label_available), key=lambda r: r.label_available):
         batch = list(group)
         balance += sum(r.entry * r.outcome - 1 for r in batch)
         high = max(high, balance)
         drawdown = max(drawdown, high - balance)
-        streak = 0 if any(r.outcome for r in batch) else streak + len(batch)
-        worst = max(worst, streak)
+        wins = sum(r.outcome for r in batch)
+        batches.append((wins, len(batch) - wins))
+    low, high = _streak_bounds(batches)
     known = sum(r.recommended is not None for r in rows)
     return {"rows": len(rows), "unknown_decisions": len(rows) - known,
             "recommendations": len(selected), "abstentions": known - len(selected),
@@ -208,7 +236,9 @@ def economic_summary(rows: Sequence[Observation]) -> dict[str, Any]:
             "priced_recommendations": len(priced), "priced_events": len({r.event_id for r in priced}),
             "unit_roi": balance / len(priced) if priced else None, "mean_price_clv": fmean(clv) if clv else None,
             "clv_rows": len(clv), "max_drawdown_units": drawdown if priced else None,
-            "max_losing_streak": worst if priced else None, "path_order": "verified_at, simultaneous results grouped",
+            "max_losing_streak": high if priced and low == high else None,
+            "max_losing_streak_bounds": [low, high] if priced else None,
+            "path_order": "verified_at, simultaneous results netted for drawdown and all tie orders for streaks",
             "win_rate": fmean(r.outcome for r in priced) if priced else None}
 
 
