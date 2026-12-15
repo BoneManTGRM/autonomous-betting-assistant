@@ -886,6 +886,11 @@ def _verification_blockers(data: Mapping[str, Any], lang: str) -> list[str]:
 
 def _market_scan_report(data: Mapping[str, Any], lang: str) -> tuple[str, list[str]]:
     from collections import Counter
+    if is_archive(data) and not _demonstration_mode(data) and not accounting_quarantined(data):
+        # Stored percentages may be rounded. Neither a historical edge nor
+        # rounding noise qualifies a completed event for the price watchlist.
+        return ("Sin mercados vigentes. Los valores son históricos." if lang == "es" else
+                "No current markets. All values are historical."), []
     markets, _ = discover_markets(dict(data))
     anchor = _anchor_market(dict(data))
     identity = _market_identity

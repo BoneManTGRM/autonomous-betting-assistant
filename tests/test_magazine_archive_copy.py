@@ -44,3 +44,15 @@ def test_archive_uses_no_entry_prompts_on_either_page(monkeypatch, lang):
         assert phrase not in output
     if lang == "es":
         assert "DATA UNAVAILABLE" not in output
+
+
+@pytest.mark.parametrize("lang", ["en", "es"])
+def test_rounding_in_stored_consensus_never_generates_a_live_watchlist(lang):
+    # 1 / 1.51 rounded to six places is 0.662252. Its apparent +0.00000052
+    # return is a rounding artifact, not evidence for a new watchlist entry.
+    archived = dict(event="Austria vs Argentina", source_mode="historical", market_type="totals",
+                    prediction="Game total: Under 3", line_point=3, model_probability=.662252,
+                    decimal_price=1.51, bookmaker="consensus_average")
+    summary, items = board._market_scan_report(archived, lang)
+    assert not items
+    assert ("Sin mercados vigentes" if lang == "es" else "No current markets") in summary
