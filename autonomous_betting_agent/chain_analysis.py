@@ -8,6 +8,9 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime, timezone
+import csv
+from html import escape
+from io import StringIO
 import hashlib
 import json
 import math
@@ -19,6 +22,7 @@ from .market_quote import PRICE_TIMES, START_FIELDS, number, probability, utc_ti
 from .report_public_quality import first_value
 from .report_verification_gate import VERIFIED_BUYER_PICK, classify_report_row
 from .row_normalizer import safe_text
+from .security import escape_csv_formula_value, redact_secret_text
 
 VERSION = "sequential-paper-v1"
 Row = Mapping[str, Any]
@@ -73,10 +77,16 @@ def _conditional(row: Row, previous: list[str], marginal: float | None,
             safe_text(row.get("conditional_model_version")) and
             isinstance(row.get("conditional_on"), list) and row["conditional_on"] == previous):
         return probability(row.get("conditional_probability")), "conditional"
-    if (not dependent and row.get("independence_confirmed") is True and
-            safe_text(row.get("independence_basis")) and
+    # Entering a scenario is not verification. It can never unlock a later
+    # decision or serve as historical evidence.
+    basis = safe_text(row.get("independence_basis")).casefold()
+    if (not dependent and basis not in {"", "?", "-", "no", "unknown", "none", "false", "desconocido",
+                                         "desconocida", "sin datos", "sin evidencia"} and
             not safe_text(row.get("conditional_probability"))):
-        return marginal, "independent"
+        if row.get("independence_scenario") is True:
+            return marginal, "assumed"
+        if row.get("independence_confirmed") is True:
+            return marginal, "independent"
     return None, "unknown"
 
 
@@ -172,7 +182,8 @@ def analyze_chain(rows: Iterable[Row], *, now: datetime | None = None,
                 "grade": "", "reasons": ["stopped"],
             })
             continue
-        decision = utc_time(row.get("decision_at_utc")) if result else clock
+        recorded = utc_time(row.get("decision_at_utc"))
+        decision = recorded if result else clock
         checked = classify_report_row(row, now=decision or clock)
         verified = checked["report_verification_class"] == VERIFIED_BUYER_PICK
         if not verified:
@@ -180,9 +191,16 @@ def analyze_chain(rows: Iterable[Row], *, now: datetime | None = None,
         settled, grade = _receipt(row, result, clock) if result else (None, "")
         predicted = utc_time(first_value(row, "prediction_timestamp", "predicted_at_utc"))
         quote = utc_time(first_value(row, *PRICE_TIMES))
-        if first_value(row, "prediction_timestamp", "predicted_at_utc") and (
-                not decision or not predicted or predicted > decision):
-            issues.append("refresh_required")
+        # An idle-tab refresh must not launder a backdated decision, a
+        # future forecast or two contradictory forecast timestamps.
+        if safe_text(row.get("decision_at_utc")) and (
+                not recorded or recorded > clock or (quote and quote > recorded)):
+            issues.append("invalid_chronology")
+        for key in ("prediction_timestamp", "predicted_at_utc"):
+            if safe_text(row.get(key)) and (
+                    not predicted or utc_time(row[key]) != predicted or predicted > (recorded or clock)):
+                issues.append("refresh_required")
+                break
         if result and (not settled or stopped or i != resolved or not predicted or
                        not decision or not start or not predicted <= decision < start):
             issues.append("invalid_receipt")
@@ -192,7 +210,11 @@ def analyze_chain(rows: Iterable[Row], *, now: datetime | None = None,
                 not previous_settlement < quote <= decision):
             issues.append("refresh_required")
         expected_end = utc_time(row.get("expected_settlement_utc"))
-        previous_end = settled or (expected_end if expected_end and start and expected_end > start else None)
+        if not settled and safe_text(row.get("expected_settlement_utc")) and (
+                not start or not expected_end or expected_end <= start):
+            issues.append("invalid_settlement_window")
+            expected_end = None
+        previous_end = settled or expected_end
         previous_settlement = settled
 
         p, price = model_probability(row), decimal_price(row)
@@ -202,6 +224,8 @@ def analyze_chain(rows: Iterable[Row], *, now: datetime | None = None,
         seen_participants.update(current)
         prior_dependency |= flagged
         q, model = _conditional(row, keys, p, dependent)
+        if model == "assumed" and (result or resolved):
+            issues.append("unknown_dependence")
         keys.append(selection_key(row))
         single_ev = p * price - 1 if p is not None and price else None
         singles_ev = singles_ev + single_ev if singles_ev is not None and single_ev is not None else None
@@ -240,17 +264,24 @@ def analyze_chain(rows: Iterable[Row], *, now: datetime | None = None,
             "selection": first_value(row, "selection", "pick", "prediction"),
             "market": checked.get("verified_market_label"), "book": checked.get("book"),
             "start_utc": start.isoformat() if start else None,
+            "settlement_estimate_utc": expected_end.isoformat() if expected_end else None,
+            "quote_time_utc": quote.isoformat() if quote else None,
+            "quote_expiry_utc": checked.get("expires_at_utc") if verified else None,
+            "quote_status": checked["timestamp_status"],
+            "manual_price": checked["manual_verified_input"],
             "price": price, "probability": p, "single_ev": single_ev,
             "conditional_probability": q, "model": model, "survival_probability": None if result else survival,
-            "survival_bounds": None if result else bounds, "verified": verified, "review_current": review,
+            "survival_bounds": None if result else bounds, "verified": verified,
+            "review_current": review,
             "grade": grade if not issues else "", "reasons": issues,
         })
 
     if receipts:
         reasons.append("invalid_receipt")
-    if reasons:
+    if reasons or any(step["model"] == "assumed" for step in steps):
         for step in steps:
             step["review_current"] = False
+    if reasons:
         survival = bounds = chain_ev = None
     if stopped or resolved == len(ordered):
         survival = bounds = chain_ev = singles_ev = None
@@ -277,6 +308,8 @@ _REASONS = {
     "need_two_steps": ("Two scheduled steps required", "Se requieren dos pasos programados"),
     "conflicting_receipt": ("Conflicting results", "Resultados contradictorios"),
     "repeat_prediction": ("Duplicate forecast", "Pronóstico duplicado"),
+    "invalid_chronology": ("Inconsistent decision time", "Hora de decisión inconsistente"),
+    "invalid_settlement_window": ("Invalid settlement time", "Hora de liquidación inválida"),
     "missing_start": ("Missing start time", "Falta la hora de inicio"),
     "repeat_event": ("Unknown or repeated event", "Evento desconocido o repetido"),
     "missing_settlement_window": ("Settlement time unknown", "Falta la hora de liquidación"),
@@ -294,9 +327,11 @@ _REASONS = {
 def chain_summary(rows: Iterable[Row], language: str = "en", *, now: datetime | None = None,
                   settlements: Iterable[Row] = ()) -> list[str]:
     """Bilingual plain text for an explicit, recipient-filtered sequence."""
+    return _summary(analyze_chain(rows, now=now, settlements=settlements), language.lower().startswith("es"))
+
+
+def _summary(review: Row, es: bool, *, detailed: bool = False) -> list[str]:
     from .subscriber_report import _probability
-    es = language.lower().startswith("es")
-    review = analyze_chain(rows, now=now, settlements=settlements)
     status = review["status"]
     if es:
         status = {"NO BET": "SIN APUESTA", "STOP": "DETENER", "COMPLETE": "COMPLETA",
@@ -329,6 +364,17 @@ def chain_summary(rows: Iterable[Row], language: str = "en", *, now: datetime | 
         lines.append((f"Escenario de 1 u por paso · VE de cadena {chain:+.3f} u · Directas {singles:+.3f} u · Caída máxima 1 u"
                       if es else
                       f"1 unit per step scenario · Chain EV {chain:+.3f} u · Singles {singles:+.3f} u · Max drawdown 1 u"))
+    if detailed:
+        lines.extend([
+            ("Solo simulación. Los momios observados y la elegibilidad futura pueden cambiar. "
+             "No hay liquidaciones confirmadas." if es else
+             "Simulation only. Observed prices and future eligibility may change. No settlements are confirmed."),
+            ("Los intervalos muestran escenarios con los límites proporcionados. Sin límites, la incertidumbre no se cuantifica."
+             if es else "Ranges use supplied scenario bounds. Without bounds, uncertainty is unquantified."),
+        ])
+        if any(step["model"] == "assumed" for step in review["steps"]):
+            lines.append("La independencia es un supuesto del usuario sin validación." if es else
+                         "Independence is an unverified user assumption.")
     for index, step in enumerate(review["steps"], 1):
         label = step["market"] or step["selection"]
         if es:
@@ -346,9 +392,78 @@ def chain_summary(rows: Iterable[Row], language: str = "en", *, now: datetime | 
         if step["verified"] and step["price"] and step["probability"]:
             fields += [f"{step['book']} @ {step['price']}", f"P {_probability(step['probability'])}"]
             if step["conditional_probability"] is not None and index > 1:
-                fields.append(f"P | {'victorias' if es else 'prior wins'} {_probability(step['conditional_probability'])}")
-        lines.append(" · ".join(filter(None, fields)))
+                fields.append(("P si ganan los pasos previos " if es else "P given prior wins ")
+                              + _probability(step['conditional_probability']))
+        block = " · ".join(filter(None, fields))
+        if detailed:
+            block += "\n" + _step_details(step, es, show_math=p is not None)
+        lines.append(block)
     return lines
+
+
+def _step_details(step: Row, es: bool, *, show_math: bool) -> str:
+    from .subscriber_report import _probability
+
+    end = step["settlement_estimate_utc"] or ("sin estimación" if es else "unknown")
+    timing = [("Liquidación estimada " if es else "Estimated settlement ") + end]
+    if step["verified"]:
+        source = (("Momio manual" if es else "Manual price") if step["manual_price"] else
+                  ("Momio del proveedor" if es else "Provider price"))
+        timing.extend([f"{source} {step['quote_time_utc']}",
+                       ("Vence " if es else "Expires ") + step["quote_expiry_utc"]])
+    elif step["quote_status"] in {"expired", "stale"}:
+        timing.append("Momio vencido" if es else "Price expired")
+    detail = [_REASONS[reason][es] for reason in step["reasons"]]
+    if show_math:
+        path = step["survival_probability"]
+        band = step["survival_bounds"]
+        detail.extend([
+            ("VE de la directa " if es else "Single EV ") + f"{step['single_ev']:+.3f} u",
+            ("Supervivencia acumulada " if es else "Cumulative survival ") + _probability(path),
+        ])
+        if band:
+            detail.append(f"{_probability(band[0])}–{_probability(band[1])}")
+    return "\n".join(filter(None, (" · ".join(timing), " · ".join(detail))))
+
+
+def chain_scenario_export(rows: Iterable[Row], language: str, fmt: str = "txt", *,
+                          now: datetime | None = None) -> str:
+    """Recheck a selected scenario on each render or click, without session or file access."""
+    es = language.lower().startswith("es")
+    report = analyze_chain(rows, now=now)
+    title = "ABA Signal Pro · " + ("Cadena secuencial" if es else "Sequential chain")
+    blocks = [redact_secret_text(s) for s in _summary(report, es, detailed=True)]
+    n = len(report["steps"]) if len(report["steps"]) >= 2 else 0
+    overview, legs = (blocks[:-n], blocks[-n:]) if n else (blocks, [])
+    if fmt == "txt":
+        return "\n\n".join([title, "\n".join(overview), *legs])
+    if fmt == "csv":
+        output = StringIO()
+        writer = csv.writer(output)
+        writer.writerow(("Resumen", "Paso", "Selección", "Tiempos", "Análisis") if es else
+                        ("Summary", "Step", "Selection", "Timing", "Analysis"))
+        for index, leg in enumerate(legs or [""], 1):
+            fields = leg.split("\n", 2)
+            writer.writerow(["\n".join(overview), index if n else "",
+                             *(escape_csv_formula_value(s) for s in (fields + ["", "", ""])[:3])])
+        return output.getvalue()
+    if fmt != "html":
+        raise ValueError("Unsupported chain export format")
+    locale = "es-MX" if es else "en"
+    summary = "".join(f"<p>{escape(line)}</p>" for line in overview)
+    cards = []
+    for leg in legs:
+        heading, _, details = leg.partition("\n")
+        cards.append(f"<article><h2>{escape(heading)}</h2><p>{escape(details)}</p></article>")
+    return f"""<!doctype html><html lang="{locale}"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title}</title><style>
+body{{margin:2rem auto;max-width:52rem;padding:0 5%;font:1rem/1.55 system-ui,sans-serif;color:#172f47;overflow-wrap:anywhere}}
+h1{{font-size:1.5rem}}h2{{font-size:1.05rem;margin:0}}p{{margin:.5rem 0;white-space:pre-line}}
+section{{background:#eef6fc;padding:1rem;border-left:4px solid #016754}}
+section p:first-child{{font-weight:700}}article{{padding:1.1rem 0;border-bottom:1px solid #afc6d7;break-inside:avoid}}
+@media print{{body{{margin:0;padding:0;font-size:10pt}}article{{padding:.6rem 0}}}}
+</style></head><body><h1>{title}</h1><section>{summary}</section>{''.join(cards)}</body></html>"""
 
 
 def chain_performance(records: Iterable[Row], *, now: datetime | None = None) -> dict[str, Any]:

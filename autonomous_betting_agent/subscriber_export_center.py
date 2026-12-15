@@ -152,7 +152,10 @@ def build_export_package(
             from .subscriber_parlays import validate_ticket
             if not validate_ticket(profile, row):
                 client.update(_public_fields(row, ("selection_es", "weakest_leg", "weakest_basis", "without_ev",
-                                                   "estimated_price", "conservative_ev")))
+                                                   "estimated_price", "conservative_ev", "ticket_dependence",
+                                                   "ticket_probability_lower", "ticket_price_source",
+                                                   "ticket_without_probability", "ticket_without_price",
+                                                   "ticket_without_estimated")))
                 client["reviewed_ticket"] = True
         action = client.get("personal_action")
         if action == signals.BET:

@@ -112,6 +112,11 @@ def t(key: str) -> str:
 
 
 def invalidate() -> None:
+    # A new run may have the same content hash. Prior scenario inputs
+    # belong only to the preview in which they were entered.
+    for key in list(st.session_state):
+        if key.startswith("sequence_market_optimizer_hash_"):
+            st.session_state.pop(key, None)
     for key in (REPORT_KEY, SOURCE_KEY, DRAFT_KEY, "subscriber_intelligence_report", "subscriber_export_center_report"):
         st.session_state.pop(key, None)
 
@@ -377,8 +382,9 @@ if not run and not report:
 # Deferred downloads run outside the Streamlit script. Bind the validated
 # inputs so an idle tab can re-score them at click time without session access.
 try:
+    validated_markets = validate_csv(market_csv, workspace_id)
     build = partial(
-        build_market_optimizer_preview_from_text, workspace_id, validate_csv(market_csv, workspace_id),
+        build_market_optimizer_preview_from_text, workspace_id, validated_markets,
         validate_csv(history_csv, workspace_id, history=True) if history_csv.strip() else "", bankroll,
     )
     if run:
@@ -424,14 +430,15 @@ for tab, (label, key) in zip(st.tabs([t(name) for name in tables]), tables.items
         else:
             st.caption(t("empty"))
 
-def sequence_review(report):
+def sequence_review(report, source_csv):
     """An explicit flat-stake scenario independent of the simultaneous quote table."""
-    from autonomous_betting_agent.chain_analysis import chain_summary
+    from autonomous_betting_agent.chain_analysis import chain_scenario_export
     from autonomous_betting_agent.market_optimizer_preview import PLAYABLE_VALUE
     from autonomous_betting_agent.market_quote import utc_time
     from autonomous_betting_agent.subscriber_report import selection_label
 
-    eligible = [row for row in report["market_hunter_rows"] if row["final_action"] == PLAYABLE_VALUE]
+    eligible = [row for row in report["market_hunter_rows"]
+                if row["final_action"] == PLAYABLE_VALUE and row.get("chain_eligible")]
     with st.expander(tr("Sequential chain analysis", "Análisis de cadena secuencial")):
         st.caption(tr("Flat one-unit scenarios only. Each step must settle before the next start. A later price needs a new check.",
                       "Escenarios de una unidad fija. Cada paso debe liquidarse antes del siguiente inicio. Vuelve a verificar cada cuota."))
@@ -448,26 +455,55 @@ def sequence_review(report):
         if len(selected) < 2:
             return
         ordered = sorted(selected, key=lambda i: utc_time(eligible[i]["event_start_utc"]))
+        # The optimizer's single-selection export omits dependency and
+        # uncertainty inputs. Recover only these fields by original row hash.
+        # Never import a prior decision, confirmation or private free text.
+        include = (
+            "probability_lower", "probability_upper", "prediction_timestamp",
+            "predicted_at_utc", "decision_at_utc", "home_team", "away_team", "expected_settlement_utc",
+            "correlation_warning", "same_game_correlation", "lineup_dependency", "weather_dependency",
+            "injury_dependency", "market_dependency", "dependency_group",
+        )
+        selected_ids = {eligible[i]["market_id"] for i in ordered}
+        metadata = {}
+        for row in parse_csv_text(source_csv):
+            identity = stable_hash("market", row, 16)
+            if identity in selected_ids:
+                metadata[identity] = {field: row[field] for field in include if row.get(field)}
+        if metadata.keys() != selected_ids:
+            st.warning(t("changed"))
+            return
         scenario = []
         for position, i in enumerate(ordered):
-            step = dict(eligible[i])
+            step = {**eligible[i], **metadata[eligible[i]["market_id"]]}
             st.text(label(i))
             if i != ordered[-1]:
                 step["expected_settlement_utc"] = st.text_input(
                     tr("Expected settlement (ISO 8601 with offset)", "Liquidación estimada (ISO 8601 con zona horaria)"),
-                    key=f"{key}_{i}_end", placeholder="YYYY-MM-DDThh:mm:ssZ")
+                    key=f"{key}_{i}_end", value=step.get("expected_settlement_utc", ""),
+                    placeholder="YYYY-MM-DDThh:mm:ssZ")
             if i != ordered[0]:
-                basis = st.text_input(tr("Evidence for independence from prior outcomes (leave blank if unknown)",
-                                         "Evidencia de independencia de los resultados previos (deja en blanco si se desconoce)"),
+                basis = st.text_input(tr("Why assume independence for this scenario? Leave blank if unknown.",
+                                         "¿Por qué suponer independencia en este escenario? Si se desconoce, deja en blanco."),
                                       key=f"{key}_{ordered[:position+1]}_basis")
                 if basis.strip():
-                    step.update(independence_basis=basis, independence_confirmed=True)
+                    step.update(independence_basis=basis, independence_scenario=True)
             scenario.append(step)
-        for line in chain_summary(scenario, LANG):
-            st.text(line)
+        # Freeze only the selected offers. Download callbacks run outside the
+        # page and must neither access another workspace nor reuse old math.
+        render = partial(chain_scenario_export, tuple(scenario), LANG)
+        st.text(render())
+        snapshot = stable_hash("sequence", [key, scenario, LANG])
+        for column, fmt, mime in zip(st.columns(3), ("txt", "html", "csv"),
+                                     ("text/plain", "text/html", "text/csv")):
+            with column:
+                st.download_button(
+                    tr("Chain", "Cadena") + f" · {fmt.upper()}", partial(render, fmt),
+                    file_name=f"aba_chain_{LANG}.{fmt}", mime=mime, key=f"{snapshot}_{fmt}", on_click="ignore",
+                )
 
 
-sequence_review(report)
+sequence_review(report, validated_markets)
 
 with st.expander(t("safety")):
     st.caption(" ".join(t(key) for key in ("preview_only", "no_files", "no_live")))

@@ -64,6 +64,10 @@ def decimal_odds(row: Mapping[str, Any]) -> float | None:
     """Accept one consistent quote across supplied decimal and American prices."""
     aliases = ("decimal_odds", "decimal_price", "odds_decimal", "odds_at_pick", "current_price",
                "verified_price", "quote_price", "best_price", "price", "odds")
+    # A leading "+" denotes American odds. Reading "+150" as a 150.0
+    # decimal return manufactures an enormous, unsupported market edge.
+    if any(isinstance(row.get(k), str) and row[k].strip().startswith("+") for k in aliases):
+        return None
     prices = [number(row[k]) for k in aliases if numeric_input_present(row.get(k))]
     if any(price is None or price <= 1 or price != prices[0] for price in prices):
         return None

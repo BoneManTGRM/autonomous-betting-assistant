@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import mean
@@ -92,7 +92,8 @@ def _forecast(row: Mapping[str, Any]) -> float | None:
     # A stored raw forecast takes precedence over a later recalibration.
     if _text(row.get("raw_model_probability")):
         return raw_probability(row)
-    values = {parse_probability(row[key]) for key in RAW_PROBABILITY_COLUMNS if _text(row.get(key))}
+    values = {parse_probability(row[key]) for key in RAW_PROBABILITY_COLUMNS
+              if key != "confidence_probability" and _text(row.get(key))}
     return next(iter(values)) if len(values) == 1 else None
 
 
@@ -127,11 +128,22 @@ def _prepare(rows: list[Mapping[str, Any]], now: datetime) -> list[_Pick]:
             locked = _timestamp(row, TIME_COLUMNS)
             start = _timestamp(row, START_COLUMNS)
             graded = _timestamp(row, GRADE_TIMES)
+            # The original grade, result source and independent verification
+            # can have different timestamps. All must precede the next fold.
+            label_times = [graded, _timestamp(row, ("verified_at", "verified_at_utc")),
+                           _timestamp(row, ("result_available_at", "result_available_at_utc"))]
+            latest = max((stamp for stamp in label_times if stamp is not None), default=None)
+            if locked is None or any(stamp is not None and not (start or locked) < stamp <= now for stamp in label_times):
+                continue
+            if graded is not None:
+                graded = latest
+            if any((_timestamp(row, (key,)) or locked) > locked for key in (
+                    "raw_probability_available_at", "prediction_recorded_at", "odds_timestamp",
+                    "price_timestamp", "odds_observed_at", "provider_timestamp")):
+                continue
         except ValueError:
             continue
-        if locked is None or locked >= now or (start and not locked < start < now):
-            continue
-        if graded is not None and not (start or locked) < graded <= now:
+        if locked >= now or (start and not locked < start < now):
             continue
         events = _identities(row, start)
         keys = {("lock", _text(row[k])) for k in LOCK_IDS if _text(row.get(k))}
@@ -141,7 +153,9 @@ def _prepare(rows: list[Mapping[str, Any]], now: datetime) -> list[_Pick]:
         keys.update(("selection", event, market, selection or locked, line) for event in events)
         # Quarantine conflicting copies before filtering by their outcome.
         repeats.update(keys)
-        if (_text(row.get("manual_grade")) or "manual" in _text(row.get("grade_source"))
+        if (_text(row.get("manual_grade"))
+                or any("manual" in _text(row.get(k)) for k in ("grade_source", "result_source", "matched_result_source"))
+                or any(_text(row.get(k)) not in {"", "true", "1", "yes"} for k in ("outcome_verified", "independently_verified"))
                 or _text(row.get("grading_match_status")) not in {"", "matched", "verified"}
                 or has_lock_restriction(row) or is_research_or_learning(row) or not has_clean_audit(row)
                 or _text(row.get("local_duplicate_copy")) in {"1", "true", "yes"}):
@@ -159,8 +173,26 @@ def _prepare(rows: list[Mapping[str, Any]], now: datetime) -> list[_Pick]:
                 features[key] = number(features[key])
         features.update(model_probability=probability, decimal_price=price)
         candidates.append((keys, _Pick(locked, graded, events, features, result, start, (market, selection, line))))
-    return sorted((pick for keys, pick in candidates if all(repeats[k] == 1 for k in keys)),
-                  key=lambda pick: (pick.locked, sorted(pick.events), pick.selection))
+    # A later observation can link two provider IDs that appeared separately
+    # in earlier folds. Resolve the transitive identity first, without grades.
+    aliases = {}
+
+    def root(key):
+        while aliases[key] != key:
+            aliases[key] = aliases[aliases[key]]
+            key = aliases[key]
+        return key
+
+    for _, pick in candidates:
+        for key in pick.events:
+            aliases.setdefault(key, key)
+        if pick.events:
+            representative = min(root(key) for key in pick.events)
+            for key in pick.events:
+                aliases[root(key)] = representative
+    ordered = sorted((pick for keys, pick in candidates if all(repeats[k] == 1 for k in keys)),
+                     key=lambda pick: (pick.locked, sorted(pick.events), pick.selection))
+    return [replace(pick, events=frozenset(root(key) for key in pick.events)) for pick in ordered]
 
 
 def _unique_events(picks: list[_Pick], seen: set[str]) -> list[_Pick]:
