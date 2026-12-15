@@ -240,3 +240,45 @@ def test_original_forecast_is_preserved_for_calibrated_price_check(raw, permitte
         assert card["model_probability"] == card["model_prob"] == .55
         assert bool(card["official_publish_ready"]) is permitted
         assert (card["report_verification_class"] == gate.VERIFIED_BUYER_PICK) is permitted
+
+
+@pytest.mark.parametrize("odds_flag", [False, True, None])
+def test_completed_archive_price_is_visible_but_never_verified_in_studio(odds_flag):
+    row = {
+        "sport": "Soccer", "league": "Premier League", "event": "Liverpool vs Bournemouth",
+        "event_id": "E0-2025-08-15-LIV-BOU", "event_start_utc": "2025-08-15T19:00:00Z",
+        "selection": "Liverpool", "market_type": "moneyline", "decimal_odds": 1.30,
+        "sportsbook": "Bet365", "odds_source": "Football-Data.co.uk",
+        "source_mode": "historical", "event_status": "finished", "odds_verified": odds_flag,
+    }
+    state = build_report_studio_state([row], MagazineBrand(),
+        filters=ReportStudioFilters(include_sports_context=False), source_note="uploaded:archive.csv")
+    for card in (state.cards.iloc[0], json.loads(state.exports.json_text)[0]):
+        assert card["decimal_price"] == 1.3
+        assert not card["odds_verified"]
+        assert not card["official_publish_ready"]
+    assert state.exports.verification_manifest["live_api_claims"] == 0
+
+
+@pytest.mark.parametrize("change", [
+    {"odds_verified": False}, {"provider_verified": False}, {"price_timestamp": ""},
+    {"book": "consensus_average"}, {"quote_status": "withdrawn"},
+    {"source_mode": "archive"}, {"odds_source": "historical odds"}, {"data_source": "offline"},
+])
+def test_source_label_and_price_cannot_restore_missing_or_refused_verification(change):
+    from autonomous_betting_agent.report_product_layer import enrich_rows
+
+    row = receipt(datetime.now(timezone.utc), **change)
+    card = enrich_rows([row]).iloc[0]
+    assert not card["odds_verified"]
+    assert not card["publish_ready"]
+    assert not gate.classify_report_row(row)["odds_verified"]
+
+
+def test_current_price_and_profitable_forecast_are_distinct_checks_on_reexport():
+    now = datetime.now(timezone.utc)
+    priced = gate.classify_report_row(receipt(now, model_probability=.40), now)
+    assert priced["odds_verified"]
+    assert priced["report_verification_class"] == gate.NO_PRICE_REJECTED
+    expired = gate.classify_report_row(priced, now + timedelta(minutes=15))
+    assert not expired["odds_verified"]

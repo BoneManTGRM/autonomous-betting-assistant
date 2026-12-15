@@ -426,6 +426,32 @@ def install_source_note_pages(module: Any) -> None:
     module.render_full_pick_magazine_page_png = single_png
 
 
+def is_archive(row: Mapping[str, Any]) -> bool:
+    """Only explicit history markers. An old quote or past start alone does not confirm a final."""
+    return (any(text(row.get(k)).casefold() in {"final", "completed", "finished", "settled"}
+                for k in ("event_status", "game_status"))
+            or any(text(row.get(k)).casefold() in {"archive", "archived", "history", "historical", "ledger-history"}
+                   for k in ("report_source_mode", "source_mode", "ledger_type")))
+
+
+def archive_fields(row: Mapping[str, Any], lang: str) -> list[tuple[str, str]]:
+    """A game start or report generation time is never a quote observation."""
+    from .market_quote import utc_time
+    es = language(lang) == "es"
+    missing = "Sin dato" if es else "Unknown"
+
+    def stamp(*keys):
+        observed = utc_time(first(row, *keys))
+        return observed.strftime("%Y-%m-%d %H:%M:%S UTC") if observed else missing
+
+    return [
+        ("Fuente" if es else "Source", first(row, "provider", "odds_source") or missing),
+        ("Casa de apuestas" if es else "Sportsbook", first(row, "sportsbook", "bookmaker", "book") or missing),
+        ("Inicio" if es else "Event start", stamp("event_start_utc", "commence_time")),
+        ("Hora del momio" if es else "Quote time", stamp("price_timestamp", "odds_timestamp", "saved_price_timestamp")),
+    ]
+
+
 def accounting_quarantined(row: Mapping[str, Any]) -> bool:
     return str(row.get('report_accounting_quarantined', '')).strip().lower() in {'true', '1', 'yes'}
 

@@ -8,7 +8,7 @@ from typing import Any, Iterable, Mapping
 import hashlib
 import json
 import re
-from .report_display_contract import tr as display_tr, canonical_market_row, accounting_quarantined
+from .report_display_contract import tr as display_tr, canonical_market_row, accounting_quarantined, archive_fields, is_archive
 
 from autonomous_betting_agent.report_public_quality import (
     LIVE_TRIGGER_UNAVAILABLE,
@@ -886,6 +886,11 @@ def _verification_blockers(data: Mapping[str, Any], lang: str) -> list[str]:
 
 def _market_scan_report(data: Mapping[str, Any], lang: str) -> tuple[str, list[str]]:
     from collections import Counter
+    if is_archive(data) and not _demonstration_mode(data) and not accounting_quarantined(data):
+        # Stored percentages may be rounded. Neither a historical edge nor
+        # rounding noise qualifies a completed event for the price watchlist.
+        return ("Sin mercados vigentes. Los valores son históricos." if lang == "es" else
+                "No current markets. All values are historical."), []
     markets, _ = discover_markets(dict(data))
     anchor = _anchor_market(dict(data))
     identity = _market_identity
@@ -1039,6 +1044,9 @@ def _final_status(
 ) -> tuple[str, str, tuple[int, int, int]]:
     if accounting_quarantined(data):
         return display_tr("ACCOUNTING REVIEW", lang), display_tr("Accounting review required before report publication.", lang), RED
+    if is_archive(data) and not _demonstration_mode(data):
+        return (("SIN APUESTA", "Registro histórico. No hay apuesta individual, parlay ni cadena.", GOLD)
+                if lang == "es" else ("NO BET", "Historical record. No straight, parlay or chain bet.", GOLD))
     if parlays is None or diagnostics is None:
         parlays, generated_diagnostics = generate_parlay_candidates(data)
         diagnostics = generated_diagnostics
@@ -1171,6 +1179,9 @@ def _draw_second_page(
     draw.rectangle((18, 18, 1062, 82), fill=black)
     _paint_header_identity(module, img, draw, data, report_name, logo_image, logo_mode, logo_opacity)
     title = _tr(_get(data, "page_two_title", "parlay_report_title", default="PARLAY RECOMMENDATION BOARD"), lang).upper()
+    archive = is_archive(data) and not _demonstration_mode(data) and not accounting_quarantined(data)
+    if archive:
+        title = "REVISIÓN HISTÓRICA" if lang == "es" else "HISTORICAL REVIEW"
     title_font = module._fit(title, 470, 38, 10, True)
     safe_title = module._ellipsize_to_width(draw, title, title_font, 470) if hasattr(module, "_ellipsize_to_width") else title
     draw.text((330, 28), safe_title, font=title_font, fill="white")
@@ -1181,7 +1192,7 @@ def _draw_second_page(
     away, home = module._teams(data)
     module._txt_auto(draw, 42, 104, f"{away} vs {home}".upper(), 660, 52, 46, 15, red, True, 2)
     module._txt_auto(draw, 42, 162, _tr(build_full_market_label(data).upper(), lang), 650, 42, 32, 12, blue, True, 2)
-    page_parlays, page_diagnostics = generate_parlay_candidates(data)
+    page_parlays, page_diagnostics = ([], {}) if archive else generate_parlay_candidates(data)
     final_title, final_detail, final_color = _final_status(
         data,
         lang,
@@ -1196,6 +1207,9 @@ def _draw_second_page(
     draw.text((740, 122), final_title, font=module._fit(final_title, 282, 24, 10, True), fill=final_color)
     draw.text((740, 160), price_text, font=module._fit(price_text, 250, 28, 12, True), fill=cream)
     note = "Parlays use source-traceable priced legs only. SGPs require a book quote plus validated joint probability. Estimated cross-game prices are labeled estimates."
+    if archive:
+        note = ("Solo consulta. Los momios corresponden al archivo original." if lang == "es" else
+                "For reference only. Prices reflect the original archive.")
     if _demonstration_mode(data):
         note = "DEMONSTRATION ONLY - not current betting advice. " + note
     draw.rounded_rectangle((42, 232, 1042, 294), radius=12, fill=GOLD + (245,), outline=black, width=2)
@@ -1240,7 +1254,27 @@ def _draw_second_page(
         parlays=page_parlays,
         diagnostics=page_diagnostics,
     )
-    if not page_parlays and page_diagnostics.get("eligible_legs", 0) == 0 and not isinstance(data.get("chain_rows"), list):
+    if archive:
+        es = lang == "es"
+        source = [f"{key} · {value}" for key, value in archive_fields(data, lang)]
+        box(42, 320, 488, 244, "Selection Review", sections[0][1][:2], red)
+        box(552, 320, 488, 244, "Source Diagnostics", source, blue)
+        box(42, 584, 1000, 212, "Eligibility Summary",
+            (["El registro histórico queda fuera de las selecciones vigentes.",
+              "Un momio individual no confirma el precio de un parlay."] if es else
+             ["Archived markets are excluded from current selections.",
+              "A single price cannot establish the price of a parlay."]), blue)
+        box(42, 816, 1000, 220, "Cómo leer el momio" if es else "Reading the price",
+            (["La probabilidad implícita es el inverso del momio decimal.",
+              "No se ha descontado el margen de la casa. No mide la precisión del modelo."] if es else
+             ["Implied probability is one divided by decimal odds.",
+              "The bookmaker margin has not been removed. This figure does not measure model accuracy."]), red)
+        box(42, 1056, 1000, 204, "Límites del análisis" if es else "Limits of the analysis",
+            (["El resultado final solo aporta contexto histórico.",
+              "Para evaluar un pronóstico se necesita un registro anterior al inicio."] if es else
+             ["The final score is historical context only.",
+              "Evaluating a forecast requires a record made before the event."]), red)
+    elif not page_parlays and page_diagnostics.get("eligible_legs", 0) == 0 and not isinstance(data.get("chain_rows"), list):
         # Empty recommendation grids are not useful. Keep the same paired-page
         # contract, but show a readable verification checklist with every blocker.
         box(42, 320, 488, 244, sections[0][0], sections[0][1], red)

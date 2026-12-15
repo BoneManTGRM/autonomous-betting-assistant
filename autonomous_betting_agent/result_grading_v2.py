@@ -180,12 +180,20 @@ def line_value(row: Mapping[str, Any]) -> float | None:
     return float(found[-1]) if found else None
 
 
+# Odds Lock writes formatted descriptions. Parse only its full-game syntax:
+# 'Rovers' and 'Thunder' are team names, not Over/Under instructions.
+_TOTAL_PICK = re.compile(r'(?:(?:game )?total\s*:\s*)?(over|under)(?:\s*(\d+(?:\.\d+)?))?', re.I)
+_SPREAD_LABEL = re.compile(r'^point spread\s*:\s*', re.I)
+
+
 def market_kind(row: Mapping[str, Any]) -> str:
     text = clean(row.get('market_type') or row.get('market') or row.get('prediction'))
-    pick = clean(row.get('prediction'))
-    if 'over' in pick or 'under' in pick or 'total' in text:
+    pick = safe_text(row.get('prediction'))
+    if 'spread' in text or 'handicap' in text:
+        return 'spread'
+    if 'total' in text or _TOTAL_PICK.fullmatch(pick):
         return 'total'
-    if 'spread' in text or 'handicap' in text or re.search(r'(^|\s)[+-]\d+(?:\.\d+)?(\s|$)', safe_text(row.get('prediction'))):
+    if _SPREAD_LABEL.match(pick) or re.search(r'(^|\s)[+-]\d+(?:\.\d+)?(\s|$)', pick):
         return 'spread'
     return 'h2h'
 
@@ -303,7 +311,17 @@ def side_scores(ledger_row: Mapping[str, Any], result_row: Mapping[str, Any]) ->
 
 def grade_pick(ledger_row: Mapping[str, Any], result_row: Mapping[str, Any]) -> str:
     status = result_status(result_row)
+    state = ' '.join(clean(result_row.get(k)) for k in ('status', 'game_status', 'event_status', 'result_status'))
+    if (re.search(r'\b(?:live|in progress|in play|postponed|suspended|cancelled|canceled|abandoned)\b', state)
+            or clean(result_row.get('completed')) in {'0', 'no', 'false'}):
+        return 'pending'
     kind = market_kind(ledger_row)
+    declared = clean(safe_text(ledger_row.get('market_type')) or ledger_row.get('market'))
+    if kind == 'total' and declared not in {'', 'total', 'totals', 'game total', 'game totals', 'over under', 'alternate totals'}:
+        return 'pending'
+    if kind == 'spread' and declared not in {'', 'spread', 'spreads', 'point spread', 'point spreads', 'handicap',
+                                             'asian handicap', 'run line', 'puck line', 'alternate spreads'}:
+        return 'pending'
     if kind in {'h2h', 'spread'}:
         pair = _identity_pair(result_row)
         if not pair or _selected_team_identity(ledger_row) not in pair:
@@ -323,17 +341,16 @@ def grade_pick(ledger_row: Mapping[str, Any], result_row: Mapping[str, Any]) -> 
             return 'pending'
     if kind == 'total':
         line = line_value(ledger_row)
-        pick = clean(ledger_row.get('prediction'))
-        if hs is None or aw is None or line is None:
+        pick = _TOTAL_PICK.fullmatch(safe_text(ledger_row.get('prediction')))
+        if (hs is None or aw is None or line is None or not pick
+                or (pick[2] is not None and number(pick[2]) != line)):
             return 'pending'
         total = hs + aw
         if abs(total - line) < 1e-9:
             return 'void'
-        if 'over' in pick:
+        if pick[1].lower() == 'over':
             return 'win' if total > line else 'loss'
-        if 'under' in pick:
-            return 'win' if total < line else 'loss'
-        return 'pending'
+        return 'win' if total < line else 'loss'
     if kind == 'spread':
         line = line_value(ledger_row)
         scores = side_scores(ledger_row, result_row)
@@ -420,7 +437,7 @@ def _selected_team_identity(row: Mapping[str, Any]) -> str:
         if suffix:
             if line_value(row) != float(suffix.group(1)):
                 return ''
-            prediction = prediction[:suffix.start()]
+            prediction = _SPREAD_LABEL.sub('', prediction[:suffix.start()])
     return _identity_team(prediction)
 
 

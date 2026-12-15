@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from scripts.report_smoke_receipt import upcoming_receipt
+
 from autonomous_betting_agent.app_feed_delivery import build_app_feed
 from autonomous_betting_agent.pdf_report import render_report_pdf
 from autonomous_betting_agent.report_product_layer import (
@@ -27,6 +29,7 @@ def run_smoke_test() -> None:
     rows = pd.DataFrame(
         [
             {
+                **upcoming_receipt(),
                 "event": "A at B",
                 "sport": "baseball",
                 "prediction": "Moneyline: A",
@@ -81,6 +84,11 @@ def run_smoke_test() -> None:
     cards.loc[cards["sports_context_available"].astype(bool), "game_preview"] = cards.loc[cards["sports_context_available"].astype(bool), "sports_context_summary"]
     _write_diagnostic("report_product_layer_cards.json", cards.fillna("").to_json(orient="records", force_ascii=False, indent=2))
 
+    # At .62 and 2.00 the candidate has +.24 EV, but no named-source
+    # price is publishable without its quote timestamp.
+    missing = enrich_rows(contextual.drop(columns=["price_timestamp"]))
+    assert not missing["odds_verified"].any()
+    assert not missing["publish_ready"].any()
     assert cards.loc[0, "report_lane"] == "best_play"
     assert bool(cards.loc[0, "publish_ready"]) is True
     assert round(float(cards.loc[0, "market_probability"]), 3) == 0.5

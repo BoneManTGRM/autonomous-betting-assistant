@@ -1,21 +1,16 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
-
 import pandas as pd
+
+from scripts.report_smoke_receipt import upcoming_receipt
 
 from autonomous_betting_agent.report_product_layer import MagazineBrand
 from autonomous_betting_agent.report_studio_service import ReportStudioFilters, build_report_studio_state, report_studio_summary
 
 
 def sample_rows() -> pd.DataFrame:
-    now = datetime.now(timezone.utc)
     return pd.DataFrame([
-        {"event": "Upcoming Edge", "sport": "MLB", "market_type": "moneyline", "selection": "A",
-         "model_probability": 0.62, "sports_analysis_supported": True, "learned_model_probability": 0.62, "decimal_price": 2.10, "odds_source": "The Odds API",
-         "provider_event_id": "fixture-2", "provider_verified": True, "sportsbook": "Book A",
-         "price_timestamp": now.isoformat(), "event_start_utc": (now + timedelta(hours=1)).isoformat(),
-         "proof_id": "P2", "grade": "PENDING"},
+        upcoming_receipt(),
         {"event": "Official Edge", "sport": "MLB", "prediction": "Moneyline: A", "learned_model_probability": 0.62, "decimal_price": 2.10, "odds_source": "The Odds API", "proof_id": "P1", "grade": "WIN"},
         {"event": "High Probability Research", "sport": "Boxing", "prediction": "Game total: Over 10.5", "learned_model_probability": 0.745, "decimal_price": 1.30, "odds_source": "The Odds API", "grade": "WIN"},
         {"event": "Negative Edge Loss", "sport": "Soccer", "prediction": "Game total: Under 2.5", "learned_model_probability": 0.70, "decimal_price": 1.40, "odds_source": "The Odds API", "grade": "LOSS"},
