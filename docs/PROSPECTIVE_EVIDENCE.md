@@ -64,3 +64,32 @@ Session results are bound to exact input fingerprints. Any edit hides the old
 packet/review; a failed action clears the previous output. Preserve downloaded
 originals. This does not prove browser download completion, host-volume
 persistence, independent commitment, source authenticity or predictive gains.
+
+## Soccer comparison
+
+In Forward Test Tracker, select **Soccer comparison**. This research tool uses local
+downloads and session uploads only. It never changes live picks or report templates.
+
+* **Historical comparison** accepts two UTF-8 Football-Data CSVs in chronological
+  order for one division. The earlier file supplies history. The later file supplies
+  final scores and the B365H, B365D and B365A prices. Missing or conflicting prices
+  exclude a comparison but a valid score remains available for later games.
+  The model uses full-time scores 7–365 calendar days earlier, at least 50 fixtures,
+  and ten league-average games of shrinkage per home and away rate. New teams use
+  the league rate. Results include all exclusions. These archives lack quote times.
+* **Before kickoff** requires both clubs in the uploaded history, completed games
+  from prior days, the scheduled UTC start and a single bookmaker's three decimal
+  prices observed within five minutes. Download the JSON immediately. It contains
+  the exact normalized score inputs, prices, frozen probabilities and a checksum.
+* **Review results** accepts the original files plus an updated CSV with full-time
+  results and kickoff times in London local time. The first submitted forecast by
+  capture time per fixture takes precedence. Conflicting identities are excluded.
+  Use full-time results only. A checksum cannot authenticate a clock, book or score.
+
+The reference normalizes the three reciprocal prices to remove the margin.
+Summed three-class Brier score ranges from 0 to 2. Log loss uses natural logs.
+Top-outcome accuracy resolves ties in home, draw, away order. ECE uses ten
+equal-width bins of top-outcome confidence. With at least 100 scored games over
+20 dates, 10,000 paired bootstrap resamples use whole days and seed 235.
+For historical files these are match dates. For manual records they are UTC
+capture dates. Neither mode can certify an edge or authorize training or promotion.
