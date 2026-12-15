@@ -28,37 +28,37 @@ def book(game, key="bet365"):
 
 
 def test_fixtures_csv_three_complete_markets_with_no_quote_time():
-    # Selected fields from the 15 December 2026 fixtures.csv snapshot.
+    # Synthetic winter fixture, including a UTF-8 BOM and Windows line breaks.
     game, = football_data_events(
         b"\xef\xbb\xbfDiv,Date,Time,HomeTeam,AwayTeam,B365H,B365D,B365A,B365>2.5,B365<2.5,AHh,B365AHH,B365AHA\r\n"
-        b"E1,15/12/2026,19:45,Barnsley,Milton Keynes Dons,3.2,4.1,1.95,1.48,2.6,0.5,1.85,2\r\n"
+        b"E1,04/01/2030,20:10,Example City,Example Village United,3.6,3.8,1.87,1.64,2.31,0.5,1.92,2\r\n"
     )
     assert game["sport_key"] == "soccer_efl_champ"
-    assert game["commence_time"] == "2026-12-15T19:45:00Z"
+    assert game["commence_time"] == "2030-01-04T20:10:00Z"
     assert game["completed"] is False
     assert "last_update" not in json.dumps(game)
     assert book(game) == {
-        "h2h": [{"name": "Barnsley", "price": 3.2}, {"name": "Draw", "price": 4.1},
-                {"name": "Milton Keynes Dons", "price": 1.95}],
-        "totals": [{"name": "Over", "price": 1.48, "point": 2.5},
-                   {"name": "Under", "price": 2.6, "point": 2.5}],
-        "spreads": [{"name": "Barnsley", "price": 1.85, "point": 0.5},
-                    {"name": "Milton Keynes Dons", "price": 2.0, "point": -0.5}],
+        "h2h": [{"name": "Example City", "price": 3.6}, {"name": "Draw", "price": 3.8},
+                {"name": "Example Village United", "price": 1.87}],
+        "totals": [{"name": "Over", "price": 1.64, "point": 2.5},
+                   {"name": "Under", "price": 2.31, "point": 2.5}],
+        "spreads": [{"name": "Example City", "price": 1.92, "point": 0.5},
+                    {"name": "Example Village United", "price": 2.0, "point": -0.5}],
     }
 
 
 def test_historical_summer_time_results_masked_and_preclose_only():
-    # Selected fields from mmz4281/2122/I1.csv. FT, closing and split handicaps stay out.
+    # Synthetic summer fixture. FT, closing and split handicaps stay out.
     game, = football_data_events(
         b"Div,Date,Time,HomeTeam,AwayTeam,FTHG,FTAG,FTR,B365H,B365D,B365A,PSH,PSD,PSA,"
         b"P>2.5,P<2.5,AHh,B365AHH,B365AHA,PAHH,PAHA,B365CH,B365CD,B365CA\n"
-        b"I1,21/08/2021,17:30,Inter,Genoa,4,0,H,1.33,5.25,9,1.36,5.37,9.65,"
-        b"1.67,2.33,-1.25,1.75,2.05,1.81,2.11,1.28,5.75,11\n"
+        b"I1,15/07/2020,13:00,Sample West,Sample East,2,2,D,1.5,4.25,7,1.48,4.5,6.8,"
+        b"1.92,1.98,-1.25,1.83,2.02,1.82,2.03,1.47,4.4,7.2\n"
     )
-    assert game["completed"] is True and game["commence_time"] == "2021-08-21T16:30:00Z"
+    assert game["completed"] is True and game["commence_time"] == "2020-07-15T12:00:00Z"
     assert set(book(game)) == {"h2h"}
-    assert [v["price"] for v in book(game)["h2h"]] == [1.33, 5.25, 9]
-    assert [v["price"] for v in book(game, "pinnacle")["totals"]] == [1.67, 2.33]
+    assert [v["price"] for v in book(game)["h2h"]] == [1.5, 4.25, 7]
+    assert [v["price"] for v in book(game, "pinnacle")["totals"]] == [1.92, 1.98]
     assert "spreads" not in book(game, "pinnacle")
     assert not {"FTHG", "FTAG", "FTR", "scores"}.intersection(game)
 
