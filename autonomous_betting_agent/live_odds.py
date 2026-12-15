@@ -13,6 +13,7 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional
 import requests
 
 from .learning import ProbabilityCalibrator
+from .odds_api import is_research_projection
 from .market_quote import MAX_AGE, PRICE_TIMES, TRUE, decimal_odds, number, utc_time
 
 API_HOST = "https://api.the-odds-api.com"
@@ -462,7 +463,7 @@ def _replay_baseline(row: Mapping[str, Any], clock: datetime, receipt: dict) -> 
 
 def summarize_event(event: Dict[str, Any], *, now: datetime | None = None) -> Optional[LiveEventSummary]:
     """Parse recorded snapshots. Live scans supply a clock for pre-event filtering."""
-    if not isinstance(event, dict):
+    if not isinstance(event, dict) or is_research_projection(event):
         return None
     if not is_three_api_supported_sport(event.get("sport_key", ""), event.get("sport_title", "")):
         return None

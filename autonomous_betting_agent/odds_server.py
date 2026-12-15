@@ -2,10 +2,12 @@
 
 Set ABA_ODDS_TOKEN to at least 32 random printable ASCII characters (no spaces).
 Run python -m autonomous_betting_agent.odds_server [--port 8717]
-    [--file PATH --format football_data|odds_json|quotes_csv]
+    [--file PATH --format football_data|odds_json|quotes_csv] [--archive DIRECTORY]
+    Add --capture to save a private snapshot and exit without starting HTTP.
 
-Use HTTP on 127.0.0.1 only. Every request needs Host: 127.0.0.1:<port> and
+Use HTTP on 127.0.0.1 only. Every request needs Host: 127.0.0.1:<port> and by default
 Authorization: Bearer <token>. Browser Origins and chunked uploads are refused.
+For /v4/ only, the same local token may instead go in x-api-key.
 Never expose or proxy this service. It does not provide TLS or user isolation.
 
 GET /health returns only service status and whether a file was configured.
@@ -18,6 +20,8 @@ returns 404 and unreadable or invalid snapshots return 503, never cached data.
   are retained. Filtered responses omit file-wide totals and exclusions.
 * /v1/sports returns distinct {sport_key, sport_title} pairs under sports.
 * /v1/events returns fixture metadata under events, without prices.
+* /v4/sports and selected odds, events and history paths project ABA research data.
+  A historical request only reads the archive, never the current file.
 """
 
 from __future__ import annotations
@@ -46,7 +50,7 @@ class OddsServer(ThreadingTCPServer):
 
     daemon_threads = True
 
-    def __init__(self, port=8717, *, file=None, format=None, comparator=None):
+    def __init__(self, port=8717, *, file=None, format=None, archive=None, comparator=None):
         token = os.environ.get("ABA_ODDS_TOKEN", "")
         if not re.fullmatch(r"[!-~]{32,4096}", token):
             raise ValueError("Set ABA_ODDS_TOKEN to 32–4096 printable ASCII characters without spaces.")
@@ -59,6 +63,7 @@ class OddsServer(ThreadingTCPServer):
             comparator = compare_odds
         self.compare = comparator
         self.snapshot = Path(file).absolute() if file is not None else None
+        self.archive = Path(archive).absolute() if archive is not None else None
         self.format = format
         self.authorization = b"Bearer " + token.encode("ascii")
         self.slots = BoundedSemaphore(WORKERS)
@@ -137,6 +142,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Connection", "close")
+        if getattr(self, "path", "").startswith("/v4/"):
+            self.send_header("X-ABA-Research-Only", "true")
         if code == 401:
             self.send_header("WWW-Authenticate", "Bearer")
         self.send_header("Content-Length", str(len(data)))
@@ -153,6 +160,12 @@ class _Handler(BaseHTTPRequestHandler):
             return False
         h = self.headers
         auth = h.get_all("Authorization", [])
+        keys = h.get_all("X-API-Key", [])
+        if keys:
+            if auth or not self.path.startswith("/v4/") or len(keys) != 1:
+                self.send_error(401)
+                return False
+            auth = ["Bearer " + keys[0]]
         if self.request_version not in {"HTTP/1.0", "HTTP/1.1"} or h.defects:
             self.send_error(400)
         elif h.get_all("Host") != [self.server.expected_host] or "Origin" in h:
@@ -208,6 +221,10 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             return self._send(200, {"ok": True, "snapshot_configured": snapshot is not None})
         path, separator, query = self.path.partition("?")
+        if path.startswith("/v4/"):
+            if separator and not query:
+                return self.send_error(400)
+            return self._v4(path, query)
         if path not in {"/v1/odds", "/v1/events", "/v1/sports"}:
             return self.send_error(404)
         if separator and (path != "/v1/odds" or not query):
@@ -219,20 +236,57 @@ class _Handler(BaseHTTPRequestHandler):
         if snapshot is None:
             return self.send_error(404)
         try:
-            # Refuse symlinks and special files, including a FIFO swapped in
-            # between requests. Check the descriptor, not a prior path stat.
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-            if snapshot.is_symlink():
-                raise ValueError
-            with os.fdopen(os.open(snapshot, flags), "rb") as source:
-                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-                    raise ValueError
-                data = source.read(LIMIT + 1)
-            if not 0 < len(data) <= LIMIT:
-                raise ValueError
+            data = _read_file(snapshot)
         except (ValueError, OSError):
             return self.send_error(503)
         self._compare(data, self.server.format, path=path, filters=filters)
+
+    def _v4(self, path, query):
+        from .odds_v4 import UnknownRoute, parse_query, render_query
+
+        try:
+            operation = parse_query(path, query)
+        except UnknownRoute:
+            return self.send_error(404)
+        except (ValueError, OverflowError):
+            return self.send_error(400)
+        history = None
+        try:
+            if operation.captured_by is not None:
+                if self.server.archive is None:
+                    return self.send_error(404)
+                from .odds_archive import load_snapshot
+                try:
+                    history = load_snapshot(self.server.archive, operation.captured_by)
+                except LookupError:
+                    return self.send_error(404)
+                report = history["data"]
+            else:
+                if self.server.snapshot is None:
+                    return self.send_error(404)
+                report = self.server.compare(_read_file(self.server.snapshot), self.server.format)
+            data = render_query(operation, report, history)
+        except UnknownRoute:
+            return self.send_error(404)
+        except (ValueError, OSError, OverflowError):
+            return self.send_error(503)
+        except Exception:
+            return self.send_error(500)
+        self._send(200, data)
+
+
+def _read_file(snapshot: Path) -> bytes:
+    # Check the descriptor too, including a FIFO swapped in between requests.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if snapshot.is_symlink():
+        raise ValueError
+    with os.fdopen(os.open(snapshot, flags), "rb") as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise ValueError
+        data = source.read(LIMIT + 1)
+    if not 0 < len(data) <= LIMIT:
+        raise ValueError
+    return data
 
 
 def main(argv=None):
@@ -240,7 +294,21 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=8717)
     parser.add_argument("--format", choices=FORMATS)
     parser.add_argument("--file", type=Path)
+    parser.add_argument("--archive", type=Path, help="Private directory for local historical snapshots")
+    parser.add_argument("--capture", action="store_true", help="Save the authorized file once and exit")
     args = parser.parse_args(argv)
+    if args.capture:
+        if not args.file or not args.format or not args.archive:
+            parser.error("--capture requires --file, --format and --archive.")
+        from .odds_archive import capture_snapshot
+        try:
+            receipt = capture_snapshot(args.archive, _read_file(args.file), args.format)
+        except (ValueError, OSError, OverflowError):
+            parser.error("Could not save a valid private snapshot.")
+        print(json.dumps({"timestamp": receipt["timestamp"], "digest": receipt["digest"],
+                          "events": len(receipt["data"]["events"])}))
+        return
+    del args.capture
     try:
         server = OddsServer(**vars(args))
     except ValueError as exc:

@@ -9,6 +9,8 @@ from urllib.request import urlopen
 
 import pandas as pd
 
+from .odds_api import is_research_projection
+
 SLATE_READY = "SLATE_READY"
 SLATE_MISSING_FIELDS = "SLATE_MISSING_FIELDS"
 SLATE_EMPTY = "SLATE_EMPTY"
@@ -71,6 +73,8 @@ def _float(value: Any) -> float | None:
 
 
 def _list_payload(payload: Any) -> list[Mapping[str, Any]]:
+    if is_research_projection(payload):
+        return []
     if isinstance(payload, Mapping) and isinstance(payload.get("data"), list):
         return [item for item in payload["data"] if isinstance(item, Mapping)]
     if isinstance(payload, list):

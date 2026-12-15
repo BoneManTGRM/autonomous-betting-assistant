@@ -1,0 +1,512 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "ABA Odds local snapshot API",
+    "version": "1.0.0",
+    "description": "Read-only research views of authorized private snapshots. No live coverage, upstream calls or wagering. Use HTTP/1.1 on loopback only with the exact Host and port, no Origin, no body and exactly one credential header using the local ABA_ODDS_TOKEN secret. API keys in the query string are unsupported. No external provider key is accepted as a substitute. Paths allow a trailing slash. Targets are limited to 2048 characters. Supply each supported parameter at most once. Values are case-sensitive. Empty, duplicate and unknown parameters or list items with surrounding whitespace are invalid. Event lists are sorted by kickoff then ID and may be empty. Historical operations read only the local archive. The adjacent capture times describe navigation and can be null. Each response is independent."
+  },
+  "servers": [{"url": "http://127.0.0.1:8717", "description": "Default loopback address. Use the actual configured local port."}],
+  "security": [{"LocalApiKey": []}, {"LocalBearer": []}],
+  "paths": {
+    "/v4/sports": {
+      "get": {
+        "operationId": "listSports",
+        "summary": "List sport keys and titles in the current eligible file.",
+        "responses": {
+          "200": {
+            "description": "Research data from the selected local snapshot.",
+            "headers": {
+              "X-ABA-Research-Only": {"required": true, "schema": {"type": "string", "const": "true"}},
+              "Cache-Control": {"required": true, "schema": {"type": "string", "const": "no-store"}}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Sports"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "431": {"$ref": "#/components/responses/Error431"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
+    "/v4/sports/{sport}/events": {
+      "get": {
+        "operationId": "listEvents",
+        "summary": "List current eligible fixtures without prices.",
+        "responses": {
+          "200": {
+            "description": "Research data from the selected local snapshot.",
+            "headers": {
+              "X-ABA-Research-Only": {"required": true, "schema": {"type": "string", "const": "true"}},
+              "Cache-Control": {"required": true, "schema": {"type": "string", "const": "no-store"}}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Events"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "431": {"$ref": "#/components/responses/Error431"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        },
+        "parameters": [
+          {"$ref": "#/components/parameters/Sport"},
+          {"$ref": "#/components/parameters/DateFormat"},
+          {"$ref": "#/components/parameters/EventIds"},
+          {"$ref": "#/components/parameters/From"},
+          {"$ref": "#/components/parameters/To"}
+        ]
+      }
+    },
+    "/v4/sports/{sport}/odds": {
+      "get": {
+        "operationId": "listOdds",
+        "summary": "List current events with matching prices.",
+        "responses": {
+          "200": {
+            "description": "Research data from the selected local snapshot.",
+            "headers": {
+              "X-ABA-Research-Only": {"required": true, "schema": {"type": "string", "const": "true"}},
+              "Cache-Control": {"required": true, "schema": {"type": "string", "const": "no-store"}}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Odds"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "431": {"$ref": "#/components/responses/Error431"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        },
+        "parameters": [
+          {"$ref": "#/components/parameters/SportOrUpcoming"},
+          {"$ref": "#/components/parameters/DateFormat"},
+          {"$ref": "#/components/parameters/EventIds"},
+          {"$ref": "#/components/parameters/From"},
+          {"$ref": "#/components/parameters/To"},
+          {"$ref": "#/components/parameters/Markets"},
+          {"$ref": "#/components/parameters/Bookmakers"},
+          {"$ref": "#/components/parameters/OddsFormat"}
+        ]
+      }
+    },
+    "/v4/sports/{sport}/events/{eventId}/odds": {
+      "get": {
+        "operationId": "getEventOdds",
+        "summary": "Read one current event with matching prices.",
+        "responses": {
+          "200": {
+            "description": "Research data from the selected local snapshot.",
+            "headers": {
+              "X-ABA-Research-Only": {"required": true, "schema": {"type": "string", "const": "true"}},
+              "Cache-Control": {"required": true, "schema": {"type": "string", "const": "no-store"}}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PricedEvent"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "431": {"$ref": "#/components/responses/Error431"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        },
+        "parameters": [
+          {"$ref": "#/components/parameters/Sport"},
+          {"$ref": "#/components/parameters/EventId"},
+          {"$ref": "#/components/parameters/DateFormat"},
+          {"$ref": "#/components/parameters/Markets"},
+          {"$ref": "#/components/parameters/Bookmakers"},
+          {"$ref": "#/components/parameters/OddsFormat"}
+        ]
+      }
+    },
+    "/v4/historical/sports/{sport}/events": {
+      "get": {
+        "operationId": "listHistoricalEvents",
+        "summary": "List archived eligible fixtures without prices.",
+        "responses": {
+          "200": {
+            "description": "Research data from the selected local snapshot.",
+            "headers": {
+              "X-ABA-Research-Only": {"required": true, "schema": {"type": "string", "const": "true"}},
+              "Cache-Control": {"required": true, "schema": {"type": "string", "const": "no-store"}}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/HistoricalEvents"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "431": {"$ref": "#/components/responses/Error431"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        },
+        "parameters": [
+          {"$ref": "#/components/parameters/Sport"},
+          {"$ref": "#/components/parameters/Date"},
+          {"$ref": "#/components/parameters/DateFormat"},
+          {"$ref": "#/components/parameters/EventIds"},
+          {"$ref": "#/components/parameters/From"},
+          {"$ref": "#/components/parameters/To"}
+        ]
+      }
+    },
+    "/v4/historical/sports/{sport}/odds": {
+      "get": {
+        "operationId": "listHistoricalOdds",
+        "summary": "List archived events with matching prices.",
+        "responses": {
+          "200": {
+            "description": "Research data from the selected local snapshot.",
+            "headers": {
+              "X-ABA-Research-Only": {"required": true, "schema": {"type": "string", "const": "true"}},
+              "Cache-Control": {"required": true, "schema": {"type": "string", "const": "no-store"}}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/HistoricalOdds"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "431": {"$ref": "#/components/responses/Error431"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        },
+        "parameters": [
+          {"$ref": "#/components/parameters/Sport"},
+          {"$ref": "#/components/parameters/Date"},
+          {"$ref": "#/components/parameters/DateFormat"},
+          {"$ref": "#/components/parameters/EventIds"},
+          {"$ref": "#/components/parameters/From"},
+          {"$ref": "#/components/parameters/To"},
+          {"$ref": "#/components/parameters/Markets"},
+          {"$ref": "#/components/parameters/Bookmakers"},
+          {"$ref": "#/components/parameters/OddsFormat"}
+        ]
+      }
+    },
+    "/v4/historical/sports/{sport}/events/{eventId}/odds": {
+      "get": {
+        "operationId": "getHistoricalEventOdds",
+        "summary": "Read one archived event with matching prices.",
+        "responses": {
+          "200": {
+            "description": "Research data from the selected local snapshot.",
+            "headers": {
+              "X-ABA-Research-Only": {"required": true, "schema": {"type": "string", "const": "true"}},
+              "Cache-Control": {"required": true, "schema": {"type": "string", "const": "no-store"}}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/HistoricalEventOdds"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "431": {"$ref": "#/components/responses/Error431"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        },
+        "parameters": [
+          {"$ref": "#/components/parameters/Sport"},
+          {"$ref": "#/components/parameters/EventId"},
+          {"$ref": "#/components/parameters/Date"},
+          {"$ref": "#/components/parameters/DateFormat"},
+          {"$ref": "#/components/parameters/Markets"},
+          {"$ref": "#/components/parameters/Bookmakers"},
+          {"$ref": "#/components/parameters/OddsFormat"}
+        ]
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "LocalApiKey": {"type": "apiKey", "name": "x-api-key", "in": "header", "description": "Local ABA_ODDS_TOKEN only."},
+      "LocalBearer": {"type": "http", "scheme": "bearer", "description": "Same local token in Authorization. Use one credential method only."}
+    },
+    "parameters": {
+      "Sport": {
+        "in": "path",
+        "name": "sport",
+        "description": "Exact local sport key. The reserved value upcoming is invalid here.",
+        "schema": {"type": "string", "minLength": 1, "maxLength": 200, "not": {"const": "upcoming"}},
+        "required": true
+      },
+      "SportOrUpcoming": {
+        "in": "path",
+        "name": "sport",
+        "description": "Exact local sport key or upcoming for the first eight matches across sports. Time filters are invalid with upcoming.",
+        "schema": {"type": "string", "minLength": 1, "maxLength": 200},
+        "required": true
+      },
+      "EventId": {
+        "in": "path",
+        "name": "eventId",
+        "description": "Exact local event ID.",
+        "schema": {"type": "string", "minLength": 1, "maxLength": 200},
+        "required": true
+      },
+      "EventIds": {
+        "in": "query",
+        "name": "eventIds",
+        "description": "Exact event IDs in one comma-separated list.",
+        "schema": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1, "maxLength": 200},
+          "minItems": 1,
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "style": "form",
+        "explode": false
+      },
+      "Markets": {
+        "in": "query",
+        "name": "markets",
+        "description": "Return only the requested markets.",
+        "schema": {
+          "type": "array",
+          "items": {"type": "string", "enum": ["h2h", "spreads", "totals"]},
+          "minItems": 1,
+          "maxItems": 3,
+          "uniqueItems": true,
+          "default": ["h2h"]
+        },
+        "style": "form",
+        "explode": false
+      },
+      "Bookmakers": {
+        "in": "query",
+        "name": "bookmakers",
+        "description": "Exact normalized bookmaker keys. Omit to include every eligible book.",
+        "schema": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1, "maxLength": 200},
+          "minItems": 1,
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "style": "form",
+        "explode": false
+      },
+      "DateFormat": {
+        "in": "query",
+        "name": "dateFormat",
+        "description": "Output timestamp format.",
+        "schema": {"type": "string", "enum": ["iso", "unix"], "default": "iso"}
+      },
+      "OddsFormat": {
+        "in": "query",
+        "name": "oddsFormat",
+        "description": "American prices round ties away from zero.",
+        "schema": {"type": "string", "enum": ["decimal", "american"], "default": "decimal"}
+      },
+      "From": {
+        "in": "query",
+        "name": "commenceTimeFrom",
+        "description": "Inclusive lower kickoff bound.",
+        "schema": {"$ref": "#/components/schemas/Instant"}
+      },
+      "To": {
+        "in": "query",
+        "name": "commenceTimeTo",
+        "description": "Inclusive upper kickoff bound, at or after the lower bound.",
+        "schema": {"$ref": "#/components/schemas/Instant"}
+      },
+      "Date": {
+        "in": "query",
+        "name": "date",
+        "description": "Latest saved local capture at or before this instant. Future requests are invalid.",
+        "schema": {"$ref": "#/components/schemas/Instant"},
+        "required": true
+      }
+    },
+    "schemas": {
+      "Instant": {
+        "type": "string",
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\\.[0-9]{1,6})?)?(?:Z|[+-][0-9]{2}:[0-5][0-9])$",
+        "description": "Valid calendar time with a known UTC offset. The offset -00:00 is invalid. Encode + as %2B in queries."
+      },
+      "Timestamp": {
+        "oneOf": [{"type": "string", "format": "date-time"}, {"type": "integer"}],
+        "description": "UTC timestamp or whole Unix seconds."
+      },
+      "CaptureTime": {
+        "oneOf": [{"type": "string", "format": "date-time"}, {"type": "number"}],
+        "description": "UTC capture time or Unix seconds with fractional precision."
+      },
+      "Sports": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": ["key", "title"],
+          "properties": {"key": {"type": "string"}, "title": {"type": "string"}},
+          "additionalProperties": false
+        }
+      },
+      "Event": {
+        "type": "object",
+        "required": ["id", "sport_key", "sport_title", "home_team", "away_team", "commence_time", "source", "research_only", "actionable"],
+        "properties": {
+          "id": {"type": "string"},
+          "sport_key": {"type": "string"},
+          "sport_title": {"type": "string"},
+          "home_team": {"type": "string"},
+          "away_team": {"type": "string"},
+          "commence_time": {"$ref": "#/components/schemas/Timestamp"},
+          "source": {"const": "aba_odds_v1"},
+          "research_only": {"const": true},
+          "actionable": {"const": false}
+        },
+        "additionalProperties": false
+      },
+      "Events": {"type": "array", "items": {"$ref": "#/components/schemas/Event"}},
+      "PricedEvent": {
+        "type": "object",
+        "required": [
+          "id",
+          "sport_key",
+          "sport_title",
+          "home_team",
+          "away_team",
+          "commence_time",
+          "source",
+          "research_only",
+          "actionable",
+          "bookmakers"
+        ],
+        "properties": {
+          "id": {"type": "string"},
+          "sport_key": {"type": "string"},
+          "sport_title": {"type": "string"},
+          "home_team": {"type": "string"},
+          "away_team": {"type": "string"},
+          "commence_time": {"$ref": "#/components/schemas/Timestamp"},
+          "source": {"const": "aba_odds_v1"},
+          "research_only": {"const": true},
+          "actionable": {"const": false},
+          "bookmakers": {"type": "array", "items": {"$ref": "#/components/schemas/Bookmaker"}, "minItems": 1}
+        },
+        "additionalProperties": false
+      },
+      "Odds": {"type": "array", "items": {"$ref": "#/components/schemas/PricedEvent"}},
+      "Bookmaker": {
+        "type": "object",
+        "required": ["key", "title", "markets"],
+        "properties": {
+          "key": {"type": "string"},
+          "title": {"type": "string"},
+          "last_update": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Only when all returned markets share one known observation time."
+          },
+          "markets": {"type": "array", "items": {"$ref": "#/components/schemas/Market"}, "minItems": 1}
+        },
+        "additionalProperties": false
+      },
+      "Market": {
+        "type": "object",
+        "required": ["key", "outcomes"],
+        "properties": {
+          "key": {"type": "string", "enum": ["h2h", "spreads", "totals"]},
+          "last_update": {"$ref": "#/components/schemas/Timestamp", "description": "Omitted for undated observations."},
+          "outcomes": {"type": "array", "items": {"$ref": "#/components/schemas/Outcome"}, "minItems": 2}
+        },
+        "additionalProperties": false
+      },
+      "Outcome": {
+        "type": "object",
+        "required": ["name", "price"],
+        "properties": {
+          "name": {"type": "string"},
+          "price": {"type": "number", "description": "Decimal odds or whole American odds as requested."},
+          "point": {"type": "number", "description": "Signed handicap or total when applicable."}
+        },
+        "additionalProperties": false
+      },
+      "HistoricalEvents": {
+        "type": "object",
+        "required": ["timestamp", "previous_timestamp", "next_timestamp", "source", "research_only", "actionable", "data"],
+        "properties": {
+          "timestamp": {"$ref": "#/components/schemas/CaptureTime"},
+          "previous_timestamp": {"anyOf": [{"$ref": "#/components/schemas/CaptureTime"}, {"type": "null"}]},
+          "next_timestamp": {"anyOf": [{"$ref": "#/components/schemas/CaptureTime"}, {"type": "null"}]},
+          "source": {"const": "aba_odds_v1"},
+          "research_only": {"const": true},
+          "actionable": {"const": false},
+          "data": {"$ref": "#/components/schemas/Events"}
+        },
+        "additionalProperties": false
+      },
+      "HistoricalOdds": {
+        "type": "object",
+        "required": ["timestamp", "previous_timestamp", "next_timestamp", "source", "research_only", "actionable", "data"],
+        "properties": {
+          "timestamp": {"$ref": "#/components/schemas/CaptureTime"},
+          "previous_timestamp": {"anyOf": [{"$ref": "#/components/schemas/CaptureTime"}, {"type": "null"}]},
+          "next_timestamp": {"anyOf": [{"$ref": "#/components/schemas/CaptureTime"}, {"type": "null"}]},
+          "source": {"const": "aba_odds_v1"},
+          "research_only": {"const": true},
+          "actionable": {"const": false},
+          "data": {"$ref": "#/components/schemas/Odds"}
+        },
+        "additionalProperties": false
+      },
+      "HistoricalEventOdds": {
+        "type": "object",
+        "required": ["timestamp", "previous_timestamp", "next_timestamp", "source", "research_only", "actionable", "data"],
+        "properties": {
+          "timestamp": {"$ref": "#/components/schemas/CaptureTime"},
+          "previous_timestamp": {"anyOf": [{"$ref": "#/components/schemas/CaptureTime"}, {"type": "null"}]},
+          "next_timestamp": {"anyOf": [{"$ref": "#/components/schemas/CaptureTime"}, {"type": "null"}]},
+          "source": {"const": "aba_odds_v1"},
+          "research_only": {"const": true},
+          "actionable": {"const": false},
+          "data": {"$ref": "#/components/schemas/PricedEvent"}
+        },
+        "additionalProperties": false
+      },
+      "Error": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {"error": {"type": "string", "description": "HTTP status phrase."}},
+        "additionalProperties": false
+      }
+    },
+    "responses": {
+      "Error400": {
+        "description": "Malformed request, invalid filter or unsupported parameter.",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+      },
+      "Error401": {
+        "description": "Supply exactly one valid local credential.",
+        "headers": {"WWW-Authenticate": {"schema": {"type": "string", "const": "Bearer"}}},
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+      },
+      "Error403": {
+        "description": "Incorrect Host or an Origin header.",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+      },
+      "Error404": {
+        "description": "Missing configuration, no earlier capture, unknown path or no matching single event.",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+      },
+      "Error431": {
+        "description": "Request headers too large.",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+      },
+      "Error500": {
+        "description": "Internal processing failure.",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+      },
+      "Error503": {
+        "description": "Unreadable or invalid local input or archive.",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+      }
+    }
+  }
+}

@@ -226,3 +226,122 @@ def test_real_snapshot_and_post_share_engine_without_reusing_old_prices(auth, tm
         request(port, "/v1/odds", auth, status=503)
         snapshot.write_bytes(data.replace(b"2,3,4", b"3,3,4"))
         assert request(port, "/v1/odds", auth)["events"] != original["events"]
+
+
+def _quotes(*, price="1.80", sport="basketball_nba", fixture="a", stamp=""):
+    from autonomous_betting_agent.odds_import import CSV_HEADER
+    return (CSV_HEADER + "".join(
+        f"{fixture},{sport},League,2099-01-01T12:00Z,North,South,{book},h2h,{side},,{p},{stamp}\n"
+        for book, prices in [("Example A", (price, "2.10")), ("Example B", ("2.25", "1.70"))]
+        for side, p in zip(("North", "South"), prices)
+    )).encode()
+
+
+def test_v4_file_reference_ladder_and_exact_quote(auth, tmp_path):
+    from autonomous_betting_agent.fresh_odds_slate_builder import build_slate_rows_from_payload
+    from autonomous_betting_agent.live_odds import summarize_event
+
+    file = tmp_path / "source.csv"
+    file.write_bytes(_quotes())
+    with local(comparator=None, file=file, format="quotes_csv") as port:
+        # A client may use the local key in exactly one authentication header.
+        assert request(port, "/v4/sports/", None, headers={"x-api-key": auth[7:]}) == [
+            {"key": "basketball_nba", "title": "League"}]
+        root = "/v4/sports/basketball_nba"
+        event, = request(port, root + "/events/?eventIds=a", auth)
+        assert "bookmakers" not in event and event["id"] == "a"
+        assert event["research_only"] and not event["actionable"]
+        both, = request(port, root + "/odds/?markets=h2h,spreads", auth)
+        assert len(both["bookmakers"]) == 2
+        assert not build_slate_rows_from_payload("The Odds API", [both])
+        assert summarize_event(both) is None
+        price = request(port, root + "/events/a/odds?bookmakers=examplea", auth)
+        book, = price["bookmakers"]
+        assert book["title"] == "Example A" and "last_update" not in book
+        assert book["markets"][0]["outcomes"] == [
+            {"name": "North", "price": 1.8}, {"name": "South", "price": 2.1}]
+        american, = request(port, root + "/odds?bookmakers=examplea&dateFormat=unix&oddsFormat=american", auth)
+        assert isinstance(american["commence_time"], int)
+        sides = american["bookmakers"][0]["markets"][0]["outcomes"]
+        assert [item["price"] for item in sides] == [-125, 110]
+        assert request(port, root + "/odds?bookmakers=missing", auth) == []
+        assert request(port, root + "/events?commenceTimeFrom=2099-01-01T12:01:00Z", auth) == []
+        assert request(port, "/v4/sports/upcoming/odds", auth) == [both]
+        file.write_bytes(_quotes(price="1.89"))
+        assert request(port, root + "/odds", auth) != [both]
+        file.write_bytes(b"bad snapshot")
+        request(port, root + "/odds", auth, status=503)
+
+
+def test_v4_requires_explicit_supported_filters_and_private_header(auth, tmp_path):
+    file = tmp_path / "source.csv"
+    file.write_bytes(_quotes())
+    with local(comparator=None, file=file, format="quotes_csv") as port:
+        root = "/v4/sports/basketball_nba"
+        for qs in ("apiKey=redacted", "markets=h2h,,totals", "oddsFormat=us", "bookmakers=A,A",
+                   "markets=h2h&markets=spreads", "eventIds=", "markets=futures", "regions=us",
+                   "commenceTimeTo=2001-09-01", "dateFormat=%0A", "date=2020-01-01T00:00:00Z",
+                   "commenceTimeFrom=2026-01-02T00:00Z&commenceTimeTo=2026-01-01T12:00Z"):
+            response = request(port, root + "/odds?" + qs, auth, status=400)
+            assert "redacted" not in str(response)
+        request(port, root + "/odds", None, status=401)
+        request(port, root + "/odds", auth, headers={"X-API-Key": auth[7:]}, status=401)
+        request(port, "/v1/events", None, headers={"X-API-Key": auth[7:]}, status=401)
+        request(port, root + "/events/missing/odds", auth, status=404)
+        request(port, root + "/events/a/odds?eventIds=a", auth, status=400)
+        request(port, root + "/events?markets=spreads", auth, status=400)
+        request(port, "/v4/historical/sports/basketball_nba/odds", auth, status=400)
+        request(port, "/v4/historical/sports/basketball_nba/odds?date=2999-01-01T00:00Z", auth, status=400)
+        request(port, "/v4/historical/sports/basketball_nba/odds?date=2020-01-01T00:00Z", auth, status=404)
+
+
+def test_v4_archive_capture_cli_and_point_in_time_reads(auth, tmp_path, capsys, monkeypatch):
+    from urllib.parse import urlencode
+
+    folder, source = tmp_path / "history", tmp_path / "prices.csv"
+
+    def save(data):
+        source.write_bytes(data)
+        with monkeypatch.context() as m:
+            m.delenv("ABA_ODDS_TOKEN")
+            api.main(["--archive", str(folder), "--file", str(source), "--format", "quotes_csv", "--capture"])
+        receipt = json.loads(capsys.readouterr().out)
+        assert set(receipt) == {"timestamp", "digest", "events"}
+        return receipt["timestamp"]
+
+    t1, t2 = save(_quotes()), save(_quotes(price="1.99"))
+    source.write_bytes(_quotes(price="4.50"))  # Never fill an earlier snapshot from here.
+    root = "/v4/historical/sports/basketball_nba/"
+    with local(comparator=None, file=source, format="quotes_csv", archive=folder) as port:
+        def data_at(stamp, path="odds", **args):
+            return request(port, root + path + "?" + urlencode({"date": stamp, **args}), auth)
+        a, b = data_at(t1), data_at(t2)
+        assert a["previous_timestamp"] is None and a["next_timestamp"] == t2
+        assert b["previous_timestamp"] == a["timestamp"] == t1 and b["next_timestamp"] is None
+        assert a["research_only"] and not a["actionable"]
+        for results, expected in [(a, 1.8), (b, 1.99)]:
+            event, = results["data"]
+            assert event["bookmakers"][0]["markets"][0]["outcomes"][0]["price"] == expected
+            assert data_at(results["timestamp"], "events/a/odds")["data"] == event
+        assert "bookmakers" not in data_at(t1, "events")["data"][0]
+        assert isinstance(data_at(t1, dateFormat="unix")["timestamp"], (int, float))
+        request(port, root + "odds?date=1970-01-01T00:00Z", auth, status=404)
+        assert len(list(folder.glob("*.json"))) == 2
+    # A replacement archive capture where every market expired must stay empty.
+    t3 = save(_quotes(stamp="2000-01-01T12:00Z"))
+    with local(comparator=None, archive=folder) as port:
+        request(port, "/v4/sports/basketball_nba/odds", auth, status=404)
+        assert data_at(t3)["data"] == []
+        assert data_at(t2)["data"] == b["data"]
+        last = sorted(folder.glob("*.json"))[-1]
+        last.write_bytes(b"corrupt")
+        request(port, root + "odds?" + urlencode({"date": t3}), auth, status=503)
+
+
+def test_archive_cli_cannot_display_file_contents_or_paths(tmp_path, capsys):
+    file = tmp_path / "private-input-name.csv"
+    file.write_bytes(b"private-contents")
+    for options in ([], ["--archive", str(tmp_path / "history"), "--file", str(file), "--format", "quotes_csv"]):
+        with pytest.raises(SystemExit):
+            api.main(["--capture", *options])
+        assert "private-" not in capsys.readouterr().err
