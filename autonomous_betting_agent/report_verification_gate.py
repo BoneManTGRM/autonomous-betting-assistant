@@ -154,6 +154,13 @@ def _fresh(data: Mapping[str, Any], now: datetime | None = None) -> tuple[bool, 
     return True, "fresh", age
 
 
+def provider_match_denied(data: Mapping[str, Any]) -> bool:
+    """An explicit mismatch vetoes both a single quote and a combined receipt."""
+    matches = _blob(data, ("provider_match_status", "api_match_status", "odds_freshness_status"))
+    return bool(re.search(r"\b(?:unmatched|not matched|not verified|no match|mismatch\w*|unverified|stale|missing|failed)\b",
+                          re.sub(r"[-_\s]+", " ", matches)))
+
+
 def _source_current(data: Mapping[str, Any]) -> tuple[bool, str]:
     books = {_text(data.get(k)).casefold() for k in (*BOOK_KEYS, "quote_book", "provider_book", "verified_book") if _text(data.get(k))}
     if len(books) != 1 or not _first(data, *BOOK_KEYS) or books & {"unknown", "unavailable", "consensus", "consensus_average", "-"}:
@@ -163,8 +170,7 @@ def _source_current(data: Mapping[str, Any]) -> tuple[bool, str]:
     if (_denied(data, "price_verified", "market_verified", "line_verified", "quote_matched", "odds_value_supported")
             or not manual_marker and _denied(data, "odds_verified")):
         return False, "Price or market verification denied."
-    matches = _blob(data, ("provider_match_status", "api_match_status", "odds_freshness_status")).replace("_", " ")
-    if re.search(r"\b(?:unmatched|not matched|no match|mismatch\w*|unverified|stale|missing|failed)\b", matches):
+    if provider_match_denied(data):
         return False, "Provider match unavailable."
     methods = {_text(data.get(k)).lower() for k in ("verification_method", "price_verification_method")
                if _text(data.get(k))}
@@ -186,7 +192,8 @@ def _source_current(data: Mapping[str, Any]) -> tuple[bool, str]:
     return False, "Current provider verification unavailable."
 
 
-def _blocked(data: Mapping[str, Any], now: datetime) -> tuple[bool, str]:
+def quote_state_blocked(data: Mapping[str, Any]) -> tuple[bool, str]:
+    """Check source state independently of single-event or ticket start times."""
     if _flag(data, "report_accounting_quarantined"):
         return True, "Accounting review required before report publication."
     if _flag(data, "superseded_quote"):
@@ -202,14 +209,23 @@ def _blocked(data: Mapping[str, Any], now: datetime) -> tuple[bool, str]:
     if any(_grade(data[k]) in SETTLED for k in GRADE_FIELDS if k != "outcome" and k in data):
         return True, "Settled results are for audit only."
     statuses = _blob(data, ("event_status", "game_status", "market_status", "status", "price_status", "odds_freshness_status",
-                            "cancel_condition", "cancel_reason", "blocked_reason", "line_status", "result_status", "odds_status", "market_freshness_status"))
+                            "cancel_condition", "cancel_reason", "blocked_reason", "line_status", "result_status", "odds_status", "market_freshness_status",
+                            "settlement_status", "settled_status", "ticket_status", "quote_status"))
     statuses = re.sub(r"[-_]+", " ", statuses)
     if _flag(data, "is_live", "live", "in_play", "event_started", "started", "in_progress",
+             "cancelled", "canceled", "is_cancelled", "is_canceled", "settled", "is_settled",
              "odds_stale", "stale_odds", "is_stale", "price_stale", "stale", "stale_line") or re.search(
-        r"\b(?:cancel\w*|blocked|do not publish|post start|started|in progress|in ?play|live|unsafe|void|final|finished|"
-        r"completed|settled|graded|expired|unverified|stale|closed|suspended|postponed|unavailable)\b", statuses
+        r"\b(?:cancel\w*|blocked|do not publish|post start|started|in progress|in ?play|live|unsafe|void(?:ed)?|final|finished|"
+        r"completed|settled|graded|expired|unverified|stale|closed|suspended|postponed|abandoned|unavailable)\b", statuses
     ):
         return True, "Market is stale, blocked, final, or unsafe."
+    return False, ""
+
+
+def _blocked(data: Mapping[str, Any], now: datetime) -> tuple[bool, str]:
+    blocked, why = quote_state_blocked(data)
+    if blocked:
+        return True, why
     start = utc_time(_first(data, *START_FIELDS))
     if not start or start <= now or any(utc_time(data[k]) != start for k in START_FIELDS if _text(data.get(k))):
         return True, "A matching future event start with timezone is required."
@@ -264,6 +280,16 @@ def verify_current_provider_match(row: Any, now: datetime | None = None) -> dict
     price = _price(data)
     raw = raw_model_probability({k: data[k] for k in ("model_probability", "model_prob") if _present(data.get(k))})
     prob = _prob(data) if raw is not None else None
+    # Studio displays the selected probability in both aliases after calibration.
+    # A preserved forecast may veto publication, never rescue a missing raw input.
+    if raw is not None and _present(data.get("original_model_probability")):
+        original_raw = raw_model_probability({"model_probability": data["original_model_probability"]})
+        if original_raw is None:
+            prob = None
+        elif raw == prob and _first(data, "calibrated_probability", "calibrated_prob"):
+            raw = original_raw
+        else:
+            raw = min(raw, original_raw)
     # Report data frames can contain null columns from unrelated market types.
     # Keep the original nonblank values for conflict detection before formatting.
     contract = {

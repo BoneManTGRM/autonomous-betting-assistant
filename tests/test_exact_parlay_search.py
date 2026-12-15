@@ -118,6 +118,7 @@ def test_permutation_invariance_across_books_and_anchors():
     {"decimal_odds": 2.4}, {"market_status": "suspended"}, {"price_timestamp": "invalid"},
     {"sportsbook": None, "book": "Book A", "market_status": "suspended"},
     {"sportsbook": "Book B", "quote_book": "Book A", "market_status": "suspended"},
+    {"sportsbook": "Book B", "best_bookmaker": "Book A", "ticket_status": "suspended"},
 ])
 def test_later_or_ambiguous_replacement_cannot_leave_old_ticket_playable(change):
     rows = [leg(0), leg(1)]
@@ -202,3 +203,60 @@ def test_conditional_cannot_bind_to_a_newer_forecast_or_a_contradictory_bound():
     ]:
         result = engine.analyze_parlay([a, changed], now=NOW, ticket=quote(rows), joint=evidence)
         assert result["status"] == "NO BET"
+
+
+PROVIDER = dict(source_mode="provider", manual_attestation=False, provider="Test feed", provider_verified=True)
+
+
+@pytest.mark.parametrize("change", [
+    {"is_stale": True}, {"odds_stale": True}, {"event_status": "cancelled"},
+    {"result_status": "settled"}, {"provider_match_status": "unmatched"},
+    {"verification_method": "estimated"}, {**PROVIDER, "current_provider_verified": False},
+    {"final_action": "NO BET"}, {"superseded_quote": True}, {"duplicate_quote": True},
+    {"report_accounting_quarantined": True}, {"unsupported_market": True},
+    {"event_started": True}, {"publish_ready": False}, {"grade": "WIN"},
+    {"event_start_utc": NOW.isoformat()}, {"event_start_utc": "invalid"},
+    {"start_time": (NOW + timedelta(days=2)).isoformat()}, {"api_match_status": "not-matched"},
+    {"settlement_status": "settled"}, {"line_verified": False}, {"operator_attestation": "no"},
+    {"price_verification_method": "provider"}, {**PROVIDER, "verification_method": "estimated"},
+    {**PROVIDER, "api_provider": "Wrong feed"}, {"report_source_mode": "uploaded"},
+    {"expected_value_per_unit": -0.1}, {"market_freshness_status": "stale"},
+    {"report_verification_class": "AUDIT_ONLY"}, {"price_status": "expired"},
+    {"ticket_status": "rejected"}, {"ticket_status": "withdrawn"}, {"quote_status": "superseded"},
+    {"quote_status": "invalid"}, {"quote_status": "not_matched"}, {"quote_status": "estimated"},
+    {"quote_status": "declined"}, {"settlement_status": "VOIDED"}, {"is_estimated": True},
+    {"event_status": "abandoned"}, {"is_cancelled": True}, {"cancelled": True}, {"settled": True},
+    {"ticket_status": "closed"}, {"quote_status": "stale"}, {"provider_match_status": "not_verified"},
+])
+def test_combined_ticket_veto_survives_valid_legs_and_earlier_quote(change):
+    rows = [leg(0), leg(1)]
+    old = quote(rows)
+    denied = quote(rows, decimal_odds=3.9, price_timestamp=NOW.isoformat(), **change)
+    result = engine.analyze_parlay(rows, ticket=denied, joint=model(rows), now=NOW)
+    assert result["status"] == "RESEARCH" and result["estimated_price"]
+    assert result["price"] == 4 and "fresh exact sportsbook ticket required" in result["reasons"]
+    assert "expires_at_utc" not in result
+    for order in permutations((old, denied)):
+        assert not any(r["status"] == "PLAYABLE" for r in engine.search_parlays(
+            rows, tickets=order, joints=[model(rows)], now=NOW, budget=1))
+
+
+@pytest.mark.parametrize("fields", [
+    {"verification_method": "manual", "price_attested": True},
+    {**PROVIDER, "current_provider_verified": True, "verification_method": "automated_provider"},
+])
+def test_current_ticket_can_match_first_of_different_leg_start_times(fields):
+    rows = [leg(0, event_start_utc=(NOW + timedelta(hours=5)).isoformat()), leg(1)]
+    ticket = quote(rows, event_start_utc=rows[1]["event_start_utc"], is_stale=False,
+                   result_status="pending", market_status="open", quote_status="verified", ticket_status="active", **fields)
+    decision = engine.analyze_parlay(rows, ticket=ticket, joint=model(rows), now=NOW)
+    assert decision["status"] == "PLAYABLE" and not decision["estimated_price"]
+
+
+def test_cancelled_reduced_ticket_cannot_supply_exact_removal_price():
+    rows = [leg(0), leg(1), leg(2)]
+    removed = quote(rows[:2], decimal_odds=3.9, event_status="cancelled")
+    full = engine.analyze_parlay(rows, now=NOW, ticket=quote(rows), joint=model(rows),
+                                 removal_tickets=[removed])
+    assert full["status"] == "PLAYABLE"
+    assert all(c["without_price_estimated"] and c["without_price"] == 4 for c in full["contributions"])

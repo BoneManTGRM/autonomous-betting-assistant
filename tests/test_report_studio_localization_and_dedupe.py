@@ -123,3 +123,30 @@ def test_report_studio_cards_collapse_duplicate_research_pages_for_same_event():
 
     assert len(cards) == 2
     assert cards.iloc[0]["public_event"] != cards.iloc[1]["public_event"]
+
+
+def test_offline_upload_uses_spanish_decision_text_and_keeps_audit_codes():
+    from autonomous_betting_agent.report_studio_service import build_report_studio_state
+
+    example = dict(sport="Soccer", event_id="fixture", event="Alpha vs Beta", selection="Alpha",
+                   market_type="moneyline", sportsbook="Example", decimal_odds=2.0,
+                   event_start_utc="2025-01-02T20:00:00Z", price_timestamp="2025-01-02T17:20:00Z")
+    state = build_report_studio_state([example], {"language": "es"},
+                                      filters=ReportStudioFilters(language="es"), source_note="uploaded:example.csv")
+    assert state.cards.iloc[0]["consumer_action"] == "AUDIT ONLY"
+    for output in (state.exports.html, state.exports.markdown):
+        assert "SOLO AUDITORÍA" in output and "AUDIT ONLY" not in output
+        assert "1 selección · 1 evento único" in output
+        assert "Fútbol · previo al partido" in output
+        assert "LIVE" not in output
+
+
+def test_offline_magazine_explains_missing_probability_without_claiming_ev():
+    from autonomous_betting_agent.magazine_book_export import _why
+
+    row = {"model_probability_source": "missing_model_probability", "source_mode": "uploaded"}
+    for language, phrase in (("en", "Expected value unavailable"), ("es", "Valor esperado no disponible")):
+        body = " ".join(_why(row, language))
+        assert phrase in body
+        assert "missing_model_probability" not in body
+        assert "Stored-price EV" not in body and "VE con cuota guardada" not in body

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import json
 
 from .report_display_contract import tr
+from .report_product_layer import sport_text
 from typing import Any, Mapping
 
 import pandas as pd
@@ -160,7 +161,7 @@ def render_two_page_decision_markdown(bundle: TwoPageDecisionBundle, language: s
                             ("book prices", "cuotas por casa", "sportsbook_level_odds_available")):
             if cap[key]:
                 available.append(mx if es else en)
-        lines.append(f"- {_public_line(cap['sport'])} · {', '.join(available) or '—'}")
+        lines.append(f"- {_public_line(sport_text(cap['sport'], language))} · {', '.join(available) or '—'}")
     lines += ["", "Apostar implica riesgo. Los parlays tienen mayor varianza que las apuestas directas. No hay garantías."
               if es else SAFETY_LANGUAGE]
     rendered = "\n".join(lines).strip()

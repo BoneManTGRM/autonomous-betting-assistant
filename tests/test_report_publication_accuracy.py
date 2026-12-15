@@ -177,3 +177,66 @@ def test_magazine_combination_notes_cannot_override_a_denial_or_an_expired_quote
             assert "STALE RECOMMENDATION" not in " ".join(chain_notes.notes(denied, lang))
     assert chain_notes.normalize_probability("0.5%") == .005
     assert chain_notes.normalize_edge("0,4%") == .004
+
+
+@pytest.mark.parametrize("supplied, expected, shown", [
+    ("1%", .01, "1%"), ("0.3%", .003, "0.3%"), ("52%", .52, "52%"), (.01, .01, "1%"),
+])
+def test_report_studio_respects_explicit_percent_units_across_exports(supplied, expected, shown):
+    from autonomous_betting_agent.magazine_book_export import _why
+
+    row = receipt(datetime.now(timezone.utc), model_probability=supplied, confidence="HIGH")
+    state = build_report_studio_state([row], MagazineBrand(), source_note="uploaded:example.csv")
+    card = state.cards.iloc[0].to_dict()
+    assert card["model_probability"] == expected
+    assert card["expected_value_per_unit"] == pytest.approx(2 * expected - 1)
+    assert json.loads(state.exports.json_text)[0]["model_probability"] == expected
+    assert not card["official_publish_ready"]
+    for lang in ("en", "es"):
+        for snapshot in (row, card):
+            assert f": {shown} " in _why(snapshot, lang)[0]
+
+
+def test_report_forecast_precedence_does_not_replace_low_probability_with_legacy_adjustment():
+    from autonomous_betting_agent.magazine_book_export import _why
+    from autonomous_betting_agent.report_product_layer import model_probability
+
+    row = dict(model_probability="1%", learned_model_probability=.98, model_probability_clean=.86)
+    assert model_probability(row) == (.01, "model_probability")
+    assert "1%" in _why(row, "en")[0]
+    row["calibrated_probability"] = "2%"
+    assert model_probability(row) == (.02, "calibrated_probability")
+    assert "2%" in _why(row, "en")[0]
+
+
+@pytest.mark.parametrize("change", [
+    {"model_probability": "1%", "model_prob": .98},
+    {"model_probability": "bad", "learned_model_probability": .98},
+    {"model_probability": "bad", "calibrated_probability": .98},
+    {"calibrated_probability": "1%", "calibrated_prob": .98},
+])
+def test_invalid_forecast_cannot_reappear_on_second_report_pass(change):
+    from autonomous_betting_agent.magazine_book_export import _why
+    from autonomous_betting_agent.report_product_layer import model_probability
+
+    row = receipt(datetime.now(timezone.utc), **change)
+    state = build_report_studio_state([row], MagazineBrand(), source_note="session:test")
+    for card in (state.cards.iloc[0].to_dict(), json.loads(state.exports.json_text)[0]):
+        assert card['model_probability'] in (None, '')
+        assert card['expected_value_per_unit'] in (None, '')
+        assert model_probability(card)[0] is None
+        assert not card['official_publish_ready']
+        assert "not supplied" in _why(card, "en")[0]
+
+
+@pytest.mark.parametrize("raw, permitted", [(.60, True), (.01, False)])
+def test_original_forecast_is_preserved_for_calibrated_price_check(raw, permitted):
+    row = receipt(datetime.now(timezone.utc), model_probability=raw, model_prob=f"{raw:.0%}",
+                  calibrated_probability="55%")
+    state = build_report_studio_state([row], MagazineBrand(), source_note="session:test")
+    for card in (state.cards.iloc[0].to_dict(), json.loads(state.exports.json_text)[0]):
+        assert card["original_model_probability"] == raw
+        assert gate.verify_current_provider_match(card)["raw_model_probability"] == raw
+        assert card["model_probability"] == card["model_prob"] == .55
+        assert bool(card["official_publish_ready"]) is permitted
+        assert (card["report_verification_class"] == gate.VERIFIED_BUYER_PICK) is permitted
