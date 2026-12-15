@@ -231,6 +231,12 @@ def _pct(num: float | None) -> str:
     if num is None:
         return NO_VERIFIED
     num = num / 100 if abs(num) > 1 else num
+    if 0 < num < .01 or .99 < num < 1:
+        if num < .0001:
+            return "<0.01%"
+        if num > .9999:
+            return ">99.99%"
+        return f"{num * 100:.2f}".rstrip("0").rstrip(".") + "%"
     return f"{num:.0%}"
 
 
@@ -789,23 +795,34 @@ def _items(row: Any, keys: Iterable[str], fallback: list[str], limit: int, lang:
     return [_tr(item, lang) for item in values[:limit]]
 
 
+def _report_probability(row: Any) -> float | None:
+    from .report_product_layer import model_probability
+    return model_probability(_row(row))[0]
+
+
 def _why(row: Any, lang: str) -> list[str]:
     from autonomous_betting_agent.report_public_quality import is_saved_source
     data = _row(row)
     supplied, _reason = localized_content(data, ("why_bullets", "why_pick", "analysis_summary", "reason", "explanation"), lang)
     if supplied:
         return [supplied]
-    p = _pct(_num(row, 'learned_model_probability', 'model_probability_clean', 'model_probability', 'final_probability'))
+    p = _pct(_report_probability(row))
+    if p == NO_VERIFIED:
+        if lang == "es":
+            return ["Falta la probabilidad del modelo.", "Valor esperado no disponible.",
+                    "Verifica el momio y la fuente antes de publicar."]
+        return ["Model probability not supplied.", "Expected value unavailable.",
+                "Check the price and source before publishing."]
     source = _get(row, "model_probability_source", "confidence_source")
     pick_label = _tr(_pick(row), lang)
-    source_supplied = bool(source and source not in {'model_probability', 'EMPTY_WITH_REASON'})
+    source_supplied = bool(source and source not in {'model_probability', 'missing_model_probability', 'EMPTY_WITH_REASON'})
     if lang == 'es':
-        rows = [f'P del modelo: {p} · {pick_label}.'] if p != NO_VERIFIED else ['Falta la probabilidad del modelo.']
+        rows = [f'P del modelo: {p} · {pick_label}.']
         rows.append(f'Fuente: {source}.' if source_supplied else 'No se proporcionó la fuente del modelo.')
         rows.append('Estimación; no es precisión validada.')
         rows.append('VE con cuota guardada; verificar cuota actual.' if is_saved_source(data) else 'Confirmar cuota antes de apostar.')
     else:
-        rows = [f'Model P: {p} · {pick_label}.'] if p != NO_VERIFIED else ['Model probability not supplied.']
+        rows = [f'Model P: {p} · {pick_label}.']
         rows.append(f'Source: {source}.' if source_supplied else 'Model source not supplied.')
         rows.append('Estimate, not validated accuracy.')
         rows.append('Stored-price EV; verify current price.' if is_saved_source(data) else 'Confirm current price before entry.')
@@ -918,7 +935,7 @@ def render_full_pick_magazine_page(pick: Any, background_image: Any = None, repo
     _badge(img, draw, home_label, 268, sy + 27, 58, 50, BLUE)
 
     odds = _fmt(_get(pick, "american_odds", "odds_american", "decimal_price", "odds_at_pick", "best_price", "odds"), "odds")
-    conf = _pct(_num(pick, "learned_model_probability", "model_probability_clean", "model_probability", "final_probability"))
+    conf = _pct(_report_probability(pick))
     edge = _edge(_num(pick, "model_market_edge", "edge"))
     ev = _fmt(_get(pick, "expected_value_per_unit", "profit_expected_value", "expected_value", "ev"), "ev")
     units = _fmt(_get(pick, "target_stake_units", "recommended_stake_units", "suggested_stake_units", "units", default="1.0"), "unit")

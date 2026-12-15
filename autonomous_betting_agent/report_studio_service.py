@@ -62,14 +62,14 @@ class ReportStudioState:
 _SOURCE_COPY = {
     "en": {
         "current-run": ("Current run / session rows", "Current slate", "Current session rows are being used. Verify live odds and news before publishing.", "INFO"),
-        "uploaded": ("Uploaded fallback rows", "Uploaded report input", "Uploaded rows are being used. Treat as verification-only unless API fields show LIVE.", "VERIFY"),
+        "uploaded": ("Uploaded fallback rows", "Uploaded report input", "These rows came from a file. Verify the source and current price before publishing.", "VERIFY"),
         "saved-handoff": ("Saved handoff rows", "Saved current handoff", "Saved handoff rows are being used. Confirm this is the newest run before publishing.", "VERIFY"),
         "ledger-history": ("Proof ledger history", "Historical proof ledger", "This is proof-ledger history, not a live current-slate magazine. Run Pro Predictor/Odds Lock Pro or upload the newest CSV before publishing.", "HISTORY_ONLY"),
         "none": ("No report source", "No rows loaded", "No report source is loaded.", "BLOCKED"),
     },
     "es": {
         "current-run": ("Filas actuales de sesión", "Cartelera actual", "Se usan filas actuales de sesión. Verificar cuotas y noticias antes de publicar.", "INFO"),
-        "uploaded": ("Filas subidas / fallback", "Entrada subida para reporte", "Se usan filas subidas. Tratar como solo verificación salvo que los campos API muestren LIVE.", "VERIFICAR"),
+        "uploaded": ("Filas importadas", "Entrada subida para reporte", "Los datos provienen de un archivo. Verifica la fuente y el momio vigente antes de publicar.", "VERIFICAR"),
         "saved-handoff": ("Filas guardadas de traspaso", "Traspaso actual guardado", "Se usan filas guardadas de traspaso. Confirmar que es la corrida más reciente antes de publicar.", "VERIFICAR"),
         "ledger-history": ("Historial del ledger de prueba", "Ledger histórico de prueba", "Esto es historial del ledger de prueba, no una revista en vivo de la cartelera actual. Ejecuta Pro Predictor/Odds Lock Pro o sube el CSV más reciente antes de publicar.", "SOLO_HISTORIAL"),
         "none": ("Sin fuente de reporte", "Sin filas cargadas", "No hay fuente de reporte cargada.", "BLOQUEADO"),

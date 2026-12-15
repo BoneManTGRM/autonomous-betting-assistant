@@ -8,6 +8,8 @@ from typing import Any, Mapping
 
 import pandas as pd
 
+from .report_display_contract import tr as display_tr
+
 UNVERIFIED_SOURCE_TOKENS = ("unavailable", "missing", "no odds", "no_odds", "api limit", "limit reached", "quota", "maxed", "rate limit", "offline", "simulated", "model_only")
 TENNIS_TOKENS = ("tennis", "atp", "wta", "itf", "challenger")
 
@@ -214,6 +216,11 @@ def value_text(value: Any, language: str = "en") -> str:
         return text
     if text in VALUE_ES:
         return VALUE_ES[text]
+    # Share the decision labels used by the magazine without changing machine codes.
+    if text.isupper():
+        translated = display_tr(text, language)
+        if translated and translated != text:
+            return translated
     result = text
     replacements = (
         (r"\bFIFA World Cup\b", "Copa Mundial FIFA"),
@@ -255,11 +262,8 @@ def event_text(value: Any, language: str = "en") -> str:
 
 
 def probability(value: Any) -> float | None:
-    parsed = safe_float(value)
-    if parsed is None:
-        return None
-    parsed = parsed / 100.0 if parsed > 1.0 else parsed
-    return parsed if 0.0 <= parsed <= 1.0 else None
+    from .market_quote import probability as quote_probability
+    return quote_probability(value)
 
 
 def pct(value: float | None, *, signed: bool = False) -> str:
@@ -286,21 +290,21 @@ def has_verified_odds(row: Mapping[str, Any]) -> bool:
 
 
 def model_probability(row: Mapping[str, Any]) -> tuple[float | None, str]:
-    for name in ("calibrated_probability", "calibrated_prob"):
-        if safe_text(row.get(name)):
-            from .market_quote import probability as quote_probability
-            return quote_probability(row[name]), name
-    for name in ("learned_model_probability", "final_adjusted_probability", "adjusted_model_probability"):
-        value = probability(row.get(name))
-        if value is not None and value > 0:
-            return value, name
+    from .market_quote import calibrated_probability
+
     source_label = safe_text(row.get("model_probability_source")).lower()
     if "base_market_probability" in source_label or "market_probability_no_learning" in source_label:
         return None, "market_baseline_only"
-    for name in ("model_probability_clean", "model_probability", "probability"):
-        value = probability(row.get(name))
-        if value is not None and value > 0:
-            return value, name
+    # Ignore empty columns introduced by a mixed upload. A supplied forecast,
+    # even an invalid one, must never fall through to a different estimate.
+    explicit = {key: row[key] for key in ("calibrated_probability", "calibrated_prob", "model_probability", "model_prob")
+                if safe_text(row.get(key))}
+    if explicit:
+        return calibrated_probability(explicit), next(iter(explicit))
+    for name in ("model_probability_clean", "probability", "final_probability", "learned_model_probability",
+                 "final_adjusted_probability", "adjusted_model_probability"):
+        if safe_text(row.get(name)):
+            return probability(row[name]), name
     return None, "missing_model_probability"
 
 
@@ -365,7 +369,7 @@ def risk_tier(row: Mapping[str, Any], edge: float | None, language: str = "en") 
 def market_read(odds_ok: bool, model_prob: float | None, market_prob: float | None, edge: float | None, language: str = "en") -> str:
     es = lang_code(language) == "es"
     if not odds_ok:
-        return "Cuotas no disponibles o no verificadas." if es else "Odds are unavailable or not verified."
+        return "Momios no disponibles o sin verificar." if es else "Odds are unavailable or not verified."
     if model_prob is None:
         return "Hay cuota, pero falta una probabilidad independiente del modelo." if es else "Price is available, but no independent model estimate was found."
     if edge is None:
@@ -401,7 +405,7 @@ def game_preview(row: Mapping[str, Any], language: str = "en") -> str:
 def why_it_matters(row: Mapping[str, Any], odds_ok: bool, edge: float | None, language: str = "en") -> str:
     es = lang_code(language) == "es"
     if not odds_ok:
-        return "Sin cuota verificada, esta selección queda fuera de publicación." if es else "Without a verified price, this selection stays out of publication."
+        return "Sin un momio verificado, la selección queda fuera del reporte de jugadas." if es else "Without a verified price, this selection stays out of publication."
     if edge is None or edge <= 0:
         return "El precio actual no da ventaja positiva frente al mercado." if es else "The current price does not create a positive edge versus the market."
     return "La selección combina precio verificado y ventaja positiva del modelo." if es else "The selection combines verified price data with a positive model edge."
