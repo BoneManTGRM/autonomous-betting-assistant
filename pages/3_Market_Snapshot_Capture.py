@@ -1,16 +1,40 @@
 from __future__ import annotations
 
+import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 
 import streamlit as st
 
+from autonomous_betting_agent.nba_price_paper_replay import capture_nba_receipts, compare
 from autonomous_betting_agent.live_odds import list_sports, scan_market
 from autonomous_betting_agent.market_snapshots import append_snapshot_csv, latest_snapshot_with_movement, summaries_to_snapshot_frame, top_market_movers
 
 st.set_page_config(page_title="Market Snapshot Capture", layout="wide")
 st.title("Market Snapshot Capture")
 st.caption("One-button line-movement capture using The Odds API only.")
+
+with st.expander("NBA moneyline paper replay"):
+    st.caption("Research only. No bets, new odds requests, or changes to live picks.")
+    st.caption("Upload a JSON array of recorded picks, paired entry and close receipts, and actual settlements. "
+               "Choose the holdout dates before viewing results.")
+    replay_upload = st.file_uploader("Paper replay file", type=["json"], key="aba_nba_replay_file")
+    replay_cutoff = st.text_input("Holdout start (ISO 8601 with timezone)", key="aba_nba_replay_cutoff")
+    replay_as_of = st.text_input("Settlement cutoff (ISO 8601 with timezone)", key="aba_nba_replay_asof")
+    if st.button("Run paper replay", key="aba_nba_replay_run"):
+        try:
+            if replay_upload is None or replay_upload.size > 8 * 1024 * 1024:
+                raise ValueError("Require a JSON upload of at most 8 MiB")
+            rows = json.loads(replay_upload.getvalue())
+            if not isinstance(rows, list) or len(rows) > 20_000:
+                raise ValueError("Require a JSON array of at most 20,000 rows")
+            report = compare(rows, cutoff=replay_cutoff, as_of=replay_as_of)
+            st.json(report)
+            if not report["baseline_matched"]["settled"]:
+                st.info("No qualifying settled picks. This is not an ROI result.")
+        except (ValueError, TypeError, AttributeError, RecursionError, OverflowError):
+            st.error("Replay blocked. Check the JSON array and the two timezone-aware timestamps.")
 
 
 def secret_or_env(name: str) -> str:
@@ -70,7 +94,9 @@ if st.button("Capture snapshot", type="primary"):
     with st.spinner("Capturing market snapshot"):
         try:
             summaries = scan_market(api_key, sport_key=sport_key, regions=",".join(regions), max_events=int(max_events))
+            captured_at = datetime.now(timezone.utc).isoformat()
             snapshot = summaries_to_snapshot_frame(summaries)
+            paper_receipts = capture_nba_receipts(summaries, captured_at) if sport_key == "basketball_nba" else []
             combined = append_snapshot_csv(snapshot, Path(snapshot_path))
             latest = latest_snapshot_with_movement(combined)
             movers = top_market_movers(combined)
@@ -85,6 +111,12 @@ if st.button("Capture snapshot", type="primary"):
             st.stop()
 
     st.success(f"Captured {len(snapshot)} rows for {sport_key}.")
+    if paper_receipts:
+        st.download_button(
+            "Download NBA pregame quote receipts (paper research)",
+            json.dumps(paper_receipts, ensure_ascii=False, allow_nan=False),
+            file_name="nba-pregame-quote-receipts.json", mime="application/json",
+        )
     col1, col2, col3 = st.columns(3)
     col1.metric("Snapshot rows", len(snapshot))
     col2.metric("Total stored rows", len(combined))
