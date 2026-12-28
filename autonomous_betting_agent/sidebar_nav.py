@@ -22,6 +22,7 @@ CORE_TOOLS: tuple[tuple[str, str, str], ...] = (
     ('Proof Center', 'Centro de Prueba', 'pages/proof_center.py'),
 )
 ADVANCED_TOOLS: tuple[tuple[str, str, str], ...] = (
+    ('Ticket Lab', 'Laboratorio de boletos', 'pages/ticket_lab.py'),
     ('Signal Board', 'Panel de Señales', 'pages/signal_board.py'),
     ('Market Optimizer', 'Optimizador de mercados', 'pages/market_optimizer.py'),
     ('Pro Recommendation Cards', 'Fichas de recomendaciones', 'pages/pro_recommendation_cards.py'),

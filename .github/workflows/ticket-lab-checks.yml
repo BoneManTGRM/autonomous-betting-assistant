@@ -1,0 +1,29 @@
+name: ABA ticket lab branch checks
+on:
+  push:
+    branches: ['research/aba-7-65-ticket-lab']
+permissions:
+  contents: read
+concurrency:
+  group: aba-ticket-lab-branch
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PYTHONPATH: ${{ github.workspace }}
+      STREAMLIT_SERVER_HEADLESS: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt cryptography
+      - name: Streamlit navigation, ticket lab and existing research checks
+        run: python -m pytest -o addopts='' -q tests/test_ticket_lab.py research/aba765/checks.py
+      - name: Original ABA test suite
+        if: always()
+        run: python -m pytest -o addopts='' -q --disable-warnings --tb=short tests

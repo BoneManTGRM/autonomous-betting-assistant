@@ -40,7 +40,7 @@ def install_proof_persistence_patch() -> None:
         return store._secret_value('GITHUB_PROOF_BRANCH', 'PROOF_GITHUB_BRANCH', 'GITHUB_BRANCH') or 'main'
 
     def github_store_enabled() -> bool:
-        return bool(github_token() and github_repo())
+        return bool(store._github_token() and store._github_repo())
 
     original_save = store.save_held_rows
     original_load = store.load_held_rows
