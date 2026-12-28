@@ -1,0 +1,55 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>ABA Signal Pro · Ticket research</title>
+<style>
+*{box-sizing:border-box}body{background:#f1f4f2;color:#123633;font:16px/1.5 system-ui;margin:0}main{max-width:680px;margin:auto;padding:20px}header{background:#103a39;color:white;padding:24px;border-radius:16px}small{font-weight:700;letter-spacing:1px}h1,h2{line-height:1.2;margin:12px 0}section{padding:20px;background:white;margin:16px 0;border-radius:16px}input,select{display:block;width:100%;font:inherit;padding:10px;border:1px solid #87aaa2;background:white;color:inherit;border-radius:8px;margin:4px 0 12px}output{display:block;background:#e4f2eb;border-radius:8px;padding:14px;white-space:pre-line;overflow-wrap:anywhere}p{margin-bottom:0}h2{font-size:21px}
+</style><main>
+<header><small>ABA SIGNAL PRO / 7.65</small><h1>Ticket research</h1>HOLD · Local scenarios only. No live prices or wagers.</header>
+<section><h2>Combined price check</h2>
+<label>Whole-ticket probability (%)<input type="number" id="prob" min=".01" max="100" value="80" step="any"></label>
+<label>Decimal price at issue<input id="early" type="number" step="any" value="1.50"></label>
+<label>Decimal price after five minutes<input id="late" type="number" step="any" value="1.48"></label>
+<output id="answer" aria-live="polite"></output>
+<p>Assumes a 20% cut to winning profit, a fee of 0.5% per stake and at most 0.02 price deterioration. Manual inputs are unverified.</p></section>
+<section><h2>Full rollover</h2>
+<label>Delayed decimal prices, one per step<input id="steps" value="1.25, 1.30"></label>
+<label>First losing step, or 0 for all wins<input id="loss" type="number" min="0" max="4" value="0"></label>
+<output id="roll"></output><p>Two to four sequential steps. Reinvest proceeds after settlement. A loss ends the chain. Fees can exceed remaining capital.</p></section>
+<section><h2>Compare historical results</h2>
+<label>Open a local ABA 7.65 summary.json<input id="file" type="file" accept=".json"></label>
+<label>Challenger<select id="model" disabled></select></label><output id="comparison">Waiting for a replay. Nothing is uploaded.</output>
+<p>The interval resamples whole dates. Overlapping games, missing prices and strategy selection limit what a replay can establish.</p></section>
+</main><script>
+const el=id=>document.getElementById(id),pct=x=>Number.isFinite(x)?(100*x).toFixed(2)+'%':'N/A';
+function calc(){
+ const p=+el('prob').value/100,a=+el('early').value,b=+el('late').value;
+ const roi=x=>p*(1+.8*(x-1))-1.005;
+ const good=p>=.8&&roi(a-.02)>=.10-1e-10&&roi(b)>=.10-1e-10&&b>=a-.020000001;
+ el('answer').textContent=p>0&&p<=1&&a>1&&b>1&&Number.isFinite(roi(b))?
+ 'Modeled return '+pct(roi(b))+'\nMinimum delayed price '+(1+(1.105/p-1)/.8).toFixed(5)+'\n'+(good?'Scenario meets both thresholds':'Below threshold or price limit'):'Check probability and prices.';
+ const steps=el('steps').value.split(',').map(Number),loss=+el('loss').value;
+ let cash=1;
+ for(let i=0;i<steps.length;i++){cash*=loss===i+1?-.005:.995+.8*(steps[i]-1);if(cash<=0)break}
+ el('roll').textContent=steps.length>=2&&steps.length<=4&&steps.every(x=>x>1&&Number.isFinite(x))&&Number.isInteger(loss)&&loss>=0&&loss<=steps.length&&el('loss').value!==''&&Number.isFinite(cash)?'Scenario net ROI '+pct(cash-1):'Check prices and losing step.';
+}
+document.oninput=calc;calc();
+let report;
+function show(){
+ const pair=report.paired[el('model').value],summ=x=>x.wins+'/'+x.graded+' wins · '+pct(x.roi)+' ROI';
+ el('comparison').textContent='Historical price products only\n7.62 · '+summ(pair.reference)+'\nChallenger · '+summ(pair.challenger)+'\nROI difference interval · '+(pair.delta_interval?pair.delta_interval.map(pct).join(' to '):'N/A');
+}
+el('model').onchange=show;
+el('file').onchange=async e=>{
+ const s=el('model');s.disabled=true;s.replaceChildren();
+ try{
+ const f=e.target.files[0];if(!f||f.size>1000000)throw Error();
+ report=JSON.parse(await f.text());
+ if(report.schema!=='aba_research_765'||report.research_only!==true||report.actionable!==false)throw Error();
+ for(const [k,v] of Object.entries(report.paired)){
+ if(!v?.reference||!v.challenger||!(v.delta_interval===null||Array.isArray(v.delta_interval)))throw Error();
+ s.add(new Option(k,k))}
+ show();s.disabled=false;
+ }catch{el('comparison').textContent='Invalid research summary.'}
+}
+</script></html>
