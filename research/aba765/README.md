@@ -2,7 +2,7 @@
 
 Open lab.html locally in a browser for the combined-price and full-rollover calculators. No server, account or API needed. A private summary.json adds paired comparisons. The page reads it locally. No uploads or wagers.
 
-This directory is independent of the production application, odds importer and ledger. The original app does not load these modules. Keep research outputs outside the repository. The summary is marked research_only and actionable=false. Results remain HOLD. No unseen results or performance guarantee are implied.
+This directory is independent of the production application, odds importer and ledger. On the research branch, the optional [Streamlit Ticket Lab](STREAMLIT.md) can run the replay and study checks in isolated processes. Keep research outputs outside the repository. The summary is marked research_only and actionable=false. Results remain HOLD. No unseen results or performance guarantee are implied.
 
 ## Reproduce a private replay
 

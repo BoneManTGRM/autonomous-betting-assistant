@@ -135,7 +135,12 @@ def scoped(row: dict, workspace: str, *, allow_unmarked: bool) -> bool:
 def session_sources(keys: tuple[str, ...], workspace: str) -> dict[str, str]:
     sources = {}
     for key in keys:
-        value = st.session_state.get(key)
+        # Closed results are optional history, not fresh Report Studio picks.
+        # Read only the requested history key and enforce workspace checks below.
+        if key in HISTORY_SOURCE_KEYS:
+            value = st.session_state[key] if key in st.session_state else None
+        else:
+            value = st.session_state.get(key)
         rows = value.to_dict("records") if isinstance(value, pd.DataFrame) else value
         if not isinstance(rows, (list, tuple)) or not rows or not all(isinstance(row, dict) for row in rows):
             continue

@@ -98,3 +98,30 @@ def session_state_summary() -> pd.DataFrame:
 
 def proof_sidebar_snapshot() -> dict[str, int]:
     return {'pro_predictor_rows': 0, 'high_confidence_rows': 0, 'locked_rows': 0}
+
+
+# The legacy Command Center consumes these names alongside the curated sidebar.
+_GUIDE_STEPS = (
+    ("Signal Board", "Panel de señales", "Review current signals", "Revisar señales actuales"),
+    ("Pro Predictor", "Predictor Pro", "Compare forecasts", "Comparar pronósticos"),
+    ("Simulation Lab", "Laboratorio de simulación", "Test scenarios", "Probar escenarios"),
+    ("Threshold Optimizer", "Optimizador de umbrales", "Compare decision limits", "Comparar límites"),
+    ("What Are the Odds", "Cuáles son las cuotas", "Check price assumptions", "Revisar supuestos de precio"),
+    ("Ticket Lab", "Laboratorio de boletos", "Stress combined quotes", "Evaluar cuotas combinadas"),
+    ("Odds Lock Pro", "Odds Lock Pro", "Review eligible evidence", "Revisar evidencia válida"),
+    ("Public Proof Dashboard", "Panel de pruebas", "Check settled results", "Consultar resultados liquidados"),
+    ("Learning Memory", "Memoria de aprendizaje", "Review prior errors", "Revisar errores anteriores"),
+)
+WORKFLOW = tuple(step[0] for step in _GUIDE_STEPS)
+PAGE_GUIDES = {
+    step[0]: {
+        language: {
+            "name": step[i],
+            "purpose": step[i+2],
+            "next": _GUIDE_STEPS[(position+1) % len(_GUIDE_STEPS)][i],
+            "avoid": ("Treating simulations as proof", "Tratar simulaciones como pruebas")[i],
+        }
+        for i, language in enumerate(("en", "es"))
+    }
+    for position, step in enumerate(_GUIDE_STEPS)
+}

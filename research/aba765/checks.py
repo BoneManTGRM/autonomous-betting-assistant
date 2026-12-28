@@ -93,7 +93,7 @@ def test_capture(stage, offset):
         collect(s, t, stage, lambda: now + timedelta(seconds=6), Response)
 from blind764 import *
 
-def test_blind():
+def signed_pass_study():
     _, trust = fixture('ok')
     key = Ed25519PrivateKey.generate()
     trust['S']['public'] = key.public_key().public_bytes_raw().hex()
@@ -103,6 +103,11 @@ def test_blind():
     for k, v in p['models'].items():
         r = dict(action='pass', reason='uncertain', slot=slot, plan=digest(dict(p, model=v)), at='2027-04-01T17:24:00Z')
         records[k] = {slot: dict(issuer='S', record=r, signature=key.sign(encode(['S', 'lock', r])).hex())}
+    return p, records, trust
+
+
+def test_blind():
+    p, records, trust = signed_pass_study()
     assert all((x['roi'] is None for x in evaluate(p, digest(p), records, trust).values()))
     with pytest.raises(ValueError):
         evaluate(p, 'changed', records, trust)
@@ -156,3 +161,33 @@ def test_dates():
     assert z["reference"]["graded"] == 2
     assert z["worst_drop_one_date"] == pytest.approx(-.2)
     assert z == paired(base, other)
+
+
+def test_signed_study_in_streamlit(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+    AppTest = pytest.importorskip("streamlit.testing.v1").AppTest
+    root = Path(__file__).resolve().parents[2]
+    if not (root / "pages/ticket_lab.py").is_file():
+        pytest.skip("Standalone research package")
+    plan, records, trust = signed_pass_study()
+    for name, data in (("plan", plan), ("records", records), ("trust", trust)):
+        (tmp_path / (name + ".json")).write_text(json.dumps(data))
+    pin = tmp_path / "pin.txt"
+    pin.write_text(digest(plan))
+    monkeypatch.setenv("ABA_PRIVATE_STUDY_DIR", str(tmp_path))
+    monkeypatch.delenv("ABA_PRIVATE_REPLAY_ARCHIVE", raising=False)
+    app = AppTest.from_file(str(root / "streamlit_app.py"), default_timeout=60)
+    app.run().switch_page("pages/ticket_lab.py").run()
+
+    def check():
+        next(b for b in app.button if b.label == "Check study").click().run()
+        assert not app.exception
+
+    check()
+    assert not app.error
+    assert any(set(d.value.index) == set(ROSTER) and d.value.roi.isna().all()
+               for d in app.dataframe)
+    pin.write_text("changed")
+    check()
+    assert app.error and not any(set(d.value.index) == set(ROSTER) for d in app.dataframe)

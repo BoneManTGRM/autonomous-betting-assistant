@@ -123,7 +123,20 @@ def install_proof_dashboard_patch() -> None:
 
     st.json = patched_json
     DeltaGenerator.json = patched_dg_json
-    tools.update_profit_columns = enhance
+    def refresh_and_enhance(frame):
+        # Preserve the dashboard columns and recompute price-derived values
+        # on copies. Never update a stored proof or its original identity.
+        enriched = enhance(frame)
+        if enriched.empty:
+            return enriched
+        rows = enriched.to_dict(orient="records")
+        for row in rows:
+            if (tools.safe_text(row.get("proof_id")) and tools.safe_text(row.get("proof_hash"))
+                    and tools.model_edge(row) is not None):
+                tools._refresh_value_columns(row)
+        return pd.DataFrame(rows, index=enriched.index)
+
+    tools.update_profit_columns = refresh_and_enhance
     tools.summarize_locked_picks = summarize_locked_picks
     tools.performance_by_group = group
     tools.cumulative_profit_frame = curve
