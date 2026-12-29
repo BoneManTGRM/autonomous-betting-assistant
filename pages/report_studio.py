@@ -472,12 +472,18 @@ with st.expander(t("input"), expanded=True):
     select_workspace(st.session_state, workspace_id)
     use_saved = st.checkbox(t("use_saved"), value=True)
     upload_source, upload_rows = read_uploaded_rows()
+    from autonomous_betting_agent.report_replay_audit import COLUMNS, show_audit
+    if COLUMNS.issubset(upload_rows.columns):
+        st.session_state.pop("report_studio_prepared_magazine_pdf", None)
+        show_audit(LANG, upload_rows)
+        st.stop()
     saved_source, saved_rows = rows_from_saved_sources(workspace_id) if use_saved and upload_rows.empty else ("", pd.DataFrame())
     source_note, raw, source_mode_value = choose_report_studio_source(saved_source, saved_rows, upload_source, upload_rows)
     st.caption(f"{t('source')}: {localize_value(source_note or 'none', LANG)} · Source mode: {source_mode_value} · Rows: {len(raw)}")
     if source_note == "persistent_proof_ledger":
         st.warning("Magazine is using saved proof history because no current prediction rows were found. Run Pro Predictor/Odds Lock Pro or upload the newest CSV before exporting.")
 
+show_audit(LANG)
 if raw.empty:
     st.session_state.pop("report_studio_prepared_magazine_pdf", None)
     st.warning(t("empty"))
@@ -546,6 +552,14 @@ brand = MagazineBrand(brand_name=brand_name, tagline=tagline, report_title=repor
 filters = ReportStudioFilters(selected_sports=tuple(preferred_sports), max_rows=int(max_rows), language=LANG, mode=mode_key, public_feed=visibility == "public")
 state = build_report_studio_state(raw, brand, filters=filters, source_note=f"{source_note} ({source_mode_value})")
 cards = state.cards
+if "report_market_baseline" in cards:
+    baselines = cards[cards["report_market_baseline"].notna()]
+    if not baselines.empty:
+        st.info("Referencia de mercado únicamente. Falta un pronóstico independiente. Sin VE del modelo."
+                if LANG == "es" else "Market baseline only. Independent forecast missing. Model EV unavailable.")
+        st.dataframe(baselines.filter(items=["event", "prediction", "report_market_baseline",
+                                            "report_break_even", "report_verification_class",
+                                            "report_verification_reason"]), hide_index=True)
 bundle = state.exports
 legacy_feed = save_app_feed(cards, brand, mode=mode_key, public=visibility == "public")
 unified_feed = save_report_feed(cards, brand, mode=mode_key, public=visibility == "public")

@@ -803,6 +803,10 @@ def _report_probability(row: Any) -> float | None:
 def _why(row: Any, lang: str) -> list[str]:
     from autonomous_betting_agent.report_public_quality import is_saved_source
     data = _row(row)
+    if _get(data, "model_probability_source").lower() in {"market_baseline_only", "market_baseline"}:
+        return (["Referencia del mercado.", "Falta pronóstico independiente.", "Sin valor esperado del modelo."]
+                if lang == "es" else
+                ["Market baseline only.", "Independent forecast missing.", "Model EV unavailable."])
     supplied, _reason = localized_content(data, ("why_bullets", "why_pick", "analysis_summary", "reason", "explanation"), lang)
     if supplied:
         return [supplied]
@@ -945,7 +949,10 @@ def render_full_pick_magazine_page(pick: Any, background_image: Any = None, repo
     draw.line((1060, sy + 7, 1060, sy + 99), fill=(230, 224, 204), width=1)
 
     left_x, left_w, right_x, right_w = 20, 320, 352, 708
-    _section(draw, left_x, 585, left_w, 300, "WHY WE PICKED IT", RED, lang)
+    rationale = "WHY WE PICKED IT"
+    if _get(pick, "model_probability_source").lower() in {"market_baseline_only", "market_baseline"}:
+        rationale = "REFERENCIA" if lang == "es" else "MARKET BASELINE"
+    _section(draw, left_x, 585, left_w, 300, rationale, RED, lang)
     _bullets_auto(draw, left_x + 24, 655, _why(pick, lang), left_w - 44, 210, RED, 22, 8, 4, lang)
     _section(draw, left_x, 905, left_w, 225, "PRO BETTOR EVIDENCE", BLUE, lang)
     y = 974
@@ -980,7 +987,9 @@ def render_full_pick_magazine_page(pick: Any, background_image: Any = None, repo
     _section(draw, 712, low_y, 348, low_h, "CHAIN BETTING NOTES", BLUE, lang)
     _bullets_auto(draw, 736, low_y + 70, _items(pick, ("chain_notes", "main_read", "add_on_legs", "parlay_notes"), ["Straight only: research", "Do not combine without official verification", "Wait for better context or price"], 3, lang), 300, low_h - 88, BLUE, 16, 7, 3, lang)
 
-    action = _tr(_clean(_get(pick, "final_decision", "agent_decision", "recommendation", "consumer_action", "recommended_action", default="PLAY STANDARD"), True), lang)
+    action = _tr(_clean(_get(pick, "final_decision", "agent_decision", "recommendation", "consumer_action", "recommended_action", default="NO PLAY"), True), lang)
+    if _get(pick, "model_probability_source").lower() in {"market_baseline_only", "market_baseline"}:
+        action = _tr("NO PLAY", lang)
     explanation = _tr(_get(pick, "final_explanation", "action_reason", "recommendation_reason", "decision_reasons", default="Use only if the line remains playable and key news does not change."), lang)
     if lang == "es" and ("LISTA DE SEGUIMIENTO" in action.upper() or "NO JUGAR" in action.upper() or "nueva información" in explanation or len(explanation) > 56):
         explanation = "Revisar si mejora la línea."

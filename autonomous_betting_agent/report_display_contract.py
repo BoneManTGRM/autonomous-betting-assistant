@@ -428,7 +428,8 @@ def install_source_note_pages(module: Any) -> None:
 
 def is_archive(row: Mapping[str, Any]) -> bool:
     """Only explicit history markers. An old quote or past start alone does not confirm a final."""
-    return (any(text(row.get(k)).casefold() in {"final", "completed", "finished", "settled"}
+    return (text(row.get("odds_source")).casefold() == "aba historical archive"
+            or any(text(row.get(k)).casefold() in {"final", "completed", "finished", "settled"}
                 for k in ("event_status", "game_status"))
             or any(text(row.get(k)).casefold() in {"archive", "archived", "history", "historical", "ledger-history"}
                    for k in ("report_source_mode", "source_mode", "ledger_type")))

@@ -227,6 +227,8 @@ def quote_state_blocked(data: Mapping[str, Any]) -> tuple[bool, str]:
 
 
 def _blocked(data: Mapping[str, Any], now: datetime) -> tuple[bool, str]:
+    if _text(data.get("odds_source")).casefold() == "aba historical archive":
+        return True, "Historical replay cannot verify a current price."
     blocked, why = quote_state_blocked(data)
     if blocked:
         return True, why
@@ -341,6 +343,8 @@ def verify_current_provider_match(row: Any, now: datetime | None = None) -> dict
     if not fresh:
         reasons.append(f"Provider timestamp is {ts_status}.")
     if prob is None:
+        if _text(data.get("model_probability_source")).lower() in {"market_baseline_only", "market_baseline"}:
+            reasons.append("Market baseline only. Independent forecast required.")
         reasons.append("Model probability required.")
     if edge is None:
         reasons.append("Edge required.")

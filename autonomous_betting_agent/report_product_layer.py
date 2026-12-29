@@ -300,7 +300,8 @@ def model_probability(row: Mapping[str, Any]) -> tuple[float | None, str]:
     from .market_quote import calibrated_probability, raw_model_probability
 
     source_label = safe_text(row.get("model_probability_source")).lower()
-    if "base_market_probability" in source_label or "market_probability_no_learning" in source_label:
+    if ("base_market_probability" in source_label or "market_probability_no_learning" in source_label
+            or source_label in {"market_baseline_only", "market_baseline"}):
         return None, "market_baseline_only"
     # Ignore empty columns introduced by a mixed upload. A supplied forecast,
     # even an invalid one, must never fall through to a different estimate.
@@ -439,6 +440,13 @@ def enrich_rows(rows: pd.DataFrame | list[Mapping[str, Any]], *, language: str =
         enriched = dict(item)
         # Every export rechecks the card. Keep the original raw forecast for the
         # value test and avoid reviving a conflicting alias on that second pass.
+        if model_source == "market_baseline_only":
+            # Keep the ranking prior separate from a sports forecast and break-even rate.
+            enriched["report_market_baseline"] = next(
+                (probability(item.get(k)) for k in ("report_market_baseline", "baseline_probability",
+                                                     "model_probability", "market_probability")
+                 if safe_text(item.get(k))), None)
+            enriched["report_break_even"] = market_prob
         if model_prob is None:
             for alias in ("model_prob", "calibrated_probability", "calibrated_prob"):
                 if alias in enriched:
