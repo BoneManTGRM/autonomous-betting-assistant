@@ -306,6 +306,7 @@ st.warning(
     'Solo investigación. El ranking parte de precios de mercado. Las horas de actualización disponibles corresponden al mercado. Falta un pronóstico deportivo independiente. No se recomienda ningún monto ni se crea un bloqueo oficial.'
 )
 st.caption(f"App version: {APP_VERSION}")
+ticket_slot = st.container()
 
 st.subheader(t('api_sources'))
 saved_odds = get_secret('ODDS_API_KEY', 'THE_ODDS_API_KEY')
@@ -510,3 +511,10 @@ render_session(Path(__file__).stem, LANG)
 render_prediction_capture(st.session_state.get('pro_predictor_all_rows'), LANG)
 render_stage_evidence(st.session_state.get(SESSION_KEY), LANG,
                       status=st.session_state.get('aba_pre_ranking_evidence_status'))
+
+# Populate after the scan so a rejected attempt never displays a stale ticket.
+from autonomous_betting_agent.ticket_panel import render_ticket_panel
+with ticket_slot:
+    with st.expander("ABA 7.65 · MLB tickets & chains" if LANG == "en" else "ABA 7.65 · Boletos y cadenas MLB",
+                     expanded="pro_predictor_latest_rows" in st.session_state):
+        render_ticket_panel(LANG, embedded=True)

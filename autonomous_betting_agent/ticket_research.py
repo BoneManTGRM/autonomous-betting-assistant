@@ -126,5 +126,8 @@ def current_candidates(state, source):
     if source not in ("pro_predictor_latest_rows", "fresh_odds_slate_builder_rows"):
         raise ValueError("Unsupported source")
     workspace = normalize_workspace_id(state.get("aba_test_window_id") or "test_01")
-    rows = session_rows(state, source, workspace)
+    # Read this scan directly. The report selector overrides get() for handoff keys.
+    snapshot = {k: state[k] for k in (source, "aba_test_window_id",
+                                      "pro_predictor_latest_workspace_id") if k in state}
+    rows = session_rows(snapshot, source, workspace)
     return [row for row in rows.to_dict("records") if not is_research_projection(row)]

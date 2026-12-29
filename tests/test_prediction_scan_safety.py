@@ -200,3 +200,27 @@ def test_explicit_quote_failures_do_not_earn_stakes_or_official_locks(evidence):
     assert recommended_stake_units(row) == 0
     assert lock_rows([row], strict=True, require_future=True).empty
     assert add_profit_guard(pd.DataFrame([row])).iloc[0]['suggested_stake_units'] == 0
+
+
+@pytest.mark.parametrize("route", ["pro_predictor", "pro_predictor_volume"])
+def test_mlb_ticket_board_after_real_scan(scan, route):
+    from dataclasses import replace
+    from copy import deepcopy
+    events, saves = scan
+    events[:] = [replace(events[0], sport_key="baseball_mlb", sport_title="MLB", event_id=str(i),
+                         home_team="Home " + str(i), away_team="Away " + str(i)) for i in range(4)]
+    app = predictor(route)
+    run_scan(app)
+    original = deepcopy(app.session_state["pro_predictor_latest_rows"])
+    assert len(original) >= 4
+    for size, count in [(2, 6), (3, 4), (4, 1)]:
+        app.selectbox(key="pp_size").select(size).run(timeout=30)
+        assert not app.exception
+        board = next(w for w in app.selectbox if w.label == "Ranked MLB tickets")
+        assert len(board.options) == count
+        assert app.session_state["pro_predictor_latest_rows"] == original
+        assert len(saves) == 3
+    events.clear()
+    run_scan(app)
+    app.run(timeout=30)
+    assert not any(w.label == "Ranked MLB tickets" for w in app.selectbox)
