@@ -11,3 +11,5 @@ pillow
 
 # Signed research cohort verification
 cryptography>=41
+
+reportlab>=4.2,<5

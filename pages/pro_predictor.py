@@ -307,6 +307,8 @@ st.warning(
 )
 st.caption(f"App version: {APP_VERSION}")
 ticket_slot = st.container()
+from autonomous_betting_agent.watch_reports import watch_panel
+watch_panel(LANG)
 
 st.subheader(t('api_sources'))
 saved_odds = get_secret('ODDS_API_KEY', 'THE_ODDS_API_KEY')
