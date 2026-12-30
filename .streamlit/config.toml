@@ -1,6 +1,7 @@
 # deploy trigger: crash-fix-v18
 [server]
 headless = true
+enableStaticServing = true
 
 [browser]
 gatherUsageStats = false

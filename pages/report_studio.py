@@ -464,7 +464,7 @@ def deserialize_row(row_items: tuple[tuple[str, str], ...]) -> dict:
 
 st.title(t("title"))
 st.caption(t("caption"))
-st.page_link("pages/prediction_reports.py", label="Open Prediction Reports – NHL / NBA / MLB" if LANG == "en" else "Abrir reportes de pronósticos – NHL / NBA / MLB")
+st.page_link("pages/prediction_reports.py", label="Open frozen NHL / NBA / MLB prediction magazines" if LANG == "en" else "Abrir revistas de pronósticos congelados NHL / NBA / MLB")
 profile_background_bytes = st.session_state.get("report_studio_profile_background_bytes")
 
 with st.expander(t("input"), expanded=True):
