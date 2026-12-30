@@ -15,14 +15,15 @@ def tr(en, sp):
 
 st.title(tr("Prediction Reports", "Reportes de pronósticos"))
 st.subheader(tr("Original Report Studio magazine", "Revista original de Report Studio"))
-st.caption(tr("Open the original paired-page magazine in your browser or read it below. No ChatGPT file download required.",
-              "Abre la revista original de dos páginas en tu navegador o léela abajo. No requiere descargar desde ChatGPT."))
+st.caption(tr("Two pages per game. Original picks are preserved. Updated analysis is labeled separately.",
+              "Dos páginas por partido. Conservamos los pronósticos originales y señalamos el análisis posterior."))
 STATIC = Path(__file__).resolve().parents[1] / "static" / "prediction-magazines"
 LOCALE_DIR = STATIC / "es" if es else STATIC
 LOCALE_URL = "/app/static/prediction-magazines/es/" if es else "/app/static/prediction-magazines/"
 def pdf_link(filename, label):
     if (LOCALE_DIR / filename).is_file():
-        st.link_button(label, LOCALE_URL + filename, use_container_width=True)
+        from html import escape
+        st.markdown(f'<a href="{escape(LOCALE_URL+filename)}" target="_blank" rel="noopener" style="display:block;text-decoration:none;text-align:center;background:#275e45;color:white;padding:12px;border-radius:8px;font-weight:600">{escape(label)}</a>',unsafe_allow_html=True)
     else:
         st.caption(tr("Magazine PDF is not yet available on this build.", "El PDF de revista aún no está disponible en esta versión."))
 st.caption(tr("Original pregame selections • December 30 – January 3 • Mexico City time",
@@ -54,7 +55,7 @@ if league == "MLB":
     historic_stem = f"ABA-MLB-Historical-{i}"
     pdf_link(historic_stem + ".pdf", tr("Open historical game PDF", "Abrir PDF del partido histórico"))
     for idx, jpg in enumerate(sorted(LOCALE_DIR.glob(historic_stem + "-*.jpg")), 1):
-        st.image(str(jpg), caption=tr(f"Magazine page {idx}", f"Página {idx} de la revista"), use_container_width=True)
+        st.image(str(jpg), caption=tr(f"Magazine page {idx}", f"Página {idx} de la revista"), width="stretch")
     st.page_link("pages/report_studio.py",label=tr("Open Report Studio for saved historical rows","Abrir Report Studio para registros históricos"))
     st.page_link("pages/ticket_lab.py",label=tr("Open MLB research and ticket lab","Abrir investigación MLB y laboratorio"))
     st.stop()
@@ -76,12 +77,62 @@ choice=st.selectbox(tr("Open individual prediction report","Abrir un reporte ind
 g=by_id[choice]
 stem = f"ABA-{league}-{g['id']}"
 pdf_link(stem + ".pdf", tr("Open this game's original magazine PDF", "Abrir la revista original del partido (PDF)"))
+from autonomous_betting_agent.report_evidence import lookup, refresh, mx, reference, endpoints, status_label, archive
+evidence = lookup(g)
+if evidence:
+    st.subheader(tr("Pregame evidence", "Datos previos al partido"))
+    st.metric(tr("Predicted winner","Ganador pronosticado"),selected_team(g)["name"])
+    st.caption(tr("Original selection", "Pronóstico original") + f" · {mx(g['observed'])} CDMX")
+    later_key = "updated_evidence_"+stem
+    if st.button(tr("Refresh ESPN odds and player status", "Actualizar momios y jugadores de ESPN"), key="check_"+stem):
+        with st.spinner(tr("Checking both public feeds…","Consultando ambas fuentes públicas…")):
+            latest = refresh(g)
+        if latest and latest.get("event") == evidence["event"]:
+            st.session_state[later_key] = latest
+        else:
+            st.warning(tr("No matching pregame data returned. Keeping the previous snapshot.",
+                          "No hay datos previos que coincidan. Se conserva la consulta anterior."))
+    updated = st.session_state.get(later_key)
+    obs = updated or evidence
+    st.caption(tr("ESPN follow-up", "Consulta posterior de ESPN")+f" · {mx(obs['at'])} CDMX · ID {obs['event']}")
+    if obs["market"]:
+        q=obs["market"]
+        st.write(f"{q['book']} · {g['away']['code']} {q['away']} / {g['home']['code']} {q['home']} · "+tr("unverified snapshot","momios sin verificar"))
+    else:
+        st.caption(tr("No matching two-sided moneyline. No price was inferred.","No hay momios coincidentes para ambos equipos. No se estimó el precio."))
+    stats = reference(g,evidence)
+    st.metric(tr("Experimental win estimate","Probabilidad experimental de victoria"),f"{evidence['estimate']:.1%}")
+    if stats:
+        st.write(tr("Original snapshot · hypothetical EV", "Momio original · VE hipotético")+f" {stats['ev']:+.1%}   /   "+tr("stressed EV","VE con estrés")+f" {stats['stressed']:+.1%}")
+    details=archive()["models"][league]
+    st.caption(tr("Added after the pick. Form and home advantage only. Historical validation", "Estimación posterior basada en forma y localía. Validación histórica")+f" · {details['validation']} · {details['accuracy']:.1%} · Brier {details['brier']:.3f}")
+    with st.expander(tr("Player availability and sources","Disponibilidad de jugadores y fuentes")):
+        st.caption(tr("ESPN team reports. Starters unconfirmed.","Reportes de equipos de ESPN. Titulares sin confirmar.")+f" · {mx(obs['injury_at'])} CDMX")
+        for side in ("away","home"):
+            st.write(g[side]["name"])
+            records=obs["players"].get(side,[])
+            if not records:
+                st.caption(tr("No status returned. Availability unknown.","Sin reporte. Disponibilidad desconocida."))
+            for name,status,stamp in records:
+                st.text(f"{mx(stamp)} · {name} · {status_label(status,es)}")
+        board_url,inj_url=endpoints(g)
+        st.link_button(tr("ESPN event feed","Partidos de ESPN"),board_url)
+        st.link_button(tr("ESPN injury feed","Lesiones de ESPN"),inj_url)
+    if updated:
+        from autonomous_betting_agent.frozen_prediction_magazine import render_magazine_predictions
+        st.download_button(tr("Download updated two-page PDF", "Descargar PDF actualizado de dos páginas"),
+                          render_magazine_predictions((g,),LANG,observation=updated),
+                          file_name=stem+"-"+LANG+"-update.pdf",mime="application/pdf")
+        st.caption(tr("This download includes the new check. The original book below stays unchanged.",
+                      "Esta descarga incluye la nueva consulta. La revista original se conserva abajo."))
+else:
+    st.metric(tr("Predicted winner","Ganador pronosticado"),selected_team(g)["name"])
 page_paths = sorted(LOCALE_DIR.glob(stem + "-*.jpg"))
 if page_paths:
     st.caption(tr("Read the original Report Studio pages here. Tap an image to enlarge it.",
                   "Lee aquí las páginas originales. Pulsa una imagen para ampliarla."))
     for i, jpg in enumerate(page_paths, 1):
-        st.image(str(jpg), caption=tr(f"Magazine page {i}", f"Página {i} de la revista"), use_container_width=True)
+        st.image(str(jpg), caption=tr(f"Magazine page {i}", f"Página {i} de la revista"), width="stretch")
 else:
     from autonomous_betting_agent.frozen_prediction_magazine import magazine_pages
     from io import BytesIO
@@ -95,11 +146,10 @@ else:
             page.close()
         return result
     for img in fallback_images(g, LANG):
-        st.image(img, use_container_width=True)
+        st.image(img, width="stretch")
 
 with st.container(border=True):
     st.markdown("#### "+title(g))
-    st.metric(tr("Predicted winner","Ganador pronosticado"),selected_team(g)["name"])
     st.caption(tr("Frozen","Congelado")+f" {observed_mx(g)} CDMX")
     st.metric(tr("Form gap (points)","Brecha de forma (puntos)"),f"{g['gap']*100:.1f}")
     a,h=g["away"],g["home"]
@@ -117,8 +167,8 @@ with st.container(border=True):
 
 
 with st.expander(tr("API evidence and live source recheck", "Evidencia de API y nueva consulta")):
-    st.caption(tr("Frozen reports never fetch new data. The check below is a separate observation, not a change to the original prediction.",
-                  "Los reportes congelados no consultan datos nuevos. Esta consulta es una observación aparte, no un cambio al pronóstico original."))
+    st.caption(tr("The table describes the original capture. The source recheck is separate from the later ESPN update.",
+                  "La tabla describe el registro original. Esta consulta es independiente de la actualización de ESPN."))
     st.table([
         {tr("Evidence", "Evidencia"): tr("Provider event identity", "Identidad del evento"), tr("At capture", "Al registro"): tr("Source link saved; live match not attested", "Enlace guardado; coincidencia no acreditada")},
         {tr("Evidence", "Evidencia"): tr("Bookmaker price", "Momio de la casa"), tr("At capture", "Al registro"): tr("Unverified snapshot", "Momio sin verificar") if price(g) else tr("Unavailable", "Sin dato")},

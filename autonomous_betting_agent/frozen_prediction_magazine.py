@@ -71,12 +71,20 @@ def renderer():
     return book
 
 
-def magazine_pages(game, language="en"):
+def magazine_pages(game, language="en", *, observation=None):
     """One complete Report Studio report; no network fetch or state write."""
     row = magazine_row(game, language)
     book = renderer()
-    return book.render_full_magazine_book_pages([row], report_name="ABA Signal Pro",
+    pages = book.render_full_magazine_book_pages([row], report_name="ABA Signal Pro",
                                                 use_team_logo=False, language=language)
+    from .report_evidence import lookup
+    from .evidence_magazine import enrich_pages
+    saved = lookup(game)
+    if observation is not None:
+        if not saved or observation.get("event") != saved.get("event"):
+            raise ValueError("Event mismatch")
+        saved = {**saved, **{k:observation[k] for k in ("at","injury_at","market","players")}}
+    return enrich_pages(book, pages, game, saved, language)
 
 
 
@@ -113,7 +121,7 @@ def historical_audit_pages(item, language="en"):
     )
 
 
-def render_magazine_predictions(games, language="en"):
+def render_magazine_predictions(games, language="en", *, observation=None):
     """Stream paired reports into a PDF without holding an entire image book in memory."""
     from reportlab.pdfgen.canvas import Canvas
     from reportlab.lib.utils import ImageReader
@@ -123,8 +131,10 @@ def render_magazine_predictions(games, language="en"):
     buf = BytesIO()
     c = Canvas(buf, pagesize=(777.6,1166.4))
     c.setTitle(f"ABA Signal Pro | {data[0]['league']} Report Studio")
+    if observation is not None and len(data) != 1:
+        raise ValueError("Supply a single matching observation")
     for game in data:
-        pages = magazine_pages(game, language)
+        pages = magazine_pages(game, language, observation=observation)
         for page in pages:
             jpg = BytesIO()
             page.convert("RGB").save(jpg, "JPEG", quality=88, optimize=True, subsampling=0)

@@ -38,7 +38,8 @@ def _identity(game, payload):
     comp = competitions[0]
     sides = {v.get("homeAway"): v.get("team", {}).get("abbreviation")
              for v in comp.get("competitors", [])}
-    return (header.get("id") or comp.get("id"), sides.get("away"), sides.get("home"),
+    from .report_evidence import code
+    return (header.get("id") or comp.get("id"), code("NBA", sides.get("away")), code("NBA", sides.get("home")),
             comp.get("date"), comp.get("status", {}).get("type", {}).get("name"))
 
 
@@ -75,10 +76,11 @@ def recheck_selected_game(game, fetch=None):
         # Only explicitly reported player statuses for the matched teams.
         # Empty/missing reports never mean the team is injury-free.
         if game["league"] == "NBA":
+            from .report_evidence import code
             for group in payload.get("injuries") or []:
                 if not isinstance(group, dict):
                     continue
-                side = group.get("team", {}).get("abbreviation")
+                side = code("NBA", group.get("team", {}).get("abbreviation"))
                 if side not in (away, home):
                     continue
                 for injury in group.get("injuries") or []:
