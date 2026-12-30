@@ -308,6 +308,7 @@ st.warning(
 st.caption(f"App version: {APP_VERSION}")
 ticket_slot = st.container()
 from autonomous_betting_agent.watch_reports import watch_panel
+st.page_link("pages/prediction_reports.py", label="Open Prediction Reports – NHL / NBA / MLB" if LANG == "en" else "Abrir reportes de pronósticos – NHL / NBA / MLB")
 watch_panel(LANG)
 
 st.subheader(t('api_sources'))

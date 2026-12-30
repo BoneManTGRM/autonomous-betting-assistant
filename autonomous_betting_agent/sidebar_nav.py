@@ -19,6 +19,7 @@ CORE_TOOLS: tuple[tuple[str, str, str], ...] = (
     ('Fresh Odds Slate Builder', 'Generador de cuotas recientes', 'pages/fresh_odds_slate_builder.py'),
     ('Odds Lock Pro', 'Odds Lock Pro', 'pages/odds_lock_pro.py'),
     ('Report Studio', 'Report Studio', 'pages/report_studio.py'),
+    ('Prediction Reports', 'Reportes de pronósticos', 'pages/prediction_reports.py'),
     ('Proof Center', 'Centro de Prueba', 'pages/proof_center.py'),
 )
 ADVANCED_TOOLS: tuple[tuple[str, str, str], ...] = (
