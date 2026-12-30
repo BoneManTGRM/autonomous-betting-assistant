@@ -18,9 +18,11 @@ st.subheader(tr("Original Report Studio magazine", "Revista original de Report S
 st.caption(tr("Open the original paired-page magazine in your browser or read it below. No ChatGPT file download required.",
               "Abre la revista original de dos páginas en tu navegador o léela abajo. No requiere descargar desde ChatGPT."))
 STATIC = Path(__file__).resolve().parents[1] / "static" / "prediction-magazines"
+LOCALE_DIR = STATIC / "es" if es else STATIC
+LOCALE_URL = "/app/static/prediction-magazines/es/" if es else "/app/static/prediction-magazines/"
 def pdf_link(filename, label):
-    if (STATIC / filename).is_file():
-        st.link_button(label, "/app/static/prediction-magazines/" + filename, use_container_width=True)
+    if (LOCALE_DIR / filename).is_file():
+        st.link_button(label, LOCALE_URL + filename, use_container_width=True)
     else:
         st.caption(tr("Magazine PDF is not yet available on this build.", "El PDF de revista aún no está disponible en esta versión."))
 st.caption(tr("Original pregame selections • December 30 – January 3 • Mexico City time",
@@ -45,7 +47,14 @@ if league == "MLB":
     st.subheader(tr("Five historical MLB reports", "Cinco reportes históricos MLB"))
     st.caption(tr("Historical audit only. These reports do not establish pregame predictions or executable odds.",
                   "Solo auditoría histórica. Estos reportes no prueban pronósticos previos ni cuotas ejecutables."))
-    pdf_link("ABA-MLB-Historical-Audit.pdf", tr("Open historical MLB magazine PDF (10 pages)", "Abrir revista histórica MLB en inglés (10 páginas)"))
+    pdf_link("ABA-MLB-Historical-Audit.pdf", tr("Open historical MLB magazine PDF (10 pages)", "Abrir revista histórica MLB (10 páginas)"))
+    from autonomous_betting_agent.frozen_prediction_magazine import MLB_HISTORICAL_AUDIT
+    i = st.selectbox(tr("Open individual historical report", "Abrir reporte histórico individual"),
+                     range(1, 6), format_func=lambda x: f"{MLB_HISTORICAL_AUDIT[x-1][0]} @ {MLB_HISTORICAL_AUDIT[x-1][1]}")
+    historic_stem = f"ABA-MLB-Historical-{i}"
+    pdf_link(historic_stem + ".pdf", tr("Open historical game PDF", "Abrir PDF del partido histórico"))
+    for idx, jpg in enumerate(sorted(LOCALE_DIR.glob(historic_stem + "-*.jpg")), 1):
+        st.image(str(jpg), caption=tr(f"Magazine page {idx}", f"Página {idx} de la revista"), use_container_width=True)
     st.page_link("pages/report_studio.py",label=tr("Open Report Studio for saved historical rows","Abrir Report Studio para registros históricos"))
     st.page_link("pages/ticket_lab.py",label=tr("Open MLB research and ticket lab","Abrir investigación MLB y laboratorio"))
     st.stop()
@@ -57,8 +66,8 @@ st.caption(tr("NBA experimental form adaptation; evaluated separately." if leagu
 days = sorted({g["day"] for g in games})
 day = st.selectbox(tr("Game date","Fecha de juego"),days,key=f"prediction_reports_day_{league}")
 slate = tuple(g for g in games if g["day"] == day)
-pdf_link(f"ABA-{league}-Magazine.pdf", tr("Open all league magazine reports (PDF)", "Abrir todas las revistas de la liga (PDF en inglés)"))
-pdf_link(f"ABA-{league}-{day}-Magazine.pdf", tr("Open this date's magazine reports (PDF)", "Abrir revistas de esta fecha (PDF en inglés)"))
+pdf_link(f"ABA-{league}-Magazine.pdf", tr("Open all league magazine reports (PDF)", "Abrir todas las revistas de la liga (PDF)"))
+pdf_link(f"ABA-{league}-{day}-Magazine.pdf", tr("Open this date's magazine reports (PDF)", "Abrir revistas de esta fecha (PDF)"))
 
 def title(g):
     return f"{g['time']} · {g['away']['name']} @ {g['home']['name']}"
@@ -66,11 +75,11 @@ by_id = {g["id"]:g for g in slate}
 choice=st.selectbox(tr("Open individual prediction report","Abrir un reporte individual"),list(by_id),format_func=lambda key:title(by_id[key]),key=f"pr_game_{league}_{day}")
 g=by_id[choice]
 stem = f"ABA-{league}-{g['id']}"
-pdf_link(stem + ".pdf", tr("Open this game's original magazine PDF", "Abrir la revista original del partido (PDF en inglés)"))
-page_paths = sorted(STATIC.glob(stem + "-*.jpg"))
+pdf_link(stem + ".pdf", tr("Open this game's original magazine PDF", "Abrir la revista original del partido (PDF)"))
+page_paths = sorted(LOCALE_DIR.glob(stem + "-*.jpg"))
 if page_paths:
     st.caption(tr("Read the original Report Studio pages here. Tap an image to enlarge it.",
-                  "Lee aquí las páginas originales en inglés. Pulsa una imagen para ampliarla."))
+                  "Lee aquí las páginas originales. Pulsa una imagen para ampliarla."))
     for i, jpg in enumerate(page_paths, 1):
         st.image(str(jpg), caption=tr(f"Magazine page {i}", f"Página {i} de la revista"), use_container_width=True)
 else:
@@ -105,6 +114,45 @@ with st.container(border=True):
     else:
         st.caption(tr("Price pending at the original pregame capture.","Cuota pendiente al capturar el pronóstico."))
     st.link_button(tr("Game source","Fuente del juego"),g["source"])
+
+
+with st.expander(tr("API evidence and live source recheck", "Evidencia de API y nueva consulta")):
+    st.caption(tr("Frozen reports never fetch new data. The check below is a separate observation, not a change to the original prediction.",
+                  "Los reportes congelados no consultan datos nuevos. Esta consulta es una observación aparte, no un cambio al pronóstico original."))
+    st.table([
+        {tr("Evidence", "Evidencia"): tr("Provider event identity", "Identidad del evento"), tr("At capture", "Al registro"): tr("Source link saved; live match not attested", "Enlace guardado; coincidencia no acreditada")},
+        {tr("Evidence", "Evidencia"): tr("Bookmaker price", "Momio de la casa"), tr("At capture", "Al registro"): tr("Unverified snapshot", "Momio sin verificar") if price(g) else tr("Unavailable", "Sin dato")},
+        {tr("Evidence", "Evidencia"): tr("Player injuries / lineups", "Lesiones / alineaciones"), tr("At capture", "Al registro"): tr("No source record", "Sin registro de fuente")},
+        {tr("Evidence", "Evidencia"): tr("Calibrated probability / model EV", "Probabilidad calibrada / VE"), tr("At capture", "Al registro"): tr("Not established by the form model", "No establecido por el modelo de forma")},
+        {tr("Evidence", "Evidencia"): tr("Five-minute execution / joint quote", "Ejecución a cinco minutos / momio combinado"), tr("At capture", "Al registro"): tr("Not verified", "Sin verificar")},
+    ])
+    from autonomous_betting_agent.prediction_source_check import recheck_selected_game, public_endpoint
+    st.link_button(tr("Open source API", "Abrir API de origen"), public_endpoint(g))
+    result_key = f"prediction_source_recheck_{league}_{g['id']}"
+    if st.button(tr("Check this game now (free public source)", "Consultar partido ahora (fuente pública gratuita)"), key="recheck_"+result_key):
+        with st.spinner(tr("Checking the game identity…", "Consultando identidad del partido…")):
+            st.session_state[result_key] = recheck_selected_game(g)
+    result = st.session_state.get(result_key)
+    if result:
+        labels = {
+            "MATCHED": tr("Event identity and schedule matched", "Identidad y horario coinciden"),
+            "SCHEDULE_CHANGED_OR_UNKNOWN": tr("Identity matched; schedule changed or unavailable", "Identidad coincide; horario cambiado o sin dato"),
+            "IDENTITY_MISMATCH": tr("Source identity mismatch — rejected", "Identidad no coincide — rechazada"),
+            "UNAVAILABLE": tr("Source unavailable — no verification", "Fuente no disponible — sin verificación"),
+        }
+        st.write(labels[result["status"]])
+        st.caption(tr("Checked (UTC)", "Consultado (UTC)") + ": " + result["checked_at"])
+        if result["injuries"]:
+            st.caption(tr("Player statuses returned by ESPN now; not evidence at original capture.", "Estados de jugadores devueltos por ESPN ahora; no acreditan el registro original."))
+            for injury in result["injuries"]:
+                status = injury["status"]
+                if es:
+                    status = {"Out":"Baja", "Day-To-Day":"Día a día", "Questionable":"En duda", "Doubtful":"Poco probable", "Probable":"Probable", "Suspension":"Suspensión"}.get(status, status)
+                st.write(f"{injury['team']} · {injury['player']} · {status} {injury['reported_date']}")
+        else:
+            st.caption(tr("No injury evidence returned; this does not establish a healthy lineup.", "No se devolvió evidencia de lesiones; no confirma una alineación sana."))
+        st.warning(tr("This check does not verify sportsbook odds, calibrated probabilities, or execution.", "Esta consulta no verifica momios de la casa, probabilidades calibradas ni ejecución."))
+
 
 
 with st.expander(tr("All predictions for this date","Todos los pronósticos de esta fecha")):

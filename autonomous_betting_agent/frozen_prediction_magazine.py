@@ -24,11 +24,11 @@ def magazine_row(game, language="en"):
         "event_start_utc": game["start"], "venue": game["venue"], "venue_type": "indoor",
         "selected_market": "moneyline", "selected_pick": selected["name"],
         "source_mode": "saved-handoff", "odds_status": "UPLOADED_ROW" if p else "MISSING",
-        "odds_source": "saved_row" if p else "missing",
+        "odds_source": "saved_row",
         "report_language": language, "report_brand_name": "ABA Signal Pro",
         "report_title": "Daily Sports Analysis",
         "report_provider_calls_allowed": False, "report_enrichment_mode": "provided_data_only",
-        "frozen_prediction_timestamp": game["observed"], "target_stake_units": 0,
+        "frozen_prediction_timestamp": game["observed"], "frozen_prediction_local": observed_mx(game) + " CDMX", "target_stake_units": 0,
         "page_two_title": "ADVANCED MARKET ANALYSIS" if language == "en" else "ANÁLISIS AVANZADO DE MERCADO",
         "why_pick_en": f"{model}. {selected['name']} leads the form index by {100*game['gap']:.1f} points. Season 50%, venue 30%, recent 20%. No calibrated win probability or EV.",
         "why_pick_es": f"{'Motor de forma NHL' if label == 'NHL' else 'Adaptación experimental NBA'}. {selected['name']} supera el índice por {100*game['gap']:.1f} puntos. Temporada 50%, sede 30%, reciente 20%. Sin probabilidad calibrada ni VE.",
@@ -45,13 +45,16 @@ def magazine_row(game, language="en"):
             f"Reciente {t['recent']}. Índice de forma {t['index']*100:.1f}/100.")
     if p:
         row["american_odds"] = p
-        row["decimal_odds"] = round(1 + (100/abs(int(p)) if int(p)<0 else int(p)/100), 3)
+        row["decimal_odds"] = 1 + (100/abs(int(p)) if int(p)<0 else int(p)/100)
         row["bookmaker"] = m["book"]
         # The archive records when it captured the selection. It does not
         # attest to the sportsbook quote's exact execution time.
         row["saved_display_price"] = f"{p} ({m['book']}; snapshot)"
         row["sports_context_summary_en"] += f" {m['book']} {p}, unverified snapshot."
         row["sports_context_summary_es"] += f" {m['book']} {p}, momio sin verificar."
+    else:
+        row["sports_context_summary_en"] += " No price at capture."
+        row["sports_context_summary_es"] += " Sin momio al registro."
     return prepare_report_snapshot_row(row)
 
 
@@ -74,6 +77,40 @@ def magazine_pages(game, language="en"):
     book = renderer()
     return book.render_full_magazine_book_pages([row], report_name="ABA Signal Pro",
                                                 use_team_logo=False, language=language)
+
+
+
+# Transcribed from the five existing Report Studio historical-audit pages.
+# This is a translation of the archived record, not a backdated prediction.
+MLB_HISTORICAL_AUDIT = (
+    ("Minnesota Twins", "Kansas City Royals", 1.309, "2026-08-05T23:40:00Z", "2026-08-05T23:04:59Z"),
+    ("Pittsburgh Pirates", "Milwaukee Brewers", 1.301, "2026-08-05T23:40:00Z", "2026-08-05T23:04:45Z"),
+    ("Minnesota Twins", "Seattle Mariners", 1.315, "2026-08-02T20:10:00Z", "2026-08-02T19:34:44Z"),
+    ("San Francisco Giants", "San Diego Padres", 1.319, "2026-08-02T20:10:00Z", "2026-08-02T19:34:42Z"),
+    ("Chicago White Sox", "Tampa Bay Rays", 1.351, "2026-08-02T17:40:00Z", "2026-08-02T17:04:52Z"),
+)
+
+
+def historical_audit_row(item, language="en"):
+    away, home, odds, start, quote_time = item
+    return prepare_report_snapshot_row({
+        "event": f"{away} vs {home}", "away_team": away, "home_team": home,
+        "sport": "Baseball", "league": "MLB", "season_label": "MLB regular season",
+        "selected_market": "spread", "selected_pick": f"{away} +2.5", "selected_line": 2.5,
+        "source_mode": "historical", "odds_source": "ABA historical archive",
+        "bookmaker": "Pinnacle", "decimal_odds": odds,
+        "event_start_utc": start, "price_timestamp": quote_time,
+        "report_language": language, "report_brand_name": "ABA Signal Pro",
+        "report_title": "Daily Sports Analysis", "target_stake_units": 0,
+        "report_provider_calls_allowed": False,
+    })
+
+
+def historical_audit_pages(item, language="en"):
+    return renderer().render_full_magazine_book_pages(
+        [historical_audit_row(item, language)], report_name="ABA Signal Pro",
+        use_team_logo=False, language=language,
+    )
 
 
 def render_magazine_predictions(games, language="en"):

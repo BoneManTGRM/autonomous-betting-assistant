@@ -41,3 +41,36 @@ def test_magazine_renderer_paired_pages_offline(monkeypatch):
     pdf = render_magazine_predictions((rows[0],))
     assert pdf.startswith(b"%PDF")
     assert len(re.findall(rb"/Type /Page\b",pdf))>=2
+
+
+def test_frozen_bilingual_source_evidence_and_historical_rows():
+    from autonomous_betting_agent.active_magazine_export_guard import public_truth_pairs, _source_diagnostics
+    from autonomous_betting_agent.frozen_prediction_magazine import MLB_HISTORICAL_AUDIT, historical_audit_row, historical_audit_pages
+    for game in read_predictions():
+        en = magazine_row(game, "en")
+        es = magazine_row(game, "es")
+        for field in ("selected_pick", "event_start_utc", "frozen_prediction_timestamp", "american_odds", "decimal_odds"):
+            assert en.get(field) == es.get(field)
+        ep, sp = dict(public_truth_pairs(en, "en")), dict(public_truth_pairs(es, "es"))
+        assert ep["FORECAST CAPTURE"] == sp["REGISTRO DEL PRONÓSTICO"]
+        if price(game):
+            assert ep["ORIGINAL PRICE"] == sp["MOMIO ORIGINAL"]
+            assert str(price(game)) in sp["MOMIO ORIGINAL"]
+            assert sp["ESTADO DEL MOMIO"] == "Momio sin verificar"
+        else:
+            assert sp["ESTADO DEL MOMIO"] == "Sin momio al registro"
+            assert sp["MOMIO ORIGINAL"] == "Sin dato"
+        assert "Hora de la casa: sin verificar." in _source_diagnostics(es, "es")
+    assert len(MLB_HISTORICAL_AUDIT) == 5
+    for item in MLB_HISTORICAL_AUDIT:
+        row = historical_audit_row(item, "es")
+        assert row["selected_pick"] == f"{item[0]} +2.5"
+        assert row["decimal_odds"] == item[2]
+        assert row["price_timestamp"] == item[4] < item[3]
+        assert not display_decision(row)["report_display_actionable"]
+    for lang in ("en", "es"):
+        pages = historical_audit_pages(MLB_HISTORICAL_AUDIT[0], lang)
+        assert len(pages) == 2
+        assert all(page.size == (1080, 1620) for page in pages)
+        for page in pages:
+            page.close()

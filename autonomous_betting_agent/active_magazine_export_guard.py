@@ -277,6 +277,26 @@ def normalize_row(value: Any) -> dict[str, Any]:
     return data
 
 
+def _frozen_source_pairs(data: dict[str, Any], lang: str) -> list[tuple[str, str]]:
+    """Only the immutable research archive has a capture time distinct from a quote."""
+    price = _first(data, "american_odds")
+    book = _first(data, "bookmaker")
+    local = _first(data, "frozen_prediction_local", default="Unknown")
+    if lang == "es":
+        return [
+            ("FUENTE DEL REPORTE", "Pronóstico previo congelado"),
+            ("ESTADO DEL MOMIO", "Momio sin verificar" if price else "Sin momio al registro"),
+            ("MOMIO ORIGINAL", f"{book} {price}" if price else "Sin dato"),
+            ("REGISTRO DEL PRONÓSTICO", local),
+        ]
+    return [
+        ("REPORT SOURCE", "Frozen pregame forecast"),
+        ("PRICE STATUS", "Unverified snapshot" if price else "No price at capture"),
+        ("ORIGINAL PRICE", f"{book} {price}" if price else "Unavailable"),
+        ("FORECAST CAPTURE", local),
+    ]
+
+
 def public_truth_pairs(row: Any, lang: str = "en") -> list[tuple[str, str]]:
     data = normalize_row(row)
     if accounting_quarantined(data):
@@ -292,6 +312,8 @@ def public_truth_pairs(row: Any, lang: str = "en") -> list[tuple[str, str]]:
             ("ODDS STATUS", "DEMO PRICE - NOT LIVE API"),
             ("LIVE API", "Not used for this validation fixture"),
         ]
+    if is_saved_source(data) and data.get("frozen_prediction_timestamp"):
+        return _frozen_source_pairs(data, lang)
     if is_saved_source(data):
         pairs = [("REPORT SOURCE", "Saved row + provider context"), ("PRICE STATUS", "Verify current price"), ("SAVED PRICE", _price_line(data))]
         timestamp = _first(data, "saved_price_timestamp", default="") or _timestamp(data)
@@ -329,7 +351,12 @@ def _clean_saved_page2_row(text: str) -> str:
     return text
 
 
-def _source_diagnostics(data: dict[str, Any]) -> list[str]:
+def _source_diagnostics(data: dict[str, Any], lang: str = "en") -> list[str]:
+    if data.get("frozen_prediction_timestamp"):
+        pairs = _frozen_source_pairs(data, lang)
+        rows = [f"{k.title()}: {v}" for k, v in pairs]
+        rows.append("Hora de la casa: sin verificar." if lang == "es" else "Bookmaker quote time: unverified.")
+        return rows
     rows = ["Source type: Saved row with provider/context fields", "Current provider match: Recheck required"]
     price = _price_line(data)
     if price and price != "Stored price not found":
@@ -410,7 +437,7 @@ def install(module: Any) -> Any:
                     if is_saved_source(row) and str(getattr(market, "rejection_reason", "")).strip():
                         market.rejection_reason = str(market.rejection_reason) + "; Saved price only - current provider recheck required" if "Saved price only" not in str(market.rejection_reason) else market.rejection_reason
                 if is_saved_source(row):
-                    diag["provider_state"] = "Saved price only"
+                    diag["provider_state"] = "No price at capture" if row.get("frozen_prediction_timestamp") and not _price(row) else "Saved price only"
                     diag["provider_called"] = _price_source(row) or "saved-row"
                 return markets, diag
             guarded_discover._ABA_ACTIVE_EXPORT_DISCOVER = True  # type: ignore[attr-defined]
@@ -436,7 +463,7 @@ def install(module: Any) -> Any:
                 cleaned = []
                 for title, rows, color in sections:
                     if title == "Source Diagnostics":
-                        rows = _source_diagnostics(row)
+                        rows = _source_diagnostics(row, lang)
                     else:
                         rows = [_clean_saved_page2_row(item) for item in rows]
                     cleaned.append((title, [display_tr(item, lang) for item in rows], color))

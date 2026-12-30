@@ -961,6 +961,13 @@ def _page_two_sections(
                     f"P del modelo {_pct(anchor.model_probability)} · implícita {_pct(anchor.implied_probability)} · ventaja {_spct(anchor.edge)} · VE {_ev(anchor.ev)}."] if lang == "es" else
                    [f"Primary anchor: {label} at {_odds(anchor.decimal_odds)}.",
                     f"Model P {_pct(anchor.model_probability)} · implied {_pct(anchor.implied_probability)} · edge {_spct(anchor.edge)} · EV {_ev(anchor.ev)}."])
+    if data.get("frozen_prediction_timestamp"):
+        if lang == "es":
+            anchor_rows = [f"Pronóstico: {label}." if anchor.decimal_odds is None else f"Pronóstico: {label} · momio decimal {_odds(anchor.decimal_odds)}.",
+                           "Sin probabilidad calibrada ni VE." if anchor.implied_probability is None else f"Implícita del momio: {_pct(anchor.implied_probability)}. Sin probabilidad calibrada ni VE."]
+        else:
+            anchor_rows = [f"Forecast: {label}." if anchor.decimal_odds is None else f"Forecast: {label} · decimal odds {_odds(anchor.decimal_odds)}.",
+                           "No calibrated probability or EV." if anchor.implied_probability is None else f"Price-implied probability: {_pct(anchor.implied_probability)}. No calibrated probability or EV."]
     if not anchor_ok:
         anchor_rows += [display_tr("No actionable stake; price verification is required.", lang), _display_reason(anchor_reason, lang)]
     elif demonstration:
@@ -1202,7 +1209,12 @@ def _draw_second_page(
     best_parlay = next((candidate for candidate in page_parlays if candidate.status == PARLAY_PLAYABLE), None) or next((candidate for candidate in page_parlays if candidate.status == PARLAY_WATCHLIST), None)
     price = best_parlay.combined_decimal_odds if best_parlay else _decimal(_get(data, "display_decimal_odds", "verified_price", "decimal_price", "decimal_odds", "odds", "best_price", "odds_at_pick", "american_odds", "odds_american"))
     price_label = "DEMO PRICE" if _demonstration_mode(data) else ("EST. PRICE" if best_parlay and best_parlay.pricing_source == SYNTHETIC_PRODUCT_PRICE else "PRICE" if _leg_is_eligible(_anchor_market(canonical_market_row(data)))[0] else "STORED PRICE")
-    price_text = f"{_tr(price_label, lang)} {_odds(price)}"
+    if data.get("frozen_prediction_timestamp"):
+        price_text = (("MOMIO SIN VERIFICAR " if lang == "es" else "UNVERIFIED PRICE ") + _odds(price)) if price is not None else ("SIN MOMIO AL REGISTRO" if lang == "es" else "NO PRICE AT CAPTURE")
+    else:
+        price_text = f"{_tr(price_label, lang)} {_odds(price)}"
+        if lang == "es" and price is None:
+            price_text = price_text.replace("N/A", "SIN DATO")
     draw.rounded_rectangle((720, 104, 1042, 214), radius=14, fill=black, outline=final_color, width=3)
     draw.text((740, 122), final_title, font=module._fit(final_title, 282, 24, 10, True), fill=final_color)
     draw.text((740, 160), price_text, font=module._fit(price_text, 250, 28, 12, True), fill=cream)
@@ -1257,7 +1269,10 @@ def _draw_second_page(
     if archive:
         es = lang == "es"
         source = [f"{key} · {value}" for key, value in archive_fields(data, lang)]
-        box(42, 320, 488, 244, "Selection Review", sections[0][1][:2], red)
+        archive_anchor = sections[0][1][:2]
+        if es:
+            archive_anchor = [item.replace("N/A", "s/d") for item in archive_anchor]
+        box(42, 320, 488, 244, "Selection Review", archive_anchor, red)
         box(552, 320, 488, 244, "Source Diagnostics", source, blue)
         box(42, 584, 1000, 212, "Eligibility Summary",
             (["El registro histórico queda fuera de las selecciones vigentes.",

@@ -182,3 +182,9 @@ aba_private_*.json
 aba_profiles_*.csv
 aba_subscriber_ledger_*
 aba_results_*.csv
+
+# Generated magazine previews (deployment build); original English audit is tracked.
+/static/prediction-magazines/*.jpg
+/static/prediction-magazines/*.pdf
+!/static/prediction-magazines/ABA-MLB-Historical-Audit.pdf
+/static/prediction-magazines/es/

@@ -49,3 +49,25 @@ def test_prediction_reports_page_all_leagues(monkeypatch):
     assert not app.exception
     assert any("offseason" in w.value for w in app.warning)
     assert not app.metric
+
+
+def test_spanish_prediction_reports_and_source_check(monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    from autonomous_betting_agent import prediction_source_check
+    called = []
+    def check(g):
+        called.append(g["id"])
+        return {"status":"MATCHED","checked_at":"2026-12-30T05:00:00Z","injuries":[]}
+    monkeypatch.setattr(prediction_source_check, "recheck_selected_game", check)
+    app = AppTest.from_file(str(Path(__file__).resolve().parent.parent/"streamlit_app.py"),default_timeout=60).run().switch_page("pages/prediction_reports.py").run()
+    app.radio(key="aba_radio_prediction_reports_language").set_value("Español").run()
+    assert not app.exception and app.metric[0].label == "Ganador pronosticado"
+    assert any("Revista original" in x.value for x in app.subheader)
+    button = next(b for b in app.button if "Consultar partido ahora" in b.label)
+    button.click().run()
+    assert called and not app.exception
+    assert any("Identidad y horario coinciden" in x.value for x in app.markdown)
+    app.radio(key="prediction_reports_league").set_value("NBA").run()
+    assert not app.exception and "Boston" in app.metric[0].value
+    app.radio(key="prediction_reports_league").set_value("MLB").run()
+    assert not app.exception and any("fuera de temporada" in x.value for x in app.warning)
